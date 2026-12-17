@@ -1,0 +1,6 @@
+/target
+/target-*/
+bin/
+first-start/
+*.zip
+**/*.rs.bk

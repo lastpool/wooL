@@ -1,0 +1,56 @@
+[package]
+name = "wool"
+description = "Command-line front end: inspect, census, convert, run."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+wool-core.workspace = true
+wool-pe.workspace = true
+wool-loader.workspace = true
+wool-hle.workspace = true
+wool-shader = { workspace = true, features = ["host"] }
+wool-game.workspace = true
+anyhow.workspace = true
+blake3.workspace = true
+iced-x86.workspace = true
+memchr.workspace = true
+clap.workspace = true
+walkdir.workspace = true
+wool-tracy.workspace = true
+tracing.workspace = true
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_LibraryLoader", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Shell"] }
+
+[dev-dependencies]
+# Test fixtures: the title's packed shader records (raw deflate).
+zlib-rs.workspace = true
+
+[features]
+# The tracer is in the default build; `--no-default-features` leaves it out
+# (the build given to others).
+default = ["blackbox"]
+# The tracer (`wool-gpu` `blackbox.rs`): the start lines, a report folder for
+# a crash, a hang, a GPU failure or F9, the tighter stall watcher, the light
+# hitch line by default, F9 and the present-ordering count.
+blackbox = ["wool-hle/blackbox", "wool-loader/blackbox"]
+# Debug-level logs and the debugging switches (frame capture, stack dumps,
+# the host debug layer, scripted keys). Off in a plain release build.
+diagnostics = [
+    "wool-core/diagnostics",
+    "wool-hle/diagnostics",
+    "wool-loader/diagnostics",
+    "wool-shader/diagnostics",
+]
+# A Tracy profiler client (`wool-tracy`): zones, frame marks, plots and
+# thread names for `tracy-profiler` or `tracy-capture` to read. Off in the
+# release and diag builds.
+tracy = ["wool-tracy/tracy"]
+# NVIDIA's Aftermath on Windows (`wool-gpu` `aftermath.rs`, `WOOL_AFTERMATH`): built only
+# when asked for (`--features aftermath`).
+aftermath = ["wool-hle/aftermath"]
+
+[lints]
+workspace = true

@@ -1,0 +1,740 @@
+<!doctype html>
+<html lang="en" dir="ltr">
+<head>
+<meta charset="utf-8">
+<title>wooL</title>
+<style>
+:root{
+  --ink:#FFF4FB; --ink-2:#E7D6F2; --ink-3:#B9A3CF;
+  --pink:#F06BC8; --violet:#9B5CF6; --ok:#8CF0C0; --warn:#FFB86B; --bad:#FF6B8B;
+  --ease:cubic-bezier(.2,.7,.2,1);
+  --font:'Verdana','Segoe UI','Malgun Gothic','Yu Gothic UI','Microsoft YaHei UI',sans-serif;
+  --head:'Bahnschrift','Segoe UI','Malgun Gothic','Yu Gothic UI','Microsoft YaHei UI',sans-serif;
+}
+*{box-sizing:border-box;margin:0}
+html,body{height:100%;background:#0b0614;font-family:var(--font);color:var(--ink);user-select:none;-webkit-user-select:none}
+body{overflow:hidden}
+svg{width:1em;height:1em;display:block;flex:none}
+button{font-family:inherit;color:inherit}
+.win{position:relative;width:100vw;height:100vh;overflow:hidden;background:url(/background.png) center/cover no-repeat}
+.win::after{content:"";position:absolute;inset:0;pointer-events:none;
+  background:linear-gradient(0deg,rgb(3 1 6/.94) 0%,rgb(3 1 6/.72) 18%,rgb(3 1 6/.30) 38%,rgb(3 1 6/0) 58%)}
+.glass{position:relative;background:linear-gradient(180deg,rgb(8 4 14/.46),rgb(8 4 14/.62));box-shadow:0 12px 40px rgb(0 0 0/.40)}
+.side{position:absolute;z-index:2;top:3.2%;bottom:3.2%;inset-inline-start:2%;width:17.5%;border-radius:28px;padding:2.2% 1.2%;display:flex;flex-direction:column;gap:.5vw}
+.side.glass{background:linear-gradient(180deg,rgb(155 92 246/.24),rgb(240 107 200/.10) 32%,rgb(8 4 14/.62) 62%,rgb(3 1 6/.92))}
+.side.glass{-webkit-backdrop-filter:blur(5px) saturate(1.2);backdrop-filter:blur(5px) saturate(1.2)}
+.side.glass,.status.glass,.prep.glass{box-shadow:inset 0 1px 0 rgb(255 255 255/.10),inset 3px 5px 0 -3px rgb(255 255 255/.18),0 12px 40px rgb(0 0 0/.40)}
+.status.glass,.prep.glass,.upd.glass{background:linear-gradient(180deg,rgb(26 10 34/.62),rgb(8 4 14/.76) 50%,rgb(3 1 6/.92))}
+.logo{width:88%;margin:0 auto 1.6vw;mix-blend-mode:screen;filter:drop-shadow(0 2px 8px rgb(240 107 200/.45));pointer-events:none}
+.nav{all:unset;display:flex;align-items:center;gap:.8vw;padding:.85vw 1vw;border-radius:14px;font-size:1.15vw;color:var(--ink-2);cursor:pointer;
+  transition:background .3s var(--ease),color .3s var(--ease)}
+.nav i{font-size:1.5vw}
+.nav:hover{background:rgb(255 255 255/.07);color:var(--ink)}
+.nav.on{background:linear-gradient(90deg,#8748E4,#B163DE);color:#fff;box-shadow:inset 0 1px 0 rgb(255 255 255/.22),0 4px 18px rgb(140 70 230/.45)}
+.nav:focus-visible,.seg button:focus-visible,.btn:focus-visible,.key:focus-visible,.tog:focus-visible{outline:2px solid #fff;outline-offset:2px}
+.side .foot{margin-top:auto;font-size:.8vw;color:var(--ink-3);padding:0 1vw;line-height:1.6}
+.side .foot b{display:block;color:var(--ink-2);font-weight:500;direction:ltr;text-align:start;unicode-bidi:plaintext;font-size:.78vw;word-break:break-all}
+.top{position:absolute;z-index:4;top:3.2%;inset-inline-end:2%;display:flex;gap:.8vw;align-items:center}
+.chip{position:relative;display:flex;align-items:center;gap:.6vw;padding:.6vw 1.1vw;border-radius:9999px;font-size:.95vw;white-space:nowrap}
+.chip i{font-size:1.2vw}.ok{color:var(--ok)}.warn{color:var(--warn)}.bad{color:var(--bad)}.dim{color:var(--ink-3)}
+.lang{cursor:pointer}
+.menu{position:absolute;top:calc(100% + .6vw);inset-inline-end:0;min-width:11vw;border-radius:16px;padding:.4vw;display:none;flex-direction:column;gap:.15vw;z-index:5;background:rgb(12 6 20/.94)}
+.menu.open{display:flex;animation:pop .28s var(--ease)}
+@keyframes pop{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
+.menu button{all:unset;cursor:pointer;padding:.55vw .9vw;border-radius:10px;font-size:.95vw;color:var(--ink-2);display:flex;justify-content:space-between;gap:1vw}
+.menu button:hover{background:rgb(255 255 255/.08);color:var(--ink)}
+.menu button.on{color:#fff;background:linear-gradient(90deg,rgb(155 92 246/.55),rgb(240 107 200/.55))}
+.menu button small{color:var(--ink-3);font-size:.75vw}
+.ctl{display:flex;gap:.2vw;padding:.35vw;border-radius:9999px}
+.ctl button{all:unset;width:2.3vw;height:2.3vw;border-radius:9999px;display:flex;align-items:center;justify-content:center;font-size:1.15vw;cursor:pointer}
+.ctl button:hover{background:rgb(255 255 255/.1)}
+.ctl button.x:hover{background:rgb(255 80 120/.45)}
+.n{font-variant-numeric:tabular-nums;direction:ltr;unicode-bidi:isolate}
+/* The pair on the home page: behind the panels, under the window's dark foot. */
+.crew{position:absolute;bottom:0;inset-inline-end:16%;height:88%;pointer-events:none;filter:drop-shadow(0 10px 30px rgb(0 0 0/.45))}
+.status{position:absolute;z-index:2;bottom:3.2%;inset-inline-start:21.5%;width:44%;height:27%;border-radius:16px;padding:1.6vw 1.8vw;display:flex;flex-direction:column}
+.status h2{font-size:1.9vw;font-weight:700;letter-spacing:-.01em}
+.status p{font-size:1vw;color:var(--ink-2);margin-top:.3vw}
+.status p a{color:var(--pink);cursor:pointer;text-decoration:underline}
+.tiles{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:.8vw;margin-top:auto}
+.tile{background:linear-gradient(180deg,rgb(255 255 255/.09),rgb(255 255 255/.045) 55%,rgb(255 255 255/.01));border-radius:12px;padding:.8vw 1vw;min-width:0;
+  box-shadow:inset 0 1px 0 rgb(255 255 255/.10),inset 2px 3px 0 -2px rgb(255 255 255/.16)}
+.tile small{display:block;font-size:.75vw;color:var(--ink-3)}
+.tile strong{display:block;font-size:1.15vw;font-weight:600;margin-top:.2vw;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tile em{display:block;font-style:normal;font-size:.78vw;color:var(--ok);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tile em.warn{color:var(--warn)}.tile em.dim{color:var(--ink-3)}
+.prep{position:absolute;z-index:2;bottom:12.5%;inset-inline-end:2%;width:30.5%;border-radius:16px;padding:1.2vw 1.4vw}
+.prep .row{display:flex;justify-content:space-between;align-items:baseline;gap:1vw}
+.prep .t{display:flex;align-items:center;gap:.6vw;font-size:1.1vw;font-weight:500}
+.prep .t i{display:flex;align-items:center;justify-content:center;width:2.1vw;height:2.1vw;border-radius:.65vw;font-size:1.15vw;color:#fff;
+  background:linear-gradient(135deg,var(--violet),var(--pink));box-shadow:0 4px 14px rgb(240 107 200/.35),inset 0 1px 0 rgb(255 255 255/.3)}
+.prep .c{font-size:1vw}.prep .c b{color:var(--pink);font-weight:600}.prep .c span{color:var(--ink-3);font-weight:400}
+.bar{height:.55vw;border-radius:9999px;background:rgb(255 255 255/.12);margin-top:.9vw;overflow:hidden}
+.bar div{height:100%;width:100%;border-radius:9999px;background:linear-gradient(90deg,var(--violet),var(--pink));transform-origin:0 50%;transform:scaleX(0);transition:transform .35s var(--ease)}
+[dir=rtl] .bar div{transform-origin:100% 50%}
+.prep .sub{display:flex;justify-content:space-between;align-items:center;gap:1vw;font-size:.78vw;color:var(--ink-3);margin-top:.6vw;min-height:1.6vw}
+.prep .sub .ok{color:var(--ok)}.prep .sub .warn{color:var(--warn)}
+.play.wait{background:linear-gradient(90deg,rgb(155 92 246/.55),rgb(240 107 200/.55));box-shadow:0 10px 30px rgb(240 107 200/.18),inset 0 1px 0 rgb(255 255 255/.2);font-size:1.35vw;cursor:default}
+.play.wait:hover{transform:none}
+.play.wait i{animation:spin 1.2s linear infinite}
+@keyframes spin{to{transform:rotate(-360deg)}}
+.play{position:absolute;z-index:2;bottom:3.2%;inset-inline-end:2%;width:30.5%;height:7.5%;border-radius:14px;border:0;cursor:pointer;
+  overflow:hidden;isolation:isolate;background:none;color:rgb(255 255 255/.96);font-size:1.7vw;font-weight:700;
+  display:flex;align-items:center;justify-content:center;gap:1vw;
+  box-shadow:inset 0 0 0 1px rgb(255 255 255/.07),inset 3px 5px 0 -3px rgb(255 255 255/.34),inset -3px -3px 0 -3px rgb(255 255 255/.28),inset -.5px -2px 7px 0 rgb(0 0 0/.22),0 8px 24px -6px rgb(240 107 200/.40);
+  transition:transform .25s var(--ease),opacity .25s var(--ease)}
+.play::before{content:"";position:absolute;inset:-14px;z-index:-2;background:url(/background.png) 100% 58%/170% auto no-repeat;filter:blur(9px) saturate(1.2)}
+.play::after{content:"";position:absolute;inset:0;z-index:-1;border-radius:inherit;background:linear-gradient(90deg,rgb(155 92 246/.58),rgb(240 107 200/.58));box-shadow:inherit}
+.play.wait::before{filter:blur(9px) saturate(.8) brightness(.55)}
+.play:hover{transform:translateY(-2px)}
+.play i{font-size:1.8vw}
+.play:focus{outline:none}.play:focus-visible{outline:2px solid #fff;outline-offset:3px}
+.play[disabled]{cursor:default;opacity:.6;transform:none}
+.page{position:absolute;z-index:2;top:12%;bottom:3.2%;inset-inline-start:21.5%;inset-inline-end:2%;border-radius:26px;padding:1.8vw 2vw;
+  display:none;flex-direction:column;gap:1.2vw;overflow:hidden}
+.page.on{display:flex;animation:pop .3s var(--ease)}
+.page h2{font-size:1.7vw;font-weight:700;letter-spacing:-.01em}
+.page .lead{font-size:.95vw;color:var(--ink-2);margin-top:.25vw}
+.scroll{overflow:auto;flex:1;padding-inline-end:.4vw;margin-inline-end:-.4vw}
+/* The content fades out at an edge while there is more to scroll that way. */
+@property --fade-top{syntax:"<length>";inherits:false;initial-value:0px}
+@property --fade-bottom{syntax:"<length>";inherits:false;initial-value:0px}
+.scroll{--fade:3vw;--fade-top:0px;--fade-bottom:0px;
+  -webkit-mask-image:linear-gradient(to bottom,transparent 0,#000 var(--fade-top),#000 calc(100% - var(--fade-bottom)),transparent 100%);
+  mask-image:linear-gradient(to bottom,transparent 0,#000 var(--fade-top),#000 calc(100% - var(--fade-bottom)),transparent 100%);
+  animation:fade-top linear both,fade-bottom linear both;animation-timeline:scroll(self),scroll(self);
+  animation-range:0 var(--fade),calc(100% - var(--fade)) 100%}
+@keyframes fade-top{from{--fade-top:0px}to{--fade-top:var(--fade)}}
+@keyframes fade-bottom{from{--fade-bottom:var(--fade)}to{--fade-bottom:0px}}
+.scroll::-webkit-scrollbar{width:6px}.scroll::-webkit-scrollbar-thumb{background:rgb(255 255 255/.18);border-radius:9999px}
+.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.5vw 1.4vw}
+.row2{display:flex;align-items:center;justify-content:space-between;gap:1vw;padding:.55vw .9vw;border-radius:12px;background:rgb(255 255 255/.05);font-size:.95vw}
+.row2 span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.key{all:unset;min-width:6vw;text-align:center;padding:.35vw .8vw;border-radius:10px;background:rgb(255 255 255/.10);box-shadow:inset 0 0 0 1px rgb(255 255 255/.12);
+  font-size:.88vw;font-weight:600;cursor:pointer;direction:ltr;transition:background .25s var(--ease)}
+.key:hover{background:rgb(255 255 255/.16)}
+.key.wait{background:linear-gradient(90deg,rgb(155 92 246/.6),rgb(240 107 200/.6));animation:blink 1.2s ease-in-out infinite}
+@keyframes blink{50%{opacity:.6}}
+.num{all:unset;width:5vw;text-align:center;padding:.35vw .6vw;border-radius:10px;background:rgb(255 255 255/.10);box-shadow:inset 0 0 0 1px rgb(255 255 255/.12);font-size:.88vw;direction:ltr;user-select:text}
+.tog{all:unset;flex:none;width:2.6vw;height:1.4vw;border-radius:9999px;background:rgb(255 255 255/.16);position:relative;cursor:pointer;transition:background .25s var(--ease)}
+.tog::after{content:"";position:absolute;top:.2vw;inset-inline-start:.2vw;width:1vw;height:1vw;border-radius:50%;background:#fff;transition:transform .25s var(--ease)}
+.tog.on{background:linear-gradient(90deg,#8748E4,#B163DE)}
+.tog.on::after{transform:translateX(1.2vw)}[dir=rtl] .tog.on::after{transform:translateX(-1.2vw)}
+.sect{font-size:.78vw;letter-spacing:.06em;text-transform:uppercase;color:var(--ink-3);margin:1vw 0 .5vw}
+.sect:first-child{margin-top:0}
+.opt{display:flex;flex-direction:column;gap:.5vw;padding:1vw 1.2vw;border-radius:16px;background:rgb(255 255 255/.05);margin-bottom:.8vw}
+.opt .h{display:flex;justify-content:space-between;align-items:center;gap:1vw;font-size:1vw;font-weight:500}
+.opt .hint{font-size:.8vw;color:var(--ink-3)}
+.seg{display:flex;flex-wrap:wrap;gap:.4vw}
+.seg button{all:unset;cursor:pointer;padding:.45vw 1vw;border-radius:9999px;background:rgb(255 255 255/.08);font-size:.88vw;color:var(--ink-2);transition:background .25s var(--ease)}
+.seg button:hover{background:rgb(255 255 255/.14);color:var(--ink)}
+.seg button.on{background:linear-gradient(90deg,#8748E4,#B163DE);color:#fff}
+.btn{all:unset;cursor:pointer;display:inline-flex;align-items:center;gap:.5vw;padding:.45vw 1.1vw;border-radius:9999px;background:rgb(255 255 255/.10);box-shadow:inset 0 0 0 1px rgb(255 255 255/.12);font-size:.88vw;white-space:nowrap}
+.btn:hover{background:rgb(255 255 255/.16)}
+.path{direction:ltr;unicode-bidi:plaintext;text-align:start;font-size:.85vw;color:var(--ink-2);word-break:break-all}
+.log{display:flex;align-items:center;gap:1vw;padding:.7vw 1vw;border-radius:12px;background:rgb(255 255 255/.05);cursor:pointer;margin-bottom:.4vw;font-size:.92vw;transition:background .25s var(--ease)}
+.log:hover{background:rgb(255 255 255/.10)}
+.log i{font-size:1.2vw;color:var(--pink)}
+.log .w{flex:1;min-width:0}.log .w small{display:block;color:var(--ink-3);font-size:.75vw}
+.empty{color:var(--ink-3);font-size:.95vw;padding:2vw 0}
+.vrow{display:flex;flex-wrap:wrap;align-items:center;gap:1vw;padding:.8vw 1vw;border-radius:12px;background:rgb(255 255 255/.05);margin-bottom:.4vw;font-size:.92vw}
+.vrow>i{font-size:1.2vw;color:var(--pink)}
+.vrow .w{flex:1;min-width:0}.vrow .w small{display:block;color:var(--ink-3);font-size:.75vw;margin-top:.15vw}
+.vrow .tag{padding:.3vw .9vw;border-radius:9999px;font-size:.78vw;font-weight:600;color:#fff;background:linear-gradient(90deg,#8748E4,#B163DE)}
+.vrow .acts{display:flex;gap:.4vw}
+.vrow .acts button{all:unset;cursor:pointer;padding:.42vw 1vw;border-radius:9999px;font-size:.82vw;font-weight:600;color:var(--ink-2);background:rgb(255 255 255/.08);transition:background .25s var(--ease)}
+.vrow .acts button:hover{background:rgb(255 255 255/.14);color:var(--ink)}
+.vrow .acts button.go{color:#fff;background:linear-gradient(90deg,var(--violet),var(--pink))}
+.vrow .acts button.bad{color:#fff;background:rgb(255 107 139/.85)}
+.vrow .acts button:focus{outline:none}.vrow .acts button:focus-visible{outline:2px solid #fff;outline-offset:2px}
+.vrow .ask{flex-basis:100%;display:flex;align-items:center;justify-content:space-between;gap:1vw;font-size:.82vw;color:var(--ink-2);padding-top:.2vw;animation:pop .25s var(--ease)}
+.vrow .ask span{display:flex;align-items:center;gap:.5vw}
+.vrow .ask span i{font-size:1.1vw;color:var(--warn)}
+.ph{display:flex;justify-content:space-between;align-items:flex-start;gap:1vw}
+/* About: the logo big in the middle, the credits as pills under it, the version at the foot. */
+.about{flex:1;min-height:0;display:flex;flex-direction:column;align-items:center;text-align:center;color:var(--ink-2)}
+.about .hero{flex:1;width:100%;display:grid;place-items:center;position:relative;padding-top:3vw}
+.about .hero img{position:relative;width:32vw;mix-blend-mode:screen;animation:float 6s ease-in-out infinite alternate}
+@keyframes float{to{transform:translateY(-.5vw)}}
+.about .credits{display:flex;flex-direction:column;align-items:center;gap:.7vw;margin-bottom:4.5vw}
+.about .credits .sect{margin:0}
+.about ul{padding:0;display:flex;flex-wrap:wrap;justify-content:center;gap:.5vw}
+.about li{list-style:none;padding:.45vw 1.1vw;border-radius:9999px;background:rgb(255 255 255/.07);font-size:.88vw;color:var(--ink)}
+.about .ver{font-size:.82vw;color:var(--ink-3);letter-spacing:.03em}
+.about .discord{all:unset;cursor:pointer;display:inline-flex;align-items:center;gap:.6vw;padding:.75vw 1.6vw;border-radius:9999px;font-size:1vw;font-weight:600;color:#fff;
+  background:linear-gradient(90deg,rgb(88 101 242),rgb(124 92 246));box-shadow:0 8px 22px -6px rgb(88 101 242/.55),inset 0 1px 0 rgb(255 255 255/.25);margin-bottom:1.6vw;
+  transition:transform .25s var(--ease)}
+.about .discord:hover{transform:translateY(-2px)}
+.about .discord:focus{outline:none}.about .discord:focus-visible{outline:2px solid #fff;outline-offset:3px}
+.about .discord i{font-size:1.1vw}
+[hidden]{display:none!important}
+.upd{position:absolute;z-index:3;top:3.2%;inset-inline-start:21.5%;width:30%;border-radius:16px;padding:1vw 1.2vw;animation:pop .3s var(--ease)}
+.upd .t{display:flex;align-items:center;gap:.6vw;font-size:1.05vw;font-weight:600}
+.upd .t i{display:flex;align-items:center;justify-content:center;width:2vw;height:2vw;border-radius:.65vw;font-size:1.1vw;color:#fff;
+  background:linear-gradient(135deg,var(--violet),var(--pink));box-shadow:0 4px 14px rgb(240 107 200/.35),inset 0 1px 0 rgb(255 255 255/.3)}
+.upd .t b{margin-inline-start:auto;color:var(--pink);font-weight:600}
+.upd .notes{margin-top:.6vw;font-size:.8vw;line-height:1.5;color:var(--ink-2);max-height:4.6vw;overflow:auto;white-space:pre-line;unicode-bidi:plaintext;text-align:start}
+.upd .acts{display:flex;gap:.6vw;margin-top:.8vw}
+.upd .acts button{all:unset;cursor:pointer;padding:.5vw 1.1vw;border-radius:9999px;font-size:.85vw;font-weight:600;color:var(--ink-2);background:rgb(255 255 255/.08)}
+.upd .acts button.go{color:#fff;background:linear-gradient(90deg,var(--violet),var(--pink));box-shadow:0 6px 18px -6px rgb(240 107 200/.55)}
+.upd .acts button:focus{outline:none}.upd .acts button:focus-visible{outline:2px solid #fff;outline-offset:2px}
+.about .ver .n{color:var(--ink-2);font-weight:600}
+.toast{position:absolute;z-index:9;bottom:13%;left:50%;transform:translate(-50%,8px);opacity:0;padding:.8vw 1.4vw;border-radius:9999px;font-size:.95vw;
+  display:flex;gap:.6vw;align-items:center;pointer-events:none;transition:opacity .3s var(--ease),transform .3s var(--ease);background:rgb(12 6 20/.94)}
+.toast.on{opacity:1;transform:translate(-50%,0)}
+.toast i{color:var(--warn);font-size:1.2vw}
+/* F1 look: condensed heads, Verdana body */
+.nav,.status h2,.page h2,.sect,.play,.prep .t,.tile small{font-family:var(--head);font-stretch:condensed;font-weight:600;text-transform:uppercase;letter-spacing:.01em}
+.status h2,.page h2,.play{font-weight:600}
+.nav{font-size:1.35vw}.status h2{font-size:2.3vw}.page h2{font-size:2.1vw}.sect{font-size:.95vw}.tile small{font-size:.85vw}
+</style>
+</head>
+<body>
+<div class="win" id="win">
+  <aside class="side glass" id="side">
+    <img class="logo" src="/WOOL.png" alt="wooL">
+    <button class="nav on" data-p="home"><i data-i="home"></i><span data-t="home"></span></button>
+    <button class="nav" data-p="controls"><i data-i="keyboard"></i><span data-t="controls"></span></button>
+    <button class="nav" data-p="settings"><i data-i="adjustments"></i><span data-t="settings"></span></button>
+    <button class="nav" data-p="logs"><i data-i="file-text"></i><span data-t="logs"></span></button>
+    <button class="nav" data-p="versions"><i data-i="refresh"></i><span data-t="versions"></span></button>
+    <button class="nav" data-p="about"><i data-i="info-circle"></i><span data-t="about"></span></button>
+    <div class="foot"><span data-t="folder"></span><b id="footDir"></b></div>
+  </aside>
+
+  <div class="top" id="top">
+    <div class="chip glass"><i data-i="device-desktop"></i><span class="n" id="chipConsole"></span></div>
+    <div class="chip glass"><i id="chipPadIcon" data-i="device-gamepad-2"></i><span id="chipPad"></span> <span id="chipPadState"></span></div>
+    <div class="chip glass lang" id="lang"><i data-i="world"></i><span id="langName"></span><i data-i="chevron-down" style="font-size:1vw"></i>
+      <div class="menu glass" id="menu"></div>
+    </div>
+    <div class="ctl glass"><button id="min" aria-label="minimize"><i data-i="minus"></i></button><button class="x" id="close" aria-label="close"><i data-i="x"></i></button></div>
+  </div>
+
+  <div id="home">
+    <img class="crew" src="/Man.webp" alt="">
+    <section class="upd glass" id="upd" hidden>
+      <div class="t"><i data-i="download"></i><span data-t="updT"></span><b class="n" id="updVer"></b></div>
+      <div class="notes" id="updNotes"></div>
+      <div class="bar" id="updBarWrap" hidden><div id="updBar"></div></div>
+      <div class="acts" id="updActs"><button class="go" id="updGo"></button><button id="updLater" data-t="updLater"></button></div>
+    </section>
+    <section class="status glass">
+      <h2 id="stT"></h2>
+      <p id="stP"></p>
+      <div class="tiles">
+        <div class="tile"><small data-t="console"></small><strong class="n" id="tConsole"></strong><em id="tConsoleSub"></em></div>
+        <div class="tile"><small data-t="input"></small><strong id="tInput"></strong><em id="tInputSub"></em></div>
+        <div class="tile"><small data-t="shaderMem"></small><strong id="tHeap"></strong><em id="tHeapSub"></em></div>
+      </div>
+    </section>
+    <section class="prep glass">
+      <div class="row">
+        <div class="t"><i data-i="download"></i><span data-t="shaders"></span></div>
+        <div class="c n"><b id="listed"></b></div>
+      </div>
+      <div class="bar"><div id="bar"></div></div>
+      <div class="sub"><span id="prepL"></span><span id="prepR"></span></div>
+    </section>
+    <button class="play" id="play"><i id="playIcon" data-i="player-play"></i><span id="playText"></span></button>
+  </div>
+
+  <section class="page glass" id="p-controls">
+    <div><h2 data-t="ctlT"></h2><p class="lead" data-t="ctlP"></p></div>
+    <div class="scroll" id="ctlList"></div>
+  </section>
+
+  <section class="page glass" id="p-settings">
+    <div><h2 data-t="setT"></h2></div>
+    <div class="scroll">
+      <div class="opt"><div class="h"><span data-t="setConsole"></span></div><div class="seg" id="segConsole"></div><div class="hint" data-t="setConsoleHint"></div></div>
+      <div class="opt"><div class="h"><span data-t="setInput"></span></div><div class="seg" id="segInput"></div><div class="hint" data-t="setInputHint"></div></div>
+      <div class="opt"><div class="h"><span data-t="setLang"></span></div><div class="seg" id="segLang"></div></div>
+      <div class="opt"><div class="h"><span data-t="folder"></span><button class="btn" id="change"><i data-i="folder"></i><span data-t="change"></span></button></div><div class="path" id="setDir"></div></div>
+      <div class="opt"><div class="h"><span data-t="shaderMem"></span><span id="setHeap"></span></div><div class="hint" data-t="setHeapHint"></div></div>
+      <div class="opt"><div class="h"><span data-t="setKeep"></span></div><div class="seg" id="segKeep"></div><div class="hint" data-t="setKeepHint"></div></div>
+      <div class="opt"><div class="h"><span data-t="playFolder"></span><button class="btn" id="openRoot"><i data-i="external-link"></i><span data-t="open"></span></button></div><div class="path" id="setRoot"></div></div>
+    </div>
+  </section>
+
+  <section class="page glass" id="p-logs">
+    <div class="ph"><div><h2 data-t="logsT"></h2><p class="lead" data-t="logsP"></p></div>
+      <button class="btn" id="openLogs"><i data-i="folder"></i><span data-t="openFolder"></span></button></div>
+    <div class="scroll" id="logList"></div>
+  </section>
+
+  <section class="page glass" id="p-versions">
+    <div class="ph"><div><h2 data-t="verT"></h2><p class="lead" data-t="verP"></p></div></div>
+    <div class="scroll" id="verList"></div>
+  </section>
+
+  <section class="page glass" id="p-about">
+    <div class="about">
+      <div class="hero"><img src="/WOOL.png" alt="wooL"></div>
+      <button class="discord" id="discord"><i data-i="external-link"></i><span data-t="discord"></span></button>
+      <div class="credits">
+        <div class="sect" data-t="credits"></div>
+        <ul>
+          <li><bdi>SDL3</bdi> <span class="dim">· zlib</span></li>
+          <li><bdi>Tabler Icons</bdi> <span class="dim">· MIT</span></li>
+          <li><bdi>Microsoft Edge WebView2</bdi> · <bdi>wry</bdi> · <bdi>tao</bdi> <span class="dim">· MIT / Apache-2.0</span></li>
+        </ul>
+      </div>
+      <div class="ver"><span data-t="aboutLine"></span> <span class="n" id="ver"></span></div>
+    </div>
+  </section>
+
+  <div class="toast" id="toast"><i data-i="alert-triangle"></i><span id="toastText"></span></div>
+</div>
+<script>
+const L={
+en:{name:'English',dir:'ltr',home:'Home',controls:'Controls',settings:'Settings',logs:'Logs',about:'About',folder:'Game folder',noFolder:'Not chosen yet',
+ xbox:'Xbox controller',ps:'PlayStation controller',kbm:'Keyboard & mouse',connected:'connected',noPad:'no controller found',chosen:'chosen by you',
+ fromCard:'from your card · {n} GB',cardUnknown:'card not read',
+ readyT:'Ready to play',readyP:'We found your PC and controller.',readyPkbm:'We found your PC. You play with keyboard and mouse.',
+ pickT:'Choose the game folder',pickP:'Pick the folder that has game_scarlett_master.exe. Asked once.',
+ runT:'Playing',runP:'The game is running. This window comes back when it closes.',
+ errT:'The game closed with an error',errP:'Its log is in Logs: <a data-open>open it</a>.',
+ console:'Console',input:'Input',shaderMem:'Shader memory',mb:'MB',set:'set',unset:'Windows asks once at Play',noNv:'No NVIDIA card',wait:'checking…',
+ shaders:'Shaders',saved:'saved',listedSub:'Saved from earlier runs',noneYet:'None saved yet',madeBefore:'Made before the world opens',firstMakes:'The first start makes them (about 8 min)',
+ prepRun:'Preparing…',prepLeft:'about {t} left',prepDone:'All ready',prepFail:'Not prepared',prepFailSub:'The game makes them as it starts',prepSkip:'Skipped',prepSkipSub:'The game makes the rest',whenReady:'Starts when ready',unitMin:'min',unitSec:'s',readyN:'ready',
+ play:'Play',playing:'Playing…',pickFolder:'Choose game folder',
+ ctlT:'Controls',ctlP:'Keyboard and mouse keys (controls.ini). Click a key, then press the new one.',press:'Press a key…',
+ sens:'Look sensitivity',ads_sensitivity:'Aim sensitivity',walk_scale:'Walk speed',invert_y:'Invert look up/down',wheel_invert:'Invert mouse wheel',
+ vehicle_auto_center:'Vehicle camera auto-center',keyboard_driving:'Keyboard driving',lmb_melee:'Left click punches',
+ setT:'Settings',setConsole:'Console',setConsoleHint:'Auto picks from your card: 16 GB or more plays as High.',cHi:'High · 16 GB',cLo:'Light · 10 GB',cHiS:'High',cLoS:'Light',setInput:'Controls',
+ setInputHint:'Auto picks the controller plugged in; with none, keyboard and mouse. The same as Controls and On-screen buttons in F1.',setLang:'Language',change:'Change',
+ setHeapHint:'NVIDIA cards need 2048 MB. The first Play asks Windows once to set it.',playFolder:'Play folder',open:'Open',auto:'Auto',
+ logsT:'Logs',logsP:'Every game run writes one. Click to open.',noLogs:'No logs yet.',openFolder:'Open folder',
+ aboutLine:'wooL launcher',credits:'Made with',versions:'Versions',verT:'Versions',verP:'Each update keeps the version before it here, so you can go back to it.',verCur:'Current',verRestore:'Restore',verDelete:'Delete',verCancel:'Cancel',verRestoreNow:'Restore now',verWarn:'The first start after this may translate the shaders again (3 to 8 minutes). The launcher will close and open again.',verDelAsk:'Delete this saved version? This cannot be undone.',verNone:'No saved versions yet. Each update keeps the one before it here.',setKeep:'Versions kept',setKeepHint:'Older saved versions are deleted on their own.',heapUnread:'not read',t_verDone:'The saved version was restored.',t_delFailed:'It could not be deleted.',discord:'Join our Discord',updT:'Update available',updBtn:'Download and update',updRetry:'Try again',updLater:'Later',updGet:'Downloading…',updInstall:'Installing the update. The launcher will open again.',t_updBad:'The download did not match its checksum. Nothing was changed.',t_updBadZip:'The update package could not be read. Nothing was changed.',t_updFail:'The update could not be downloaded. Nothing was changed.',t_updBusy:'Close the game first, then update.',t_updDone:'wooL was updated.',t_updRolled:'The update failed, so the previous version was put back.',t_updWait:'The game was still open, so the update was not installed.',
+ t_noGame:'game_scarlett_master.exe is not in that folder.',t_saveFailed:'Could not save the file.',t_noWool:'wool.exe is not beside the launcher.',t_startFailed:'The game could not be started.',
+ a:{move_up:'Move forward',move_down:'Move back',move_left:'Move left',move_right:'Move right',sprint:'Sprint',confirm:'Confirm',jump:'Jump',reload:'Reload',cancel:'Back',
+  enter_vehicle:'Enter vehicle',interact:'Interact',weapon_wheel:'Weapon wheel',cover:'Cover',crouch:'Crouch',look_behind:'Look behind',focus:'Focus',view:'Camera view',
+  menu:'Menu',pause:'Pause',map:'Map',aim_key:'Aim',shoot_key:'Shoot',dpad_up:'D-pad up',dpad_down:'D-pad down',dpad_left:'D-pad left',dpad_right:'D-pad right',
+  melee:'Melee',horn:'Horn',radio_wheel:'Radio',headlights:'Headlights',walk:'Walk'}},
+ar:{name:'العربية',dir:'rtl',home:'الرئيسية',controls:'الأزرار',settings:'الإعدادات',logs:'السجلات',about:'حول',folder:'مجلد اللعبة',noFolder:'ما انختار للحين',
+ xbox:'ذراع إكس بوكس',ps:'ذراع بلايستيشن',kbm:'كيبورد وماوس',connected:'متصل',noPad:'ما فيه ذراع',chosen:'اخترته أنت',
+ fromCard:'من كرتك · {n} جيجا',cardUnknown:'ما قدرنا نقرأ الكرت',
+ readyT:'جاهز للعب',readyP:'اكتشفنا جهازك وذراعك.',readyPkbm:'اكتشفنا جهازك. بتلعب بالكيبورد والماوس.',
+ pickT:'اختر مجلد اللعبة',pickP:'اختر المجلد اللي فيه <bdi>game_scarlett_master.exe</bdi>. نسألك مرة وحدة بس.',
+ runT:'اللعبة شغالة',runP:'اللعبة شغالة. النافذة ترجع لمن تسكّرها.',
+ errT:'اللعبة تسكّرت بخطأ',errP:'سجلها في السجلات: <a data-open>افتحه</a>.',
+ console:'الجهاز',input:'التحكم',shaderMem:'ذاكرة الشيدرات',mb:'ميجا',set:'مضبوطة',unset:'ويندوز يسألك مرة وحدة عند اللعب',noNv:'مو كرت NVIDIA',wait:'نتأكد…',
+ shaders:'الشيدرات',saved:'محفوظة',listedSub:'محفوظة من التشغيلات اللي قبل',noneYet:'ما فيه شي محفوظ للحين',madeBefore:'تتجهز قبل ما يفتح العالم',firstMakes:'أول تشغيل يجهزها (تقريبًا <span class="n">8</span> دقايق)',
+ prepRun:'نجهّز…',prepLeft:'باقي تقريبًا {t}',prepDone:'كلها جاهزة',prepFail:'ما تجهزت',prepFailSub:'اللعبة تجهزها وهي تفتح',prepSkip:'تخطيت',prepSkipSub:'الباقي تكمله اللعبة',whenReady:'تبدأ أول ما تجهز',unitMin:'دقيقة',unitSec:'ثانية',readyN:'جاهزة',
+ play:'العب',playing:'شغالة…',pickFolder:'اختر مجلد اللعبة',
+ ctlT:'الأزرار',ctlP:'أزرار الكيبورد والماوس (<bdi>controls.ini</bdi>). اضغط على الزر، بعدين اضغط الزر الجديد.',press:'اضغط زر…',
+ sens:'حساسية النظر',ads_sensitivity:'حساسية التصويب',walk_scale:'سرعة المشي',invert_y:'اعكس النظر فوق/تحت',wheel_invert:'اعكس عجلة الماوس',
+ vehicle_auto_center:'كاميرا السيارة ترجع للنص',keyboard_driving:'السواقة بالكيبورد',lmb_melee:'الضغطة اليسار تضرب',
+ setT:'الإعدادات',setConsole:'الجهاز',setConsoleHint:'التلقائي يختار من كرتك: <span class="n">16</span> جيجا أو أكثر يلعب على القوي.',cHi:'قوي · <span class="n">16</span> جيجا',cLo:'خفيف · <span class="n">10</span> جيجا',cHiS:'قوي',cLoS:'خفيف',setInput:'التحكم',
+ setInputHint:'التلقائي يختار الذراع الموصول، ولو ما فيه ذراع يصير كيبورد وماوس. وهو نفسه <bdi>Controls</bdi> و <bdi>On-screen buttons</bdi> في <bdi>F1</bdi>.',setLang:'اللغة',change:'غيّر',
+ setHeapHint:'كروت NVIDIA تحتاج <span class="n">2048</span> ميجا. أول ما تضغط العب، ويندوز يسألك مرة وحدة عشان يضبطها.',playFolder:'مجلد اللعب',open:'افتح',auto:'تلقائي',
+ logsT:'السجلات',logsP:'كل تشغيل للعبة يكتب سجل. اضغط عليه عشان يفتح.',noLogs:'ما فيه سجلات للحين.',openFolder:'افتح المجلد',
+ aboutLine:'لانشر wooL',credits:'مسوّى باستخدام',versions:'النسخ',verT:'النسخ',verP:'كل تحديث يحفظ النسخة اللي قبله هنا، عشان تقدر ترجع لها.',verCur:'الحالية',verRestore:'ارجع لها',verDelete:'احذف',verCancel:'إلغاء',verRestoreNow:'ارجع الحين',verWarn:'أول تشغيل بعدها ممكن يعيد ترجمة الشيدرات (من 3 إلى 8 دقايق). اللانشر بيتسكّر وينفتح من جديد.',verDelAsk:'تحذف هالنسخة المحفوظة؟ ما تقدر ترجعها بعدين.',verNone:'ما فيه نسخ محفوظة للحين. كل تحديث يحفظ النسخة اللي قبله هنا.',setKeep:'عدد النسخ المحفوظة',setKeepHint:'النسخ الأقدم تنحذف لحالها.',heapUnread:'ما انقرأت',t_verDone:'رجعت النسخة المحفوظة.',t_delFailed:'ما قدرنا نحذفها.',discord:'انضم لمجتمعنا في ديسكورد',updT:'فيه تحديث جديد',updBtn:'حمّل وحدّث',updRetry:'جرّب مرة ثانية',updLater:'بعدين',updGet:'جاري التحميل…',updInstall:'جاري تركيب التحديث، واللانشر بيفتح من جديد.',t_updBad:'الملف اللي نزل ما يطابق بصمته، فما تغيّر شي.',t_updBadZip:'ما قدرنا نقرأ ملف التحديث، فما تغيّر شي.',t_updFail:'ما قدرنا نحمّل التحديث، فما تغيّر شي.',t_updBusy:'سكّر اللعبة أول، وبعدين حدّث.',t_updDone:'تم تحديث wooL.',t_updRolled:'التحديث ما زبط، فرجّعنا النسخة اللي قبله.',t_updWait:'اللعبة كانت مفتوحة، فما انركّب التحديث.',
+ t_noGame:'المجلد هذا ما فيه game_scarlett_master.exe.',t_saveFailed:'ما قدرنا نحفظ الملف.',t_noWool:'wool.exe مو جنب اللانشر.',t_startFailed:'ما قدرنا نشغّل اللعبة.',
+ a:{move_up:'قدّام',move_down:'ورا',move_left:'يسار',move_right:'يمين',sprint:'ركض',confirm:'تأكيد',jump:'نط',reload:'تعبئة',cancel:'رجوع',
+  enter_vehicle:'ركوب السيارة',interact:'تفاعل',weapon_wheel:'عجلة الأسلحة',cover:'احتماء',crouch:'انحناء',look_behind:'شوف ورا',focus:'تركيز',view:'زاوية الكاميرا',
+  menu:'القائمة',pause:'إيقاف مؤقت',map:'الخريطة',aim_key:'تصويب',shoot_key:'إطلاق',dpad_up:'الأسهم فوق',dpad_down:'الأسهم تحت',dpad_left:'الأسهم يسار',dpad_right:'الأسهم يمين',
+  melee:'ضرب',horn:'البوري',radio_wheel:'الراديو',headlights:'الأنوار',walk:'مشي'}},
+es:{name:'Español',dir:'ltr',home:'Inicio',controls:'Controles',settings:'Ajustes',logs:'Registros',about:'Acerca de',folder:'Carpeta del juego',noFolder:'Sin elegir',
+ xbox:'Mando de Xbox',ps:'Mando de PlayStation',kbm:'Teclado y ratón',connected:'conectado',noPad:'sin mando',chosen:'elegido por ti',
+ fromCard:'según tu gráfica · {n} GB',cardUnknown:'gráfica no leída',readyT:'Listo para jugar',readyP:'Detectamos tu PC y tu mando.',readyPkbm:'Detectamos tu PC. Juegas con teclado y ratón.',
+ pickT:'Elige la carpeta del juego',pickP:'Elige la carpeta con game_scarlett_master.exe. Solo se pregunta una vez.',runT:'Jugando',runP:'El juego está en marcha. Esta ventana vuelve al cerrarlo.',
+ errT:'El juego se cerró con un error',errP:'Su registro está en Registros: <a data-open>ábrelo</a>.',
+ console:'Consola',input:'Control',shaderMem:'Memoria de shaders',mb:'MB',set:'ajustada',unset:'Windows pregunta una vez al jugar',noNv:'Sin gráfica NVIDIA',wait:'comprobando…',
+ shaders:'Shaders',saved:'guardados',listedSub:'Guardados de partidas anteriores',noneYet:'Aún no hay ninguno',madeBefore:'Se preparan antes de abrir el mundo',firstMakes:'El primer inicio los prepara (unos 8 min)',
+ prepRun:'Preparando…',prepLeft:'quedan unos {t}',prepDone:'Todo listo',prepFail:'No preparados',prepFailSub:'El juego los prepara al iniciar',prepSkip:'Omitido',prepSkipSub:'El juego prepara el resto',whenReady:'Empieza cuando esté listo',unitMin:'min',unitSec:'s',readyN:'listos',
+ play:'Jugar',playing:'Jugando…',pickFolder:'Elegir carpeta',ctlT:'Controles',ctlP:'Teclas de teclado y ratón (controls.ini). Pulsa una tecla y luego la nueva.',press:'Pulsa una tecla…',
+ sens:'Sensibilidad de cámara',ads_sensitivity:'Sensibilidad al apuntar',walk_scale:'Velocidad al caminar',invert_y:'Invertir eje vertical',wheel_invert:'Invertir rueda',
+ vehicle_auto_center:'Centrar cámara del vehículo',keyboard_driving:'Conducir con teclado',lmb_melee:'Clic izquierdo golpea',
+ setT:'Ajustes',setConsole:'Consola',setConsoleHint:'Automático elige por tu gráfica: con 16 GB o más juega en Alto.',cHi:'Alto · 16 GB',cLo:'Ligero · 10 GB',cHiS:'Alto',cLoS:'Ligero',setInput:'Controles',
+ setInputHint:'Automático usa el mando conectado; sin mando, teclado y ratón. Es lo mismo que Controles y Botones en pantalla en F1.',setLang:'Idioma',change:'Cambiar',
+ setHeapHint:'Las gráficas NVIDIA necesitan 2048 MB. Al jugar por primera vez, Windows pregunta una vez.',playFolder:'Carpeta de juego',open:'Abrir',auto:'Automático',
+ logsT:'Registros',logsP:'Cada partida escribe uno. Haz clic para abrirlo.',noLogs:'Aún no hay registros.',openFolder:'Abrir carpeta',
+ aboutLine:'Lanzador de wooL',credits:'Hecho con',versions:'Versiones',verT:'Versiones',verP:'Cada actualización guarda aquí la versión anterior, para que puedas volver a ella.',verCur:'Actual',verRestore:'Restaurar',verDelete:'Eliminar',verCancel:'Cancelar',verRestoreNow:'Restaurar ahora',verWarn:'El primer inicio después puede volver a traducir los shaders (de 3 a 8 minutos). El lanzador se cerrará y se abrirá de nuevo.',verDelAsk:'¿Eliminar esta versión guardada? No se puede deshacer.',verNone:'Aún no hay versiones guardadas. Cada actualización guarda aquí la anterior.',setKeep:'Versiones guardadas',setKeepHint:'Las versiones guardadas más antiguas se eliminan solas.',heapUnread:'no leído',t_verDone:'Se restauró la versión guardada.',t_delFailed:'No se pudo eliminar.',discord:'Únete a nuestro Discord',updT:'Actualización disponible',updBtn:'Descargar y actualizar',updRetry:'Reintentar',updLater:'Más tarde',updGet:'Descargando…',updInstall:'Instalando la actualización. El lanzador se abrirá de nuevo.',t_updBad:'La descarga no coincide con su suma de comprobación. No se cambió nada.',t_updBadZip:'No se pudo leer el paquete de actualización. No se cambió nada.',t_updFail:'No se pudo descargar la actualización. No se cambió nada.',t_updBusy:'Cierra el juego primero y luego actualiza.',t_updDone:'wooL se actualizó.',t_updRolled:'La actualización falló y se restauró la versión anterior.',t_updWait:'El juego seguía abierto, así que no se instaló la actualización.',
+ t_noGame:'Esa carpeta no tiene game_scarlett_master.exe.',t_saveFailed:'No se pudo guardar.',t_noWool:'wool.exe no está junto al lanzador.',t_startFailed:'No se pudo iniciar el juego.'},
+ko:{name:'한국어',dir:'ltr',home:'홈',controls:'조작',settings:'설정',logs:'로그',about:'정보',folder:'게임 폴더',noFolder:'선택 안 됨',
+ xbox:'Xbox 컨트롤러',ps:'PlayStation 컨트롤러',kbm:'키보드와 마우스',connected:'연결됨',noPad:'컨트롤러 없음',chosen:'직접 선택',
+ fromCard:'그래픽카드 기준 · {n} GB',cardUnknown:'그래픽카드 확인 불가',readyT:'플레이 준비 완료',readyP:'PC와 컨트롤러를 찾았습니다.',readyPkbm:'PC를 찾았습니다. 키보드와 마우스로 플레이합니다.',
+ pickT:'게임 폴더 선택',pickP:'game_scarlett_master.exe가 있는 폴더를 고르세요. 한 번만 묻습니다.',runT:'플레이 중',runP:'게임이 실행 중입니다. 게임을 닫으면 이 창이 돌아옵니다.',
+ errT:'게임이 오류로 종료됨',errP:'로그에서 확인하세요: <a data-open>열기</a>.',
+ console:'콘솔',input:'입력',shaderMem:'셰이더 메모리',mb:'MB',set:'설정됨',unset:'플레이 시 Windows가 한 번 묻습니다',noNv:'NVIDIA 그래픽카드 아님',wait:'확인 중…',
+ shaders:'셰이더',saved:'저장됨',listedSub:'이전 실행에서 저장됨',noneYet:'아직 저장된 것 없음',madeBefore:'월드가 열리기 전에 준비됨',firstMakes:'첫 실행 때 준비 (약 8분)',
+ prepRun:'준비 중…',prepLeft:'약 {t} 남음',prepDone:'모두 준비됨',prepFail:'준비 안 됨',prepFailSub:'게임이 시작하며 준비합니다',prepSkip:'건너뜀',prepSkipSub:'나머지는 게임이 준비합니다',whenReady:'준비되면 시작',unitMin:'분',unitSec:'초',readyN:'준비됨',
+ play:'플레이',playing:'플레이 중…',pickFolder:'게임 폴더 선택',ctlT:'조작',ctlP:'키보드와 마우스 키 (controls.ini). 키를 누른 뒤 새 키를 누르세요.',press:'키를 누르세요…',
+ sens:'시점 감도',ads_sensitivity:'조준 감도',walk_scale:'걷기 속도',invert_y:'상하 반전',wheel_invert:'휠 반전',vehicle_auto_center:'차량 카메라 자동 정렬',keyboard_driving:'키보드 운전',lmb_melee:'왼쪽 클릭으로 주먹',
+ setT:'설정',setConsole:'콘솔',setConsoleHint:'자동은 그래픽카드로 고릅니다: 16 GB 이상이면 높음.',cHi:'높음 · 16 GB',cLo:'가벼움 · 10 GB',cHiS:'높음',cLoS:'가벼움',setInput:'조작',setInputHint:'자동은 연결된 컨트롤러를 쓰고, 없으면 키보드와 마우스. F1의 <bdi>Controls</bdi>, <bdi>On-screen buttons</bdi>와 같습니다.',setLang:'언어',change:'변경',
+ setHeapHint:'NVIDIA 그래픽카드는 2048 MB가 필요합니다. 처음 플레이할 때 Windows가 한 번 묻습니다.',playFolder:'플레이 폴더',open:'열기',auto:'자동',
+ logsT:'로그',logsP:'게임을 실행할 때마다 하나씩 기록됩니다. 클릭해서 여세요.',noLogs:'아직 로그가 없습니다.',openFolder:'폴더 열기',
+ aboutLine:'wooL 런처',credits:'사용한 것',versions:'버전',verT:'버전',verP:'업데이트할 때마다 이전 버전이 여기에 보관되어 되돌아갈 수 있습니다.',verCur:'현재',verRestore:'복원',verDelete:'삭제',verCancel:'취소',verRestoreNow:'지금 복원',verWarn:'복원 후 첫 실행 때 셰이더를 다시 변환할 수 있습니다(3~8분). 런처가 닫혔다가 다시 열립니다.',verDelAsk:'이 저장된 버전을 삭제할까요? 되돌릴 수 없습니다.',verNone:'아직 저장된 버전이 없습니다. 업데이트할 때마다 이전 버전이 여기에 보관됩니다.',setKeep:'보관할 버전 수',setKeepHint:'오래된 저장 버전은 자동으로 삭제됩니다.',heapUnread:'읽지 못함',t_verDone:'저장된 버전으로 복원했습니다.',t_delFailed:'삭제할 수 없습니다.',discord:'디스코드 커뮤니티 참여',updT:'업데이트 가능',updBtn:'다운로드 및 업데이트',updRetry:'다시 시도',updLater:'나중에',updGet:'다운로드 중…',updInstall:'업데이트를 설치하는 중입니다. 런처가 다시 열립니다.',t_updBad:'다운로드한 파일이 체크섬과 일치하지 않습니다. 변경된 것은 없습니다.',t_updBadZip:'업데이트 패키지를 읽을 수 없습니다. 변경된 것은 없습니다.',t_updFail:'업데이트를 다운로드할 수 없습니다. 변경된 것은 없습니다.',t_updBusy:'먼저 게임을 닫은 후 업데이트하세요.',t_updDone:'wooL이 업데이트되었습니다.',t_updRolled:'업데이트에 실패하여 이전 버전으로 되돌렸습니다.',t_updWait:'게임이 열려 있어 업데이트를 설치하지 않았습니다.',
+ t_noGame:'그 폴더에 game_scarlett_master.exe가 없습니다.',t_saveFailed:'저장하지 못했습니다.',t_noWool:'런처 옆에 wool.exe가 없습니다.',t_startFailed:'게임을 시작하지 못했습니다.'},
+zh:{name:'简体中文',dir:'ltr',home:'主页',controls:'按键',settings:'设置',logs:'日志',about:'关于',folder:'游戏文件夹',noFolder:'尚未选择',
+ xbox:'Xbox 手柄',ps:'PlayStation 手柄',kbm:'键盘和鼠标',connected:'已连接',noPad:'未发现手柄',chosen:'手动选择',
+ fromCard:'根据显卡 · {n} GB',cardUnknown:'无法读取显卡',readyT:'准备就绪',readyP:'已检测到你的电脑和手柄。',readyPkbm:'已检测到你的电脑。使用键盘和鼠标游玩。',
+ pickT:'选择游戏文件夹',pickP:'选择包含 game_scarlett_master.exe 的文件夹。只需一次。',runT:'游戏中',runP:'游戏正在运行。关闭游戏后此窗口会回来。',
+ errT:'游戏因错误关闭',errP:'日志在“日志”页：<a data-open>打开</a>。',
+ console:'主机',input:'输入',shaderMem:'着色器内存',mb:'MB',set:'已设置',unset:'首次游玩时 Windows 会询问一次',noNv:'非 NVIDIA 显卡',wait:'检查中…',
+ shaders:'着色器',saved:'已保存',listedSub:'来自之前的运行',noneYet:'尚未保存',madeBefore:'在进入世界前准备好',firstMakes:'首次启动时准备（约 8 分钟）',
+ prepRun:'准备中…',prepLeft:'约剩 {t}',prepDone:'全部就绪',prepFail:'未准备',prepFailSub:'游戏启动时自行准备',prepSkip:'已跳过',prepSkipSub:'其余由游戏准备',whenReady:'就绪后开始',unitMin:'分钟',unitSec:'秒',readyN:'已就绪',
+ play:'开始游戏',playing:'游戏中…',pickFolder:'选择游戏文件夹',ctlT:'按键',ctlP:'键盘和鼠标按键（controls.ini）。点击按键，再按新的键。',press:'请按键…',
+ sens:'视角灵敏度',ads_sensitivity:'瞄准灵敏度',walk_scale:'步行速度',invert_y:'反转上下视角',wheel_invert:'反转滚轮',vehicle_auto_center:'载具镜头自动回正',keyboard_driving:'键盘驾驶',lmb_melee:'左键出拳',
+ setT:'设置',setConsole:'主机',setConsoleHint:'自动根据显卡选择：16 GB 及以上为高。',cHi:'高 · 16 GB',cLo:'轻量 · 10 GB',cHiS:'高',cLoS:'轻量',setInput:'操作方式',setInputHint:'自动使用已连接的手柄；没有手柄则用键盘和鼠标。与 F1 中的操作方式和屏幕上的按钮相同。',setLang:'语言',change:'更改',
+ setHeapHint:'NVIDIA 显卡需要 2048 MB。首次游玩时 Windows 会询问一次。',playFolder:'游戏数据文件夹',open:'打开',auto:'自动',
+ logsT:'日志',logsP:'每次运行游戏都会写一个日志。点击打开。',noLogs:'还没有日志。',openFolder:'打开文件夹',
+ aboutLine:'wooL 启动器',credits:'使用了',versions:'版本',verT:'版本',verP:'每次更新都会在此保存之前的版本，方便你回退。',verCur:'当前',verRestore:'恢复',verDelete:'删除',verCancel:'取消',verRestoreNow:'立即恢复',verWarn:'恢复后的首次启动可能会重新转换着色器（3 到 8 分钟）。启动器将关闭并重新打开。',verDelAsk:'删除这个已保存的版本？此操作无法撤销。',verNone:'还没有保存的版本。每次更新都会在此保存之前的版本。',setKeep:'保留的版本数',setKeepHint:'较旧的已保存版本会自动删除。',heapUnread:'未读取',t_verDone:'已恢复到保存的版本。',t_delFailed:'无法删除。',discord:'加入我们的 Discord 社区',updT:'有可用更新',updBtn:'下载并更新',updRetry:'重试',updLater:'稍后',updGet:'正在下载…',updInstall:'正在安装更新，启动器将重新打开。',t_updBad:'下载的文件与校验值不符，未做任何更改。',t_updBadZip:'无法读取更新包，未做任何更改。',t_updFail:'无法下载更新，未做任何更改。',t_updBusy:'请先关闭游戏再更新。',t_updDone:'wooL 已更新。',t_updRolled:'更新失败，已恢复到之前的版本。',t_updWait:'游戏仍在运行，因此未安装更新。',
+ t_noGame:'该文件夹中没有 game_scarlett_master.exe。',t_saveFailed:'无法保存。',t_noWool:'启动器旁没有 wool.exe。',t_startFailed:'无法启动游戏。'},
+ja:{name:'日本語',dir:'ltr',home:'ホーム',controls:'操作',settings:'設定',logs:'ログ',about:'情報',folder:'ゲームフォルダー',noFolder:'未選択',
+ xbox:'Xbox コントローラー',ps:'PlayStation コントローラー',kbm:'キーボードとマウス',connected:'接続済み',noPad:'コントローラーなし',chosen:'手動で選択',
+ fromCard:'GPU から · {n} GB',cardUnknown:'GPU を読み取れません',readyT:'プレイ準備完了',readyP:'PC とコントローラーを検出しました。',readyPkbm:'PC を検出しました。キーボードとマウスでプレイします。',
+ pickT:'ゲームフォルダーを選択',pickP:'game_scarlett_master.exe があるフォルダーを選んでください。一度だけです。',runT:'プレイ中',runP:'ゲームを実行中です。閉じるとこのウィンドウが戻ります。',
+ errT:'ゲームがエラーで終了しました',errP:'ログは「ログ」にあります：<a data-open>開く</a>。',
+ console:'本体',input:'入力',shaderMem:'シェーダーメモリ',mb:'MB',set:'設定済み',unset:'プレイ時に Windows が一度だけ確認',noNv:'NVIDIA 以外の GPU',wait:'確認中…',
+ shaders:'シェーダー',saved:'保存済み',listedSub:'前回までの実行から保存',noneYet:'まだ保存なし',madeBefore:'ワールドが開く前に準備',firstMakes:'初回起動で準備（約 8 分）',
+ prepRun:'準備中…',prepLeft:'残り約 {t}',prepDone:'すべて準備完了',prepFail:'準備できませんでした',prepFailSub:'ゲームが起動時に準備します',prepSkip:'スキップ',prepSkipSub:'残りはゲームが準備します',whenReady:'準備ができたら開始',unitMin:'分',unitSec:'秒',readyN:'準備完了',
+ play:'プレイ',playing:'プレイ中…',pickFolder:'フォルダーを選択',ctlT:'操作',ctlP:'キーボードとマウスのキー（controls.ini）。キーをクリックして新しいキーを押してください。',press:'キーを押してください…',
+ sens:'視点感度',ads_sensitivity:'エイム感度',walk_scale:'歩く速さ',invert_y:'上下反転',wheel_invert:'ホイール反転',vehicle_auto_center:'車両カメラの自動センター',keyboard_driving:'キーボード運転',lmb_melee:'左クリックでパンチ',
+ setT:'設定',setConsole:'本体',setConsoleHint:'自動は GPU で選びます：16 GB 以上なら高。',cHi:'高 · 16 GB',cLo:'軽量 · 10 GB',cHiS:'高',cLoS:'軽量',setInput:'操作',setInputHint:'自動は接続中のコントローラーを使い、なければキーボードとマウス。F1 の <bdi>Controls</bdi> と <bdi>On-screen buttons</bdi> と同じです。',setLang:'言語',change:'変更',
+ setHeapHint:'NVIDIA の GPU には 2048 MB が必要です。初回プレイ時に Windows が一度確認します。',playFolder:'プレイフォルダー',open:'開く',auto:'自動',
+ logsT:'ログ',logsP:'ゲームを起動するたびに記録されます。クリックで開きます。',noLogs:'まだログはありません。',openFolder:'フォルダーを開く',
+ aboutLine:'wooL ランチャー',credits:'使用しているもの',versions:'バージョン',verT:'バージョン',verP:'更新のたびに以前のバージョンがここに保存され、戻すことができます。',verCur:'現在',verRestore:'復元',verDelete:'削除',verCancel:'キャンセル',verRestoreNow:'今すぐ復元',verWarn:'復元後の最初の起動でシェーダーが再変換されることがあります（3〜8分）。ランチャーは閉じてから再び開きます。',verDelAsk:'この保存済みバージョンを削除しますか？元に戻せません。',verNone:'保存済みのバージョンはまだありません。更新のたびに以前のバージョンがここに保存されます。',setKeep:'保存するバージョン数',setKeepHint:'古い保存済みバージョンは自動で削除されます。',heapUnread:'読み取れません',t_verDone:'保存済みのバージョンに戻しました。',t_delFailed:'削除できませんでした。',discord:'Discordコミュニティに参加',updT:'アップデートがあります',updBtn:'ダウンロードして更新',updRetry:'再試行',updLater:'あとで',updGet:'ダウンロード中…',updInstall:'アップデートをインストールしています。ランチャーが再び開きます。',t_updBad:'ダウンロードしたファイルがチェックサムと一致しません。何も変更されていません。',t_updBadZip:'アップデートパッケージを読み込めませんでした。何も変更されていません。',t_updFail:'アップデートをダウンロードできませんでした。何も変更されていません。',t_updBusy:'先にゲームを閉じてから更新してください。',t_updDone:'wooLを更新しました。',t_updRolled:'アップデートに失敗したため、以前のバージョンに戻しました。',t_updWait:'ゲームが開いていたため、アップデートはインストールされませんでした。',
+ t_noGame:'そのフォルダーに game_scarlett_master.exe がありません。',t_saveFailed:'保存できませんでした。',t_noWool:'ランチャーの横に wool.exe がありません。',t_startFailed:'ゲームを起動できませんでした。'},
+ru:{name:'Русский',dir:'ltr',home:'Главная',controls:'Управление',settings:'Настройки',logs:'Журналы',about:'О программе',folder:'Папка игры',noFolder:'Не выбрана',
+ xbox:'Геймпад Xbox',ps:'Геймпад PlayStation',kbm:'Клавиатура и мышь',connected:'подключён',noPad:'геймпад не найден',chosen:'выбрано вами',
+ fromCard:'по видеокарте · {n} ГБ',cardUnknown:'видеокарта не прочитана',readyT:'Готово к игре',readyP:'Мы нашли ваш ПК и геймпад.',readyPkbm:'Мы нашли ваш ПК. Вы играете на клавиатуре и мыши.',
+ pickT:'Выберите папку игры',pickP:'Укажите папку с game_scarlett_master.exe. Спросим один раз.',runT:'Идёт игра',runP:'Игра запущена. Это окно вернётся, когда вы её закроете.',
+ errT:'Игра закрылась с ошибкой',errP:'Журнал в разделе «Журналы»: <a data-open>открыть</a>.',
+ console:'Консоль',input:'Ввод',shaderMem:'Память шейдеров',mb:'МБ',set:'задана',unset:'Windows спросит один раз при запуске',noNv:'Не NVIDIA',wait:'проверка…',
+ shaders:'Шейдеры',saved:'сохранено',listedSub:'Сохранены с прошлых запусков',noneYet:'Пока не сохранены',madeBefore:'Готовятся до открытия мира',firstMakes:'Первый запуск готовит их (около 8 мин)',
+ prepRun:'Подготовка…',prepLeft:'осталось около {t}',prepDone:'Всё готово',prepFail:'Не подготовлено',prepFailSub:'Игра подготовит их при запуске',prepSkip:'Пропущено',prepSkipSub:'Остальное подготовит игра',whenReady:'Начнётся, когда будет готово',unitMin:'мин',unitSec:'с',readyN:'готово',
+ play:'Играть',playing:'Идёт игра…',pickFolder:'Выбрать папку',ctlT:'Управление',ctlP:'Клавиши клавиатуры и мыши (controls.ini). Нажмите на клавишу, затем новую.',press:'Нажмите клавишу…',
+ sens:'Чувствительность обзора',ads_sensitivity:'Чувствительность прицела',walk_scale:'Скорость шага',invert_y:'Инверсия по вертикали',wheel_invert:'Инверсия колёсика',vehicle_auto_center:'Автоцентр камеры в машине',keyboard_driving:'Вождение с клавиатуры',lmb_melee:'ЛКМ — удар',
+ setT:'Настройки',setConsole:'Консоль',setConsoleHint:'Авто выбирает по видеокарте: 16 ГБ и больше — Высокий.',cHi:'Высокий · 16 ГБ',cLo:'Лёгкий · 10 ГБ',cHiS:'Высокий',cLoS:'Лёгкий',setInput:'Управление',setInputHint:'Авто берёт подключённый геймпад; без него — клавиатура и мышь. То же, что «Управление» и «Кнопки на экране» в F1.',setLang:'Язык',change:'Изменить',
+ setHeapHint:'Видеокартам NVIDIA нужно 2048 МБ. При первом запуске Windows спросит один раз.',playFolder:'Папка wooL',open:'Открыть',auto:'Авто',
+ logsT:'Журналы',logsP:'Каждый запуск пишет журнал. Нажмите, чтобы открыть.',noLogs:'Журналов пока нет.',openFolder:'Открыть папку',
+ aboutLine:'Лаунчер wooL',credits:'Сделано с',versions:'Версии',verT:'Версии',verP:'Каждое обновление сохраняет здесь прежнюю версию, чтобы к ней можно было вернуться.',verCur:'Текущая',verRestore:'Вернуть',verDelete:'Удалить',verCancel:'Отмена',verRestoreNow:'Вернуть сейчас',verWarn:'Первый запуск после этого может заново перевести шейдеры (от 3 до 8 минут). Лаунчер закроется и откроется снова.',verDelAsk:'Удалить эту сохранённую версию? Это нельзя отменить.',verNone:'Сохранённых версий пока нет. Каждое обновление сохраняет здесь прежнюю.',setKeep:'Хранить версий',setKeepHint:'Более старые сохранённые версии удаляются сами.',heapUnread:'не прочитано',t_verDone:'Сохранённая версия возвращена.',t_delFailed:'Не удалось удалить.',discord:'Присоединяйтесь к нашему Discord',updT:'Доступно обновление',updBtn:'Скачать и обновить',updRetry:'Повторить',updLater:'Позже',updGet:'Загрузка…',updInstall:'Устанавливается обновление. Лаунчер откроется снова.',t_updBad:'Загруженный файл не совпал с контрольной суммой. Ничего не изменено.',t_updBadZip:'Не удалось прочитать пакет обновления. Ничего не изменено.',t_updFail:'Не удалось скачать обновление. Ничего не изменено.',t_updBusy:'Сначала закройте игру, затем обновите.',t_updDone:'wooL обновлён.',t_updRolled:'Обновление не удалось, возвращена прежняя версия.',t_updWait:'Игра была открыта, поэтому обновление не установлено.',
+ t_noGame:'В этой папке нет game_scarlett_master.exe.',t_saveFailed:'Не удалось сохранить.',t_noWool:'Рядом с лаунчером нет wool.exe.',t_startFailed:'Не удалось запустить игру.'},
+de:{name:'Deutsch',dir:'ltr',home:'Start',controls:'Steuerung',settings:'Einstellungen',logs:'Protokolle',about:'Über',folder:'Spielordner',noFolder:'Noch nicht gewählt',
+ xbox:'Xbox-Controller',ps:'PlayStation-Controller',kbm:'Tastatur & Maus',connected:'verbunden',noPad:'kein Controller gefunden',chosen:'von dir gewählt',
+ fromCard:'nach deiner Grafikkarte · {n} GB',cardUnknown:'Grafikkarte nicht gelesen',
+ readyT:'Bereit zum Spielen',readyP:'Wir haben deinen PC und deinen Controller erkannt.',readyPkbm:'Wir haben deinen PC erkannt. Du spielst mit Tastatur und Maus.',
+ pickT:'Spielordner wählen',pickP:'Wähle den Ordner mit game_scarlett_master.exe. Wird nur einmal gefragt.',
+ runT:'Läuft',runP:'Das Spiel läuft. Dieses Fenster kommt zurück, wenn es schließt.',
+ errT:'Das Spiel wurde mit einem Fehler beendet',errP:'Sein Protokoll ist unter Protokolle: <a data-open>öffnen</a>.',
+ console:'Konsole',input:'Eingabe',shaderMem:'Shader-Speicher',mb:'MB',set:'gesetzt',unset:'Windows fragt einmal beim Spielen',noNv:'Keine NVIDIA-Karte',wait:'wird geprüft…',
+ shaders:'Shader',saved:'gespeichert',listedSub:'Aus früheren Starts gespeichert',noneYet:'Noch keine gespeichert',madeBefore:'Werden vor dem Öffnen der Welt erstellt',firstMakes:'Der erste Start erstellt sie (etwa 8 Min.)',
+ prepRun:'Wird vorbereitet…',prepLeft:'noch etwa {t}',prepDone:'Alles bereit',prepFail:'Nicht vorbereitet',prepFailSub:'Das Spiel erstellt sie beim Start',prepSkip:'Übersprungen',prepSkipSub:'Den Rest erstellt das Spiel',whenReady:'Startet, sobald bereit',unitMin:'Min.',unitSec:'s',readyN:'bereit',
+ play:'Spielen',playing:'Läuft…',pickFolder:'Spielordner wählen',
+ ctlT:'Steuerung',ctlP:'Tasten für Tastatur und Maus (controls.ini). Klicke eine Taste und drücke dann die neue.',press:'Taste drücken…',
+ sens:'Blickempfindlichkeit',ads_sensitivity:'Zielempfindlichkeit',walk_scale:'Gehgeschwindigkeit',invert_y:'Blick oben/unten umkehren',wheel_invert:'Mausrad umkehren',
+ vehicle_auto_center:'Fahrzeugkamera zentrieren',keyboard_driving:'Mit Tastatur fahren',lmb_melee:'Linksklick schlägt',
+ setT:'Einstellungen',setConsole:'Konsole',setConsoleHint:'Auto wählt nach deiner Grafikkarte: ab 16 GB spielt es auf Hoch.',cHi:'Hoch · 16 GB',cLo:'Leicht · 10 GB',cHiS:'Hoch',cLoS:'Leicht',setInput:'Steuerung',
+ setInputHint:'Auto nimmt den angeschlossenen Controller; ohne einen Tastatur und Maus. Dasselbe wie Steuerung und Tasten auf dem Bildschirm in F1.',setLang:'Sprache',change:'Ändern',
+ setHeapHint:'NVIDIA-Karten brauchen 2048 MB. Beim ersten Spielen fragt Windows einmal danach.',playFolder:'Spielordner',open:'Öffnen',auto:'Auto',
+ logsT:'Protokolle',logsP:'Jeder Spielstart schreibt eins. Zum Öffnen klicken.',noLogs:'Noch keine Protokolle.',openFolder:'Ordner öffnen',
+ aboutLine:'wooL-Launcher',credits:'Gemacht mit',versions:'Versionen',verT:'Versionen',verP:'Jedes Update bewahrt hier die vorherige Version auf, damit du zurückkehren kannst.',verCur:'Aktuell',verRestore:'Wiederherstellen',verDelete:'Löschen',verCancel:'Abbrechen',verRestoreNow:'Jetzt wiederherstellen',verWarn:'Der erste Start danach kann die Shader neu übersetzen (3 bis 8 Minuten). Der Launcher schließt sich und öffnet sich wieder.',verDelAsk:'Diese gespeicherte Version löschen? Das lässt sich nicht rückgängig machen.',verNone:'Noch keine gespeicherten Versionen. Jedes Update bewahrt hier die vorherige auf.',setKeep:'Behaltene Versionen',setKeepHint:'Ältere gespeicherte Versionen werden von selbst gelöscht.',heapUnread:'nicht gelesen',t_verDone:'Die gespeicherte Version wurde wiederhergestellt.',t_delFailed:'Konnte nicht gelöscht werden.',discord:'Tritt unserem Discord bei',updT:'Update verfügbar',updBtn:'Herunterladen und aktualisieren',updRetry:'Erneut versuchen',updLater:'Später',updGet:'Wird heruntergeladen…',updInstall:'Das Update wird installiert. Der Launcher öffnet sich wieder.',t_updBad:'Der Download passt nicht zu seiner Prüfsumme. Nichts wurde geändert.',t_updBadZip:'Das Update-Paket konnte nicht gelesen werden. Nichts wurde geändert.',t_updFail:'Das Update konnte nicht heruntergeladen werden. Nichts wurde geändert.',t_updBusy:'Schließe zuerst das Spiel, dann aktualisiere.',t_updDone:'wooL wurde aktualisiert.',t_updRolled:'Das Update ist fehlgeschlagen, die vorherige Version wurde wiederhergestellt.',t_updWait:'Das Spiel war noch offen, daher wurde das Update nicht installiert.',
+ t_noGame:'In diesem Ordner ist kein game_scarlett_master.exe.',t_saveFailed:'Die Datei konnte nicht gespeichert werden.',t_noWool:'wool.exe liegt nicht neben dem Launcher.',t_startFailed:'Das Spiel konnte nicht gestartet werden.',
+ a:{move_up:'Vorwärts',move_down:'Rückwärts',move_left:'Links',move_right:'Rechts',sprint:'Sprinten',confirm:'Bestätigen',jump:'Springen',reload:'Nachladen',cancel:'Zurück',
+  enter_vehicle:'Einsteigen',interact:'Interagieren',weapon_wheel:'Waffenrad',cover:'Deckung',crouch:'Ducken',look_behind:'Zurückblicken',focus:'Fokus',view:'Kameraansicht',
+  menu:'Menü',pause:'Pause',map:'Karte',aim_key:'Zielen',shoot_key:'Schießen',dpad_up:'Steuerkreuz oben',dpad_down:'Steuerkreuz unten',dpad_left:'Steuerkreuz links',dpad_right:'Steuerkreuz rechts',
+  melee:'Nahkampf',horn:'Hupe',radio_wheel:'Radio',headlights:'Scheinwerfer',walk:'Gehen'}},
+fr:{name:'Français',dir:'ltr',home:'Accueil',controls:'Commandes',settings:'Paramètres',logs:'Journaux',about:'À propos',folder:'Dossier du jeu',noFolder:'Pas encore choisi',
+ xbox:'Manette Xbox',ps:'Manette PlayStation',kbm:'Clavier et souris',connected:'connectée',noPad:'aucune manette trouvée',chosen:'choisi par vous',
+ fromCard:'selon votre carte · {n} Go',cardUnknown:'carte non lue',
+ readyT:'Prêt à jouer',readyP:'Nous avons trouvé votre PC et votre manette.',readyPkbm:'Nous avons trouvé votre PC. Vous jouez au clavier et à la souris.',
+ pickT:'Choisissez le dossier du jeu',pickP:'Choisissez le dossier qui contient game_scarlett_master.exe. Demandé une seule fois.',
+ runT:'En jeu',runP:'Le jeu tourne. Cette fenêtre revient quand il se ferme.',
+ errT:'Le jeu s’est fermé sur une erreur',errP:'Son journal est dans Journaux : <a data-open>l’ouvrir</a>.',
+ console:'Console',input:'Contrôle',shaderMem:'Mémoire des shaders',mb:'Mo',set:'réglée',unset:'Windows demande une fois au lancement',noNv:'Pas de carte NVIDIA',wait:'vérification…',
+ shaders:'Shaders',saved:'enregistrés',listedSub:'Enregistrés lors des parties précédentes',noneYet:'Aucun enregistré',madeBefore:'Préparés avant l’ouverture du monde',firstMakes:'Le premier lancement les prépare (environ 8 min)',
+ prepRun:'Préparation…',prepLeft:'environ {t} restantes',prepDone:'Tout est prêt',prepFail:'Non préparés',prepFailSub:'Le jeu les prépare au démarrage',prepSkip:'Ignoré',prepSkipSub:'Le jeu prépare le reste',whenReady:'Démarre dès que prêt',unitMin:'min',unitSec:'s',readyN:'prêts',
+ play:'Jouer',playing:'En jeu…',pickFolder:'Choisir le dossier du jeu',
+ ctlT:'Commandes',ctlP:'Touches clavier et souris (controls.ini). Cliquez une touche, puis appuyez sur la nouvelle.',press:'Appuyez sur une touche…',
+ sens:'Sensibilité de la vue',ads_sensitivity:'Sensibilité en visée',walk_scale:'Vitesse de marche',invert_y:'Inverser haut/bas',wheel_invert:'Inverser la molette',
+ vehicle_auto_center:'Recentrer la caméra du véhicule',keyboard_driving:'Conduite au clavier',lmb_melee:'Clic gauche frappe',
+ setT:'Paramètres',setConsole:'Console',setConsoleHint:'Auto choisit selon votre carte : 16 Go ou plus joue en Élevé.',cHi:'Élevé · 16 Go',cLo:'Léger · 10 Go',cHiS:'Élevé',cLoS:'Léger',setInput:'Commandes',
+ setInputHint:'Auto prend la manette branchée ; sans manette, clavier et souris. Identique à Commandes et Boutons à l’écran dans F1.',setLang:'Langue',change:'Modifier',
+ setHeapHint:'Les cartes NVIDIA ont besoin de 2048 Mo. Le premier lancement le demande une fois à Windows.',playFolder:'Dossier de jeu',open:'Ouvrir',auto:'Auto',
+ logsT:'Journaux',logsP:'Chaque partie en écrit un. Cliquez pour l’ouvrir.',noLogs:'Pas encore de journaux.',openFolder:'Ouvrir le dossier',
+ aboutLine:'Lanceur wooL',credits:'Fait avec',versions:'Versions',verT:'Versions',verP:'Chaque mise à jour garde ici la version précédente pour que tu puisses y revenir.',verCur:'Actuelle',verRestore:'Restaurer',verDelete:'Supprimer',verCancel:'Annuler',verRestoreNow:'Restaurer maintenant',verWarn:'Le premier lancement après peut retraduire les shaders (3 à 8 minutes). Le lanceur va se fermer puis se rouvrir.',verDelAsk:'Supprimer cette version sauvegardée ? C’est définitif.',verNone:'Aucune version sauvegardée pour l’instant. Chaque mise à jour garde ici la précédente.',setKeep:'Versions conservées',setKeepHint:'Les versions sauvegardées plus anciennes sont supprimées automatiquement.',heapUnread:'non lu',t_verDone:'La version sauvegardée a été restaurée.',t_delFailed:'Impossible de la supprimer.',discord:'Rejoins notre Discord',updT:'Mise à jour disponible',updBtn:'Télécharger et mettre à jour',updRetry:'Réessayer',updLater:'Plus tard',updGet:'Téléchargement…',updInstall:'Installation de la mise à jour. Le lanceur va se rouvrir.',t_updBad:'Le téléchargement ne correspond pas à sa somme de contrôle. Rien n’a été modifié.',t_updBadZip:'Le paquet de mise à jour est illisible. Rien n’a été modifié.',t_updFail:'La mise à jour n’a pas pu être téléchargée. Rien n’a été modifié.',t_updBusy:'Ferme d’abord le jeu, puis mets à jour.',t_updDone:'wooL a été mis à jour.',t_updRolled:'La mise à jour a échoué, la version précédente a été remise.',t_updWait:'Le jeu était encore ouvert, la mise à jour n’a donc pas été installée.',
+ t_noGame:'Ce dossier ne contient pas game_scarlett_master.exe.',t_saveFailed:'Impossible d’enregistrer le fichier.',t_noWool:'wool.exe n’est pas à côté du lanceur.',t_startFailed:'Le jeu n’a pas pu démarrer.',
+ a:{move_up:'Avancer',move_down:'Reculer',move_left:'Gauche',move_right:'Droite',sprint:'Sprinter',confirm:'Valider',jump:'Sauter',reload:'Recharger',cancel:'Retour',
+  enter_vehicle:'Monter',interact:'Interagir',weapon_wheel:'Roue des armes',cover:'Couverture',crouch:'S’accroupir',look_behind:'Regarder derrière',focus:'Focus',view:'Vue caméra',
+  menu:'Menu',pause:'Pause',map:'Carte',aim_key:'Viser',shoot_key:'Tirer',dpad_up:'Croix haut',dpad_down:'Croix bas',dpad_left:'Croix gauche',dpad_right:'Croix droite',
+  melee:'Mêlée',horn:'Klaxon',radio_wheel:'Radio',headlights:'Phares',walk:'Marcher'}},
+pl:{name:'Polski',dir:'ltr',home:'Start',controls:'Sterowanie',settings:'Ustawienia',logs:'Logi',about:'O programie',folder:'Folder gry',noFolder:'Jeszcze nie wybrano',
+ xbox:'Kontroler Xbox',ps:'Kontroler PlayStation',kbm:'Klawiatura i mysz',connected:'podłączony',noPad:'nie znaleziono kontrolera',chosen:'wybrane przez ciebie',
+ fromCard:'według karty · {n} GB',cardUnknown:'nie odczytano karty',
+ readyT:'Gotowe do gry',readyP:'Znaleźliśmy twój PC i kontroler.',readyPkbm:'Znaleźliśmy twój PC. Grasz klawiaturą i myszą.',
+ pickT:'Wybierz folder gry',pickP:'Wybierz folder z game_scarlett_master.exe. Pytamy tylko raz.',
+ runT:'Gra działa',runP:'Gra jest uruchomiona. To okno wróci, gdy się zamknie.',
+ errT:'Gra zamknęła się z błędem',errP:'Jej log jest w Logach: <a data-open>otwórz go</a>.',
+ console:'Konsola',input:'Sterowanie',shaderMem:'Pamięć shaderów',mb:'MB',set:'ustawiona',unset:'Windows zapyta raz przy grze',noNv:'Brak karty NVIDIA',wait:'sprawdzanie…',
+ shaders:'Shadery',saved:'zapisane',listedSub:'Zapisane z poprzednich uruchomień',noneYet:'Jeszcze nic nie zapisano',madeBefore:'Przygotowane przed otwarciem świata',firstMakes:'Pierwsze uruchomienie je przygotuje (około 8 min)',
+ prepRun:'Przygotowywanie…',prepLeft:'zostało około {t}',prepDone:'Wszystko gotowe',prepFail:'Nie przygotowano',prepFailSub:'Gra przygotuje je przy starcie',prepSkip:'Pominięto',prepSkipSub:'Resztę przygotuje gra',whenReady:'Wystartuje, gdy będzie gotowe',unitMin:'min',unitSec:'s',readyN:'gotowe',
+ play:'Graj',playing:'Gra działa…',pickFolder:'Wybierz folder gry',
+ ctlT:'Sterowanie',ctlP:'Klawisze klawiatury i myszy (controls.ini). Kliknij klawisz, potem naciśnij nowy.',press:'Naciśnij klawisz…',
+ sens:'Czułość kamery',ads_sensitivity:'Czułość celowania',walk_scale:'Prędkość chodu',invert_y:'Odwróć oś pionową',wheel_invert:'Odwróć kółko myszy',
+ vehicle_auto_center:'Centrowanie kamery w pojeździe',keyboard_driving:'Jazda klawiaturą',lmb_melee:'Lewy przycisk uderza',
+ setT:'Ustawienia',setConsole:'Konsola',setConsoleHint:'Auto wybiera według karty: od 16 GB gra na Wysokim.',cHi:'Wysoki · 16 GB',cLo:'Lekki · 10 GB',cHiS:'Wysoki',cLoS:'Lekki',setInput:'Sterowanie',
+ setInputHint:'Auto bierze podłączony kontroler; bez niego klawiatura i mysz. To samo co Sterowanie i Przyciski na ekranie w F1.',setLang:'Język',change:'Zmień',
+ setHeapHint:'Karty NVIDIA potrzebują 2048 MB. Przy pierwszej grze Windows zapyta raz.',playFolder:'Folder gry',open:'Otwórz',auto:'Auto',
+ logsT:'Logi',logsP:'Każde uruchomienie gry zapisuje jeden. Kliknij, aby otworzyć.',noLogs:'Jeszcze brak logów.',openFolder:'Otwórz folder',
+ aboutLine:'Launcher wooL',credits:'Zrobione z',versions:'Wersje',verT:'Wersje',verP:'Każda aktualizacja zachowuje tu poprzednią wersję, żeby można było do niej wrócić.',verCur:'Obecna',verRestore:'Przywróć',verDelete:'Usuń',verCancel:'Anuluj',verRestoreNow:'Przywróć teraz',verWarn:'Pierwsze uruchomienie po tym może ponownie przetłumaczyć shadery (od 3 do 8 minut). Launcher zamknie się i otworzy ponownie.',verDelAsk:'Usunąć tę zapisaną wersję? Tego nie da się cofnąć.',verNone:'Nie ma jeszcze zapisanych wersji. Każda aktualizacja zachowuje tu poprzednią.',setKeep:'Zachowane wersje',setKeepHint:'Starsze zapisane wersje są usuwane same.',heapUnread:'nie odczytano',t_verDone:'Przywrócono zapisaną wersję.',t_delFailed:'Nie udało się usunąć.',discord:'Dołącz do naszego Discorda',updT:'Dostępna aktualizacja',updBtn:'Pobierz i zaktualizuj',updRetry:'Spróbuj ponownie',updLater:'Później',updGet:'Pobieranie…',updInstall:'Instalowanie aktualizacji. Launcher otworzy się ponownie.',t_updBad:'Pobrany plik nie zgadza się z sumą kontrolną. Nic nie zmieniono.',t_updBadZip:'Nie udało się odczytać paczki aktualizacji. Nic nie zmieniono.',t_updFail:'Nie udało się pobrać aktualizacji. Nic nie zmieniono.',t_updBusy:'Najpierw zamknij grę, potem zaktualizuj.',t_updDone:'wooL został zaktualizowany.',t_updRolled:'Aktualizacja nie powiodła się, przywrócono poprzednią wersję.',t_updWait:'Gra była otwarta, więc aktualizacja nie została zainstalowana.',
+ t_noGame:'W tym folderze nie ma game_scarlett_master.exe.',t_saveFailed:'Nie udało się zapisać pliku.',t_noWool:'wool.exe nie leży obok launchera.',t_startFailed:'Nie udało się uruchomić gry.',
+ a:{move_up:'Do przodu',move_down:'Do tyłu',move_left:'W lewo',move_right:'W prawo',sprint:'Sprint',confirm:'Zatwierdź',jump:'Skok',reload:'Przeładuj',cancel:'Wstecz',
+  enter_vehicle:'Wsiądź',interact:'Interakcja',weapon_wheel:'Koło broni',cover:'Osłona',crouch:'Kucanie',look_behind:'Spójrz za siebie',focus:'Skupienie',view:'Widok kamery',
+  menu:'Menu',pause:'Pauza',map:'Mapa',aim_key:'Celuj',shoot_key:'Strzał',dpad_up:'Krzyżak w górę',dpad_down:'Krzyżak w dół',dpad_left:'Krzyżak w lewo',dpad_right:'Krzyżak w prawo',
+  melee:'Walka wręcz',horn:'Klakson',radio_wheel:'Radio',headlights:'Światła',walk:'Chód'}},
+'pt-BR':{name:'Português (Brasil)',dir:'ltr',home:'Início',controls:'Controles',settings:'Configurações',logs:'Logs',about:'Sobre',folder:'Pasta do jogo',noFolder:'Ainda não escolhida',
+ xbox:'Controle Xbox',ps:'Controle PlayStation',kbm:'Teclado e mouse',connected:'conectado',noPad:'nenhum controle encontrado',chosen:'escolhido por você',
+ fromCard:'pela sua placa · {n} GB',cardUnknown:'placa não lida',
+ readyT:'Pronto para jogar',readyP:'Encontramos seu PC e seu controle.',readyPkbm:'Encontramos seu PC. Você joga com teclado e mouse.',
+ pickT:'Escolha a pasta do jogo',pickP:'Escolha a pasta que tem o game_scarlett_master.exe. Perguntado só uma vez.',
+ runT:'Jogando',runP:'O jogo está rodando. Esta janela volta quando ele fechar.',
+ errT:'O jogo fechou com um erro',errP:'O log dele está em Logs: <a data-open>abrir</a>.',
+ console:'Console',input:'Controle',shaderMem:'Memória de shaders',mb:'MB',set:'definida',unset:'O Windows pergunta uma vez ao jogar',noNv:'Sem placa NVIDIA',wait:'verificando…',
+ shaders:'Shaders',saved:'salvos',listedSub:'Salvos de sessões anteriores',noneYet:'Nenhum salvo ainda',madeBefore:'Preparados antes de o mundo abrir',firstMakes:'A primeira vez os prepara (cerca de 8 min)',
+ prepRun:'Preparando…',prepLeft:'faltam cerca de {t}',prepDone:'Tudo pronto',prepFail:'Não preparados',prepFailSub:'O jogo os prepara ao iniciar',prepSkip:'Pulado',prepSkipSub:'O jogo prepara o resto',whenReady:'Começa quando estiver pronto',unitMin:'min',unitSec:'s',readyN:'prontos',
+ play:'Jogar',playing:'Jogando…',pickFolder:'Escolher pasta do jogo',
+ ctlT:'Controles',ctlP:'Teclas de teclado e mouse (controls.ini). Clique numa tecla e depois aperte a nova.',press:'Aperte uma tecla…',
+ sens:'Sensibilidade da câmera',ads_sensitivity:'Sensibilidade ao mirar',walk_scale:'Velocidade ao andar',invert_y:'Inverter cima/baixo',wheel_invert:'Inverter roda do mouse',
+ vehicle_auto_center:'Centralizar câmera do veículo',keyboard_driving:'Dirigir com teclado',lmb_melee:'Clique esquerdo soca',
+ setT:'Configurações',setConsole:'Console',setConsoleHint:'Auto escolhe pela sua placa: com 16 GB ou mais joga no Alto.',cHi:'Alto · 16 GB',cLo:'Leve · 10 GB',cHiS:'Alto',cLoS:'Leve',setInput:'Controles',
+ setInputHint:'Auto usa o controle conectado; sem controle, teclado e mouse. É o mesmo que Controles e Botões na tela no F1.',setLang:'Idioma',change:'Alterar',
+ setHeapHint:'Placas NVIDIA precisam de 2048 MB. Na primeira vez que jogar, o Windows pergunta uma vez.',playFolder:'Pasta do jogo',open:'Abrir',auto:'Auto',
+ logsT:'Logs',logsP:'Cada sessão de jogo grava um. Clique para abrir.',noLogs:'Nenhum log ainda.',openFolder:'Abrir pasta',
+ aboutLine:'Launcher do wooL',credits:'Feito com',versions:'Versões',verT:'Versões',verP:'Cada atualização guarda aqui a versão anterior, para você poder voltar.',verCur:'Atual',verRestore:'Restaurar',verDelete:'Excluir',verCancel:'Cancelar',verRestoreNow:'Restaurar agora',verWarn:'A primeira abertura depois disso pode traduzir os shaders de novo (de 3 a 8 minutos). O launcher vai fechar e abrir de novo.',verDelAsk:'Excluir esta versão guardada? Não dá para desfazer.',verNone:'Ainda não há versões guardadas. Cada atualização guarda aqui a anterior.',setKeep:'Versões guardadas',setKeepHint:'As versões guardadas mais antigas são excluídas sozinhas.',heapUnread:'não lido',t_verDone:'A versão guardada foi restaurada.',t_delFailed:'Não foi possível excluir.',discord:'Entre no nosso Discord',updT:'Atualização disponível',updBtn:'Baixar e atualizar',updRetry:'Tentar de novo',updLater:'Depois',updGet:'Baixando…',updInstall:'Instalando a atualização. O launcher vai abrir de novo.',t_updBad:'O download não confere com a soma de verificação. Nada foi alterado.',t_updBadZip:'Não foi possível ler o pacote de atualização. Nada foi alterado.',t_updFail:'Não foi possível baixar a atualização. Nada foi alterado.',t_updBusy:'Feche o jogo primeiro e depois atualize.',t_updDone:'O wooL foi atualizado.',t_updRolled:'A atualização falhou e a versão anterior foi restaurada.',t_updWait:'O jogo ainda estava aberto, então a atualização não foi instalada.',
+ t_noGame:'Essa pasta não tem o game_scarlett_master.exe.',t_saveFailed:'Não foi possível salvar o arquivo.',t_noWool:'O wool.exe não está ao lado do launcher.',t_startFailed:'Não foi possível iniciar o jogo.',
+ a:{move_up:'Avançar',move_down:'Recuar',move_left:'Esquerda',move_right:'Direita',sprint:'Correr',confirm:'Confirmar',jump:'Pular',reload:'Recarregar',cancel:'Voltar',
+  enter_vehicle:'Entrar no veículo',interact:'Interagir',weapon_wheel:'Roda de armas',cover:'Cobertura',crouch:'Agachar',look_behind:'Olhar para trás',focus:'Foco',view:'Visão da câmera',
+  menu:'Menu',pause:'Pausa',map:'Mapa',aim_key:'Mirar',shoot_key:'Atirar',dpad_up:'Direcional cima',dpad_down:'Direcional baixo',dpad_left:'Direcional esquerda',dpad_right:'Direcional direita',
+  melee:'Corpo a corpo',horn:'Buzina',radio_wheel:'Rádio',headlights:'Faróis',walk:'Andar'}},
+tr:{name:'Türkçe',dir:'ltr',home:'Ana sayfa',controls:'Kontroller',settings:'Ayarlar',logs:'Kayıtlar',about:'Hakkında',folder:'Oyun klasörü',noFolder:'Henüz seçilmedi',
+ xbox:'Xbox kontrolcüsü',ps:'PlayStation kontrolcüsü',kbm:'Klavye ve fare',connected:'bağlı',noPad:'kontrolcü bulunamadı',chosen:'senin seçimin',
+ fromCard:'ekran kartına göre · {n} GB',cardUnknown:'kart okunamadı',
+ readyT:'Oynamaya hazır',readyP:'PC’ni ve kontrolcünü bulduk.',readyPkbm:'PC’ni bulduk. Klavye ve fareyle oynuyorsun.',
+ pickT:'Oyun klasörünü seç',pickP:'game_scarlett_master.exe olan klasörü seç. Yalnızca bir kez sorulur.',
+ runT:'Oynanıyor',runP:'Oyun çalışıyor. Kapanınca bu pencere geri gelir.',
+ errT:'Oyun bir hatayla kapandı',errP:'Kaydı Kayıtlar’da: <a data-open>aç</a>.',
+ console:'Konsol',input:'Kontrol',shaderMem:'Shader belleği',mb:'MB',set:'ayarlı',unset:'Windows ilk oynayışta bir kez sorar',noNv:'NVIDIA kartı yok',wait:'denetleniyor…',
+ shaders:'Shader’lar',saved:'kayıtlı',listedSub:'Önceki oturumlardan kayıtlı',noneYet:'Henüz kayıtlı yok',madeBefore:'Dünya açılmadan hazırlanır',firstMakes:'İlk açılış bunları hazırlar (yaklaşık 8 dk)',
+ prepRun:'Hazırlanıyor…',prepLeft:'yaklaşık {t} kaldı',prepDone:'Hepsi hazır',prepFail:'Hazırlanmadı',prepFailSub:'Oyun açılırken hazırlar',prepSkip:'Atlandı',prepSkipSub:'Kalanı oyun hazırlar',whenReady:'Hazır olunca başlar',unitMin:'dk',unitSec:'sn',readyN:'hazır',
+ play:'Oyna',playing:'Oynanıyor…',pickFolder:'Oyun klasörünü seç',
+ ctlT:'Kontroller',ctlP:'Klavye ve fare tuşları (controls.ini). Bir tuşa tıkla, sonra yenisine bas.',press:'Bir tuşa bas…',
+ sens:'Bakış hassasiyeti',ads_sensitivity:'Nişan hassasiyeti',walk_scale:'Yürüme hızı',invert_y:'Yukarı/aşağıyı ters çevir',wheel_invert:'Fare tekerini ters çevir',
+ vehicle_auto_center:'Araç kamerasını ortala',keyboard_driving:'Klavyeyle sürüş',lmb_melee:'Sol tık yumruk atar',
+ setT:'Ayarlar',setConsole:'Konsol',setConsoleHint:'Otomatik, ekran kartına göre seçer: 16 GB ve üstü Yüksek olarak oynar.',cHi:'Yüksek · 16 GB',cLo:'Hafif · 10 GB',cHiS:'Yüksek',cLoS:'Hafif',setInput:'Kontroller',
+ setInputHint:'Otomatik, takılı kontrolcüyü kullanır; yoksa klavye ve fare. F1’deki Kontroller ve Ekrandaki düğmeler ile aynıdır.',setLang:'Dil',change:'Değiştir',
+ setHeapHint:'NVIDIA kartları 2048 MB ister. İlk oynayışta Windows bir kez sorar.',playFolder:'Oyun klasörü',open:'Aç',auto:'Otomatik',
+ logsT:'Kayıtlar',logsP:'Her oyun açılışı bir tane yazar. Açmak için tıkla.',noLogs:'Henüz kayıt yok.',openFolder:'Klasörü aç',
+ aboutLine:'wooL başlatıcısı',credits:'Şunlarla yapıldı',versions:'Sürümler',verT:'Sürümler',verP:'Her güncelleme önceki sürümü burada saklar, böylece geri dönebilirsin.',verCur:'Şu anki',verRestore:'Geri yükle',verDelete:'Sil',verCancel:'İptal',verRestoreNow:'Şimdi geri yükle',verWarn:'Sonraki ilk açılış gölgelendiricileri yeniden çevirebilir (3 ila 8 dakika). Başlatıcı kapanıp yeniden açılacak.',verDelAsk:'Bu kayıtlı sürüm silinsin mi? Geri alınamaz.',verNone:'Henüz kayıtlı sürüm yok. Her güncelleme öncekini burada saklar.',setKeep:'Saklanan sürümler',setKeepHint:'Daha eski kayıtlı sürümler kendiliğinden silinir.',heapUnread:'okunamadı',t_verDone:'Kayıtlı sürüm geri yüklendi.',t_delFailed:'Silinemedi.',discord:'Discord topluluğumuza katıl',updT:'Güncelleme var',updBtn:'İndir ve güncelle',updRetry:'Tekrar dene',updLater:'Sonra',updGet:'İndiriliyor…',updInstall:'Güncelleme kuruluyor. Başlatıcı yeniden açılacak.',t_updBad:'İndirilen dosya sağlama toplamıyla eşleşmedi. Hiçbir şey değişmedi.',t_updBadZip:'Güncelleme paketi okunamadı. Hiçbir şey değişmedi.',t_updFail:'Güncelleme indirilemedi. Hiçbir şey değişmedi.',t_updBusy:'Önce oyunu kapat, sonra güncelle.',t_updDone:'wooL güncellendi.',t_updRolled:'Güncelleme başarısız oldu, önceki sürüm geri yüklendi.',t_updWait:'Oyun hâlâ açıktı, bu yüzden güncelleme kurulmadı.',
+ t_noGame:'O klasörde game_scarlett_master.exe yok.',t_saveFailed:'Dosya kaydedilemedi.',t_noWool:'wool.exe başlatıcının yanında değil.',t_startFailed:'Oyun başlatılamadı.',
+ a:{move_up:'İleri',move_down:'Geri',move_left:'Sol',move_right:'Sağ',sprint:'Koş',confirm:'Onayla',jump:'Zıpla',reload:'Şarjör',cancel:'Geri dön',
+  enter_vehicle:'Araca bin',interact:'Etkileşim',weapon_wheel:'Silah çarkı',cover:'Siper',crouch:'Çömel',look_behind:'Arkana bak',focus:'Odak',view:'Kamera görünümü',
+  menu:'Menü',pause:'Duraklat',map:'Harita',aim_key:'Nişan al',shoot_key:'Ateş et',dpad_up:'Yön tuşu yukarı',dpad_down:'Yön tuşu aşağı',dpad_left:'Yön tuşu sol',dpad_right:'Yön tuşu sağ',
+  melee:'Yakın dövüş',horn:'Korna',radio_wheel:'Radyo',headlights:'Farlar',walk:'Yürü'}},
+'zh-TW':{name:'繁體中文',dir:'ltr',home:'首頁',controls:'按鍵',settings:'設定',logs:'紀錄',about:'關於',folder:'遊戲資料夾',noFolder:'尚未選擇',
+ xbox:'Xbox 控制器',ps:'PlayStation 控制器',kbm:'鍵盤與滑鼠',connected:'已連接',noPad:'找不到控制器',chosen:'由你選擇',
+ fromCard:'依你的顯示卡 · {n} GB',cardUnknown:'無法讀取顯示卡',
+ readyT:'準備開始',readyP:'已找到你的電腦和控制器。',readyPkbm:'已找到你的電腦。你使用鍵盤與滑鼠遊玩。',
+ pickT:'選擇遊戲資料夾',pickP:'選擇含有 game_scarlett_master.exe 的資料夾。只會詢問一次。',
+ runT:'遊戲中',runP:'遊戲正在執行。關閉後此視窗會回來。',
+ errT:'遊戲因錯誤而關閉',errP:'它的紀錄在「紀錄」中：<a data-open>開啟</a>。',
+ console:'主機',input:'操作',shaderMem:'著色器記憶體',mb:'MB',set:'已設定',unset:'第一次遊玩時 Windows 會詢問一次',noNv:'沒有 NVIDIA 顯示卡',wait:'檢查中…',
+ shaders:'著色器',saved:'已儲存',listedSub:'先前執行時儲存',noneYet:'尚未儲存',madeBefore:'在世界開啟前準備',firstMakes:'第一次啟動會準備它們（約 8 分鐘）',
+ prepRun:'準備中…',prepLeft:'約剩 {t}',prepDone:'全部就緒',prepFail:'未準備',prepFailSub:'遊戲啟動時自行準備',prepSkip:'已略過',prepSkipSub:'其餘由遊戲準備',whenReady:'就緒後開始',unitMin:'分鐘',unitSec:'秒',readyN:'已就緒',
+ play:'開始遊戲',playing:'遊戲中…',pickFolder:'選擇遊戲資料夾',
+ ctlT:'按鍵',ctlP:'鍵盤與滑鼠按鍵（controls.ini）。點選一個按鍵，再按下新的鍵。',press:'請按一個鍵…',
+ sens:'視角靈敏度',ads_sensitivity:'瞄準靈敏度',walk_scale:'步行速度',invert_y:'反轉上下視角',wheel_invert:'反轉滑鼠滾輪',
+ vehicle_auto_center:'載具鏡頭自動置中',keyboard_driving:'用鍵盤駕駛',lmb_melee:'左鍵出拳',
+ setT:'設定',setConsole:'主機',setConsoleHint:'自動依顯示卡選擇：16 GB 以上以高執行。',cHi:'高 · 16 GB',cLo:'輕量 · 10 GB',cHiS:'高',cLoS:'輕量',setInput:'操作',
+ setInputHint:'自動使用已連接的控制器；沒有時用鍵盤與滑鼠。與 F1 的操作和螢幕上的按鈕相同。',setLang:'語言',change:'變更',
+ setHeapHint:'NVIDIA 顯示卡需要 2048 MB。第一次遊玩時 Windows 會詢問一次。',playFolder:'遊玩資料夾',open:'開啟',auto:'自動',
+ logsT:'紀錄',logsP:'每次遊玩都會寫入一份。點選即可開啟。',noLogs:'尚無紀錄。',openFolder:'開啟資料夾',
+ aboutLine:'wooL 啟動器',credits:'使用',versions:'版本',verT:'版本',verP:'每次更新都會在此保存先前的版本，方便你回復。',verCur:'目前',verRestore:'還原',verDelete:'刪除',verCancel:'取消',verRestoreNow:'立即還原',verWarn:'還原後首次啟動可能會重新轉換著色器（3 到 8 分鐘）。啟動器將關閉並重新開啟。',verDelAsk:'刪除這個已保存的版本？此操作無法復原。',verNone:'尚無保存的版本。每次更新都會在此保存先前的版本。',setKeep:'保留的版本數',setKeepHint:'較舊的已保存版本會自動刪除。',heapUnread:'未讀取',t_verDone:'已還原為保存的版本。',t_delFailed:'無法刪除。',discord:'加入我們的 Discord 社群',updT:'有可用更新',updBtn:'下載並更新',updRetry:'重試',updLater:'稍後',updGet:'正在下載…',updInstall:'正在安裝更新，啟動器將重新開啟。',t_updBad:'下載的檔案與校驗值不符，未做任何變更。',t_updBadZip:'無法讀取更新套件，未做任何變更。',t_updFail:'無法下載更新，未做任何變更。',t_updBusy:'請先關閉遊戲再更新。',t_updDone:'wooL 已更新。',t_updRolled:'更新失敗，已還原為先前的版本。',t_updWait:'遊戲仍在執行，因此未安裝更新。',
+ t_noGame:'該資料夾中沒有 game_scarlett_master.exe。',t_saveFailed:'無法儲存檔案。',t_noWool:'wool.exe 不在啟動器旁邊。',t_startFailed:'無法啟動遊戲。',
+ a:{move_up:'前進',move_down:'後退',move_left:'向左',move_right:'向右',sprint:'衝刺',confirm:'確認',jump:'跳躍',reload:'換彈',cancel:'返回',
+  enter_vehicle:'上車',interact:'互動',weapon_wheel:'武器輪盤',cover:'掩護',crouch:'蹲下',look_behind:'向後看',focus:'專注',view:'鏡頭視角',
+  menu:'選單',pause:'暫停',map:'地圖',aim_key:'瞄準',shoot_key:'射擊',dpad_up:'十字鍵上',dpad_down:'十字鍵下',dpad_left:'十字鍵左',dpad_right:'十字鍵右',
+  melee:'近戰',horn:'喇叭',radio_wheel:'電台',headlights:'車燈',walk:'步行'}},
+};
+const ORDER=['en','ar','de','es','fr','pl','pt-BR','ru','tr','zh','zh-TW','ja','ko'];
+const NUMS={sensitivity:'sens',ads_sensitivity:'ads_sensitivity',walk_scale:'walk_scale'};
+const TOGS=['invert_y','wheel_invert','vehicle_auto_center','keyboard_driving','lmb_melee'];
+const HIDE=['profile'];
+let cur='en',S=null,capture=null,toastTimer=0;
+const $=id=>document.getElementById(id);
+const T=k=>(L[cur]&&L[cur][k]!=null?L[cur][k]:L.en[k]!=null?L.en[k]:k);
+const A=k=>((L[cur].a||{})[k])||L.en.a[k]||k.replace(/_/g,' ').replace(/^./,c=>c.toUpperCase());
+const send=o=>window.ipc.postMessage(JSON.stringify(o));
+const nf=n=>Number(n).toLocaleString('en-US');
+const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const consoleName=k=>k==='series-s'?T('cLoS'):T('cHiS');
+function icons(){document.querySelectorAll('i[data-i]').forEach(e=>{const s=(window.WOOL_ICONS||{})[e.dataset.i];if(s&&e.dataset.done!==e.dataset.i){e.innerHTML=s;e.dataset.done=e.dataset.i}})}
+
+function render(){
+  const t=L[cur];document.documentElement.lang=cur;document.documentElement.dir=t.dir;
+  document.querySelectorAll('[data-t]').forEach(e=>{e.innerHTML=T(e.dataset.t)});
+  $('langName').textContent=t.name;
+  const m=$('menu');m.innerHTML='';
+  ORDER.forEach(k=>{const b=document.createElement('button');b.className=k===cur?'on':'';
+    b.innerHTML='<span>'+L[k].name+'</span><small>'+k.toUpperCase()+'</small>';
+    b.onclick=ev=>{ev.stopPropagation();m.classList.remove('open');setLang(k)};m.appendChild(b)});
+  if(!S){icons();return}
+  const s=S,inp=s.input.now;
+  $('footDir').textContent=s.game.dir||T('noFolder');
+  $('chipConsole').textContent=consoleName(s.console.now);
+  $('chipPadIcon').dataset.i=inp==='kbm'?'keyboard':'device-gamepad-2';
+  $('chipPad').textContent=T(inp);
+  const padSt=$('chipPadState');
+  if(s.settings.input!=='auto'){padSt.className='dim';padSt.textContent=T('chosen')}
+  else if(inp==='kbm'){padSt.className='';padSt.textContent=''}
+  else{padSt.className='ok';padSt.textContent=T('connected')}
+  const last=s.last&&s.last.code!==0?s.last:null;
+  let st,sp;
+  if(!s.game.ok){st=T('pickT');sp=T('pickP')}
+  else if(s.running){st=T('runT');sp=T('runP')}
+  else if(last){st=T('errT');sp=T('errP')}
+  else{st=T('readyT');sp=inp==='kbm'?T('readyPkbm'):T('readyP')}
+  $('stT').innerHTML=st;$('stP').innerHTML=sp;
+  const op=$('stP').querySelector('[data-open]');if(op&&last)op.onclick=()=>send({cmd:'openLog',name:last.log});
+  $('tConsole').textContent=consoleName(s.console.now);
+  const cs=$('tConsoleSub');
+  if(s.settings.console!=='auto'){cs.className='dim';cs.textContent=T('chosen')}
+  else if(s.console.cardGb){cs.className='';cs.innerHTML=T('fromCard').replace('{n}','<span class="n">'+s.console.cardGb+'</span>')}
+  else{cs.className='dim';cs.textContent=T('cardUnknown')}
+  $('tInput').textContent=T(inp);
+  const is=$('tInputSub');
+  if(s.settings.input!=='auto'){is.className='dim';is.textContent=T('chosen')}
+  else if(inp==='kbm'){is.className='dim';is.textContent=T('noPad')}
+  else{is.className='';is.textContent=T('connected')}
+  const h=s.heap,th=$('tHeap'),hs=$('tHeapSub');
+  if(h.state==='wait'){th.innerHTML='<span class="n">…</span>';hs.className='dim';hs.textContent=T('wait')}
+  else if(h.state==='none'){th.textContent='—';hs.className='dim';hs.textContent=T('noNv')}
+  else if(h.state==='unread'){th.textContent='—';hs.className='dim';hs.textContent=T('heapUnread')}
+  else{th.innerHTML='<span class="n">'+h.mb+'</span> '+T('mb');hs.className=h.state==='set'?'':'warn';hs.textContent=h.state==='set'?T('set'):T('unset')}
+  renderPrep(s);
+  const waiting=s.queued&&s.prep.state==='run',pb=$('play');
+  pb.disabled=!!s.running;pb.classList.toggle('wait',waiting);
+  if(!s.game.ok){$('playIcon').dataset.i='folder';$('playText').textContent=T('pickFolder')}
+  else if(waiting){$('playIcon').dataset.i='refresh';$('playText').textContent=T('whenReady')}
+  else{$('playIcon').dataset.i='player-play';$('playText').textContent=s.running?T('playing'):T('play')}
+  renderSettings();renderLogs();renderVersions();if(!capture)renderControls();
+  $('ver').textContent=s.version;renderUpd(s);
+  icons();
+}
+const num=x=>'<span class="n">'+x+'</span>';
+function renderUpd(s){const u=s.update||{state:'none'};
+  if(u.state==='none'){$('upd').hidden=true;return}
+  $('upd').hidden=false;
+  if(u.state==='installing'){$('updVer').textContent='';$('updNotes').textContent=T('updInstall');$('updBarWrap').hidden=true;$('updActs').hidden=true;return}
+  const getting=u.state==='getting';
+  $('updVer').textContent=u.version;$('updBarWrap').hidden=!getting;$('updActs').hidden=getting;
+  if(getting){const f=u.total?Math.min(1,u.done/u.total):0;$('updBar').style.transform='scaleX('+f+')';
+    $('updNotes').innerHTML=esc(T('updGet'))+(u.total?' '+num(Math.floor(f*100)+'%'):'');return}
+  $('updNotes').textContent=u.notes||'';$('updGo').textContent=T(u.state==='failed'?'updRetry':'updBtn')}
+function left(sec){return T('prepLeft').replace('{t}',sec>=60?num(Math.ceil(sec/60))+' '+T('unitMin'):num(Math.max(1,sec))+' '+T('unitSec'))}
+function renderPrep(s){const p=s.prep,n=s.listed,bar=$('bar'),c=$('listed'),l=$('prepL'),r=$('prepR');
+  const fill=f=>bar.style.transform='scaleX('+Math.max(0,Math.min(1,f))+')';
+  if(p.state==='run'&&p.of){c.innerHTML=nf(p.done)+' <span>/ '+nf(p.of)+'</span>';fill(p.done/p.of);
+    l.innerHTML=T('prepRun')+' '+num(Math.floor(p.done*100/p.of)+'%');
+    r.innerHTML=p.eta!=null?left(p.eta):'';return}
+  if(p.state==='run'){c.textContent='…';fill(0);l.innerHTML=T('prepRun');r.innerHTML='';return}
+  if(p.state==='done'){c.innerHTML=nf(p.of)+' <span>'+T('readyN')+'</span>';fill(1);l.innerHTML='<span class="ok">'+T('prepDone')+'</span>';r.innerHTML='';return}
+  if(p.state==='skipped'){c.innerHTML=n&&n!=='wait'?nf(n)+' <span>'+T('saved')+'</span>':'—';fill(0);l.innerHTML=T('prepSkip');r.innerHTML=T('prepSkipSub');return}
+  if(p.state==='failed'){c.innerHTML=n&&n!=='wait'?nf(n)+' <span>'+T('saved')+'</span>':'—';fill(0);l.innerHTML='<span class="warn">'+T('prepFail')+'</span>';r.innerHTML=T('prepFailSub');return}
+  if(n==='wait'){c.textContent='…';fill(0);l.innerHTML=T('wait');r.innerHTML=''}
+  else if(n){c.innerHTML=nf(n)+' <span>'+T('saved')+'</span>';fill(1);l.innerHTML=T('listedSub');r.innerHTML=T('madeBefore')}
+  else{c.textContent='0';fill(0);l.innerHTML=T('noneYet');r.innerHTML=T('firstMakes')}}
+function seg(el,items,val,key){el.innerHTML='';items.forEach(([v,label])=>{const b=document.createElement('button');b.className=v===val?'on':'';b.innerHTML=label;
+  b.onclick=()=>send({cmd:'set',key,value:v});el.appendChild(b)})}
+function renderSettings(){const s=S;
+  seg($('segConsole'),[['auto',T('auto')+' · '+consoleName(s.console.auto)],['series-x',T('cHi')],['series-s',T('cLo')]],s.settings.console,'console');
+  seg($('segInput'),[['auto',T('auto')+' · '+esc(T(s.input.detected))],['kbm',esc(T('kbm'))],['xbox',esc(T('xbox'))],['ps',esc(T('ps'))]],s.settings.input,'input');
+  const ls=$('segLang');ls.innerHTML='';ORDER.forEach(k=>{const b=document.createElement('button');b.className=k===cur?'on':'';b.textContent=L[k].name;b.onclick=()=>setLang(k);ls.appendChild(b)});
+  $('setDir').textContent=s.game.dir||T('noFolder');$('setRoot').textContent=s.root;
+  const h=s.heap,el=$('setHeap');
+  el.className=h.state==='set'?'ok':h.state==='unset'?'warn':'dim';
+  el.innerHTML=h.state==='wait'?T('wait'):h.state==='none'?T('noNv'):h.state==='unread'?T('heapUnread'):'<span class="n">'+h.mb+'</span> '+T('mb')+' · '+(h.state==='set'?T('set'):T('unset'));
+  seg($('segKeep'),[1,2,3,5,10].map(n=>[String(n),num(n)]),String(s.settings.keep),'keep');
+}
+let verAsk=null;
+function renderVersions(){const box=$('verList'),s=S;box.innerHTML='';
+  const cur=document.createElement('div');cur.className='vrow';
+  cur.innerHTML='<i data-i="check"></i><div class="w"><bdi>wooL '+num(esc(s.version))+'</bdi></div><span class="tag">'+esc(T('verCur'))+'</span>';box.appendChild(cur);
+  const list=s.saved||[];
+  if(!list.length){const e=document.createElement('div');e.className='empty';e.textContent=T('verNone');box.appendChild(e)}
+  list.forEach(v=>{const d=document.createElement('div');d.className='vrow';
+    const when=new Date(v.when*1000),ds=when.toLocaleDateString('en-GB')+' '+when.toLocaleTimeString('en-GB',{hour:'2-digit',minute:'2-digit'});
+    const asking=verAsk&&verAsk.name===v.name,restore=asking&&verAsk.kind==='restore';
+    d.innerHTML='<i data-i="folder"></i><div class="w"><bdi>wooL '+num(esc(v.version))+'</bdi><small><bdi class="n">'+ds+' · '+(v.bytes/1048576).toFixed(1)+' MB</bdi></small></div>'+
+      (asking?'':'<div class="acts"><button class="go" data-a="restore">'+esc(T('verRestore'))+'</button><button data-a="delete">'+esc(T('verDelete'))+'</button></div>')+
+      (asking?'<div class="ask"><span><i data-i="alert-triangle"></i>'+esc(T(restore?'verWarn':'verDelAsk'))+'</span><div class="acts"><button class="'+(restore?'go':'bad')+'" data-a="yes">'+esc(T(restore?'verRestoreNow':'verDelete'))+'</button><button data-a="no">'+esc(T('verCancel'))+'</button></div></div>':'');
+    d.querySelectorAll('button').forEach(b=>b.onclick=()=>{const a=b.dataset.a;
+      if(a==='restore'||a==='delete')verAsk={name:v.name,kind:a};
+      else if(a==='yes'){send({cmd:verAsk.kind==='restore'?'restore':'deleteVersion',name:v.name});verAsk=null}
+      else verAsk=null;
+      renderVersions()});
+    box.appendChild(d)});
+  icons()}
+function renderLogs(){const box=$('logList');const list=S.logs||[];
+  if(!list.length){box.innerHTML='<div class="empty">'+T('noLogs')+'</div>';return}
+  box.innerHTML='';list.forEach(f=>{const d=document.createElement('div');d.className='log';
+    const m=/^wool-(series[xs])-(kbm|xbox|ps)-/.exec(f.name);
+    const title=m?(consoleName(m[1]==='seriess'?'series-s':'series-x')+' · '+esc(T(m[2]))):esc(f.name);
+    const when=new Date(f.time*1000);const ds=when.toLocaleDateString('en-GB')+' '+when.toLocaleTimeString('en-GB',{hour:'2-digit',minute:'2-digit'});
+    d.innerHTML='<i data-i="file-text"></i><div class="w">'+title+'<small class="n">'+esc(f.name)+'</small></div><span class="n dim">'+ds+'</span><span class="n dim">'+(f.bytes/1048576).toFixed(1)+' MB</span>';
+    d.onclick=()=>send({cmd:'openLog',name:f.name});box.appendChild(d)})}
+function renderControls(){const box=$('ctlList');const list=(S.controls||[]).filter(([k])=>!HIDE.includes(k));
+  const opts=list.filter(([k])=>NUMS[k]||TOGS.includes(k)),keys=list.filter(([k])=>!NUMS[k]&&!TOGS.includes(k));
+  box.innerHTML='';
+  const grid=(title,rows,make)=>{if(!rows.length)return;const h=document.createElement('div');h.className='sect';h.innerHTML=title;box.appendChild(h);
+    const g=document.createElement('div');g.className='grid';rows.forEach(r=>g.appendChild(make(r)));box.appendChild(g)};
+  grid(T('settings'),opts,([k,v])=>{const r=document.createElement('div');r.className='row2';
+    const name=document.createElement('span');name.textContent=T(NUMS[k]||k);r.appendChild(name);
+    if(NUMS[k]){const i=document.createElement('input');i.className='num';i.value=v;i.inputMode='decimal';
+      i.onchange=()=>{const x=parseFloat(i.value);if(isFinite(x)&&x>0)send({cmd:'control',key:k,value:String(x)});else i.value=v};r.appendChild(i)}
+    else{const b=document.createElement('button');b.className='tog'+(v==='1'?' on':'');b.onclick=()=>send({cmd:'control',key:k,value:v==='1'?'0':'1'});r.appendChild(b)}
+    return r});
+  grid(T('controls'),keys,([k,v])=>{const r=document.createElement('div');r.className='row2';
+    const name=document.createElement('span');name.textContent=A(k);r.appendChild(name);
+    const b=document.createElement('button');b.className='key';b.textContent=v;b.dataset.k=k;
+    b.onclick=e=>{e.stopPropagation();if(capture!==b)startCapture(b)};
+    b.onmousedown=e=>{if(capture===b&&b.dataset.armed){e.preventDefault();finishCapture(['MOUSE1','MOUSE3','MOUSE2','MOUSE4','MOUSE5'][e.button])}};
+    b.onauxclick=e=>e.preventDefault();b.oncontextmenu=e=>e.preventDefault();
+    r.appendChild(b);return r});
+}
+const CODES={Space:'SPACE',Enter:'ENTER',NumpadEnter:'ENTER',Escape:'ESC',Backspace:'BACKSPACE',Tab:'TAB',CapsLock:'CAPSLOCK',ShiftLeft:'SHIFT',ShiftRight:'SHIFT',
+ ControlLeft:'CTRL',ControlRight:'CTRL',AltLeft:'ALT',AltRight:'ALT',ArrowUp:'UP',ArrowDown:'DOWN',ArrowLeft:'LEFT',ArrowRight:'RIGHT',Insert:'INSERT',Delete:'DELETE',
+ Home:'HOME',End:'END',PageUp:'PAGEUP',PageDown:'PAGEDOWN',Minus:'MINUS',Equal:'EQUALS',Comma:'COMMA',Period:'PERIOD',Slash:'SLASH',Semicolon:'SEMICOLON',
+ BracketLeft:'LBRACKET',BracketRight:'RBRACKET',Backslash:'BACKSLASH',Backquote:'GRAVE',Quote:'QUOTE',NumpadMultiply:'NUMMULTIPLY',NumpadAdd:'NUMADD',
+ NumpadSubtract:'NUMSUBTRACT',NumpadDecimal:'NUMDECIMAL',NumpadDivide:'NUMDIVIDE'};
+function keyName(e){const c=e.code;if(CODES[c])return CODES[c];let m;
+  if((m=/^Key([A-Z])$/.exec(c)))return m[1];if((m=/^Digit([0-9])$/.exec(c)))return m[1];if((m=/^Numpad([0-9])$/.exec(c)))return 'NUM'+m[1];
+  if((m=/^F([0-9]{1,2})$/.exec(c))&&+m[1]<=12)return c;return null}
+function startCapture(b){cancelCapture();capture=b;b.classList.add('wait');b.textContent=T('press');b.dataset.armed='';setTimeout(()=>{if(capture===b)b.dataset.armed='1'},250)}
+function cancelCapture(){if(!capture)return;capture=null;renderControls()}
+function finishCapture(name){const b=capture;if(!b||!name)return;capture=null;b.classList.remove('wait');b.textContent=name;send({cmd:'control',key:b.dataset.k,value:name})}
+document.addEventListener('keydown',e=>{if(capture){e.preventDefault();e.stopPropagation();const n=keyName(e);if(n)finishCapture(n)}},true);
+document.addEventListener('mousedown',e=>{if(capture&&!e.target.closest('.key.wait'))cancelCapture()});
+function setLang(k){cur=k;send({cmd:'set',key:'lang',value:k});render()}
+function show(p){cancelCapture();document.querySelectorAll('.nav').forEach(n=>n.classList.toggle('on',n.dataset.p===p));
+  $('home').style.display=p==='home'?'':'none';document.querySelectorAll('.page').forEach(x=>x.classList.toggle('on',x.id==='p-'+p))}
+document.querySelectorAll('.nav').forEach(n=>n.onclick=()=>show(n.dataset.p));
+$('lang').onclick=()=>$('menu').classList.toggle('open');
+document.addEventListener('click',e=>{if(!e.target.closest('#lang'))$('menu').classList.remove('open')});
+$('updGo').onclick=()=>send({cmd:'update'});$('updLater').onclick=()=>send({cmd:'updateLater'});$('discord').onclick=()=>send({cmd:'discord'});
+$('min').onclick=()=>send({cmd:'min'});$('close').onclick=()=>send({cmd:'close'});
+$('play').onclick=()=>{if(!S||S.running||(S.queued&&S.prep.state==='run'))return;send({cmd:S.game.ok?'play':'pick'})};
+$('change').onclick=()=>send({cmd:'pick'});$('openLogs').onclick=()=>send({cmd:'openLogs'});$('openRoot').onclick=()=>send({cmd:'openRoot'});
+// The window moves when dragged by an empty spot: the background, the top bar or the side panel.
+document.addEventListener('mousedown',e=>{if(e.button!==0||e.detail>1)return;const t=e.target;
+  if(t.id==='win'||t.id==='top'||t.id==='side'||t.id==='home'||t.classList.contains('foot'))send({cmd:'drag'})});
+window.wool={
+  state(s){S=s;if(s.settings&&L[s.settings.lang])cur=s.settings.lang;render()},
+  toast(k){$('toastText').textContent=T('t_'+k);const t=$('toast');t.classList.add('on');clearTimeout(toastTimer);toastTimer=setTimeout(()=>t.classList.remove('on'),3800)}
+};
+render();show('home');send({cmd:'ready'});
+</script>
+</body>
+</html>

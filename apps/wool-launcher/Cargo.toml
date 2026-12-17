@@ -1,0 +1,40 @@
+[package]
+name = "wool-launcher"
+description = "The launcher window: finds the console, the pad and the title, then plays."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.10.9"
+zlib-rs.workspace = true
+tao = "0.37.3"
+wry = "0.57.4"
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Dxgi",
+    "Win32_Networking_WinHttp",
+    "Win32_System_Com",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_LibraryLoader",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_Input",
+    "Win32_UI_Input_XboxController",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[features]
+# The update can be pointed at a test feed or repository (`WOOL_UPDATE_FEED`,
+# `WOOL_RELEASES_REPO`) in a release build too. Never in the one handed out.
+update-test = []
+
+[lints]
+workspace = true
