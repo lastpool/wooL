@@ -53,11 +53,40 @@ Two tools have their own tests:
 - **Frame report** ([`tools/frame-report`](tools/frame-report/)): compares frame timing between two parts of a log. Needs Python 3.9 or newer.
   `python -m unittest` (in that folder)
 
+## Tested on
+
+wooL 0.1.0 was tested on one PC:
+
+| Part | Model |
+|---|---|
+| Graphics card | ASUS ROG Strix GeForce RTX 4080 SUPER 16GB GDDR6X White OC Edition |
+| Driver | NVIDIA 621.40 |
+| CPU | AMD Ryzen 9 9950X, 16 cores / 32 threads |
+| Memory | 64 GB DDR5-6000 |
+| PCIe | Gen 3 x16 |
+| System | Windows 11 Pro |
+| Game settings | 2560×1440 output, DLSS Quality (1712×960 render), frame generation off |
+
+Windows 11 x64 with an NVIDIA GeForce RTX card is the tested configuration. Windows 10, AMD and Intel cards are untested.
+
+Results on that PC:
+
+| Session | Median fps | Average fps | Average frame time | Card memory, at most |
+|---|---|---|---|---|
+| 7 minutes, four scenes | 43.5 | 43.1 | 23.2 ms | 10.8 GB |
+| 137 minutes, capped at 60 fps, some mods running | 45.1 | 45.9 | 22.3 ms | 10.9 GB |
+
+- **First start on a new install:** 10 min 53 s of shader preparation in the launcher, once.
+- **The card was 93 to 95% busy**, so on this PC the frame rate is limited by the card.
+
+Every scene, stutter count and the full method are in the [Benchmark](https://github.com/lastpool/wooL-releases#benchmark) section of wooL-releases.
+
 ## Docs
 
 In [`docs/`](docs/):
 
 - [Setup and quick start](docs/setup-and-quickstart.md)
+- [Releases and updates](docs/releases.md)
 - [Controls and input](docs/controls-and-input.md)
 - [Environment variables](docs/environment-variables.md)
 - [Troubleshooting and crashes](docs/troubleshooting-and-crashes.md)

@@ -1,50 +1,46 @@
 # Releases — which one do I download?
 
-Releases are on the project's GitHub releases page and mirrored (same files) on Codeberg.
+Releases are published in [lastpool/wooL-releases](https://github.com/lastpool/wooL-releases/releases). Download the one marked **Latest**. The source of each release is in [lastpool/wooL](https://github.com/lastpool/wooL), under the same version number.
 
-## Channels
-
-| Channel | Release title looks like | Who it's for |
-|---|---|---|
-| **Stable** | `vX.Y.Z - Windows (NVIDIA) + Linux/Proton [Stable]` (marked **Latest**) | NVIDIA on Windows, and Linux/Proton (both NVIDIA and Linux zips are attached to this same release) |
-| **AMD test** | `vX.Y.Z-amd - Windows (AMD Radeon) [Pre-release Test]` (marked **Pre-release**) | AMD Radeon on Windows — includes AMD-specific shader/heap/compiler fixes (`WOOL_NO_LIVE_QUADS`, `WOOL_HEAP_FIRST_LANE`, `WOOL_COMPILER_GUARD`, `WOOL_ANTILAG2`, `WOOL_LOOP_EXIT`, `WOOL_EVEN_PACING`). **AMD users should use this one, not the NVIDIA Stable `wool.exe`.** |
-| **Linux test** | `vX.Y.Z - Linux/Proton [Test]` (marked **Pre-release**, when shipped ahead of Stable) | Linux / SteamOS / Proton + `vkd3d-proton` users testing early Linux/RADV fixes |
-| **Previous** | the two releases below the current pair | Rollback/bisecting only. **Don't use these for playing.** |
-| **Archive** | *(not on the Releases page)* | Older builds (`v1.0.6`–`v1.0.11`, the date-based `Enhanced` builds, the DualSense test build, stock `1c2a608`) were removed from the Releases page to keep it readable. Their **git tags and source remain** in the repo (e.g. tag `v1c2a608-stock-original`, branch `stock-original`) — build from the tag if you ever need one. |
+There is one build, for Windows x64. Windows 11 with an NVIDIA GeForce RTX card is the tested configuration. Windows 10, AMD and Intel cards, and Linux/Proton are untested, and there are no separate builds for them.
 
 Version numbers are `MAJOR.MINOR.PATCH`: patch = fixes, minor = new features, major = breaking changes.
 
 ## Files in each release
 
-| File | Use it when |
+| File | What it is |
 |---|---|
-| `wool-vX.Y.Z-windows-nvidia-FULL.zip` | NVIDIA, first install — complete ready-to-run `wooL\` folder |
-| `wool-vX.Y.Z-windows-nvidia-UPDATE.zip` | NVIDIA, updating an existing `wooL\` folder (replaces `bin\wool.exe`) |
-| `wool-vX.Y.Z-linux-proton-FULL.zip` / `-UPDATE.zip` | Same, for Linux/Proton |
-| `wool-vX.Y.Z-windows-amd-FULL.zip` / `-UPDATE.zip` | Same, in the **AMD** release |
+| `wooL-X.Y.Z.zip` | The whole play folder, ready to run: `wool-launcher.exe`, `bin\wool.exe`, `bin\dlss\`, `bin\shader-replace\`, `bin\first-start\`, `controls.ini` and the license files |
+| `wooL-X.Y.Z.zip.sha256` | The SHA-256 of the zip |
 
-The FULL zip is the whole package (`configure.cmd`, `series-x.cmd`, `series-s.cmd`, `bin\wool.exe`, `bin\dlss\`, `bin\fsr\`, `bin\D3D12\`, `bin\shader-replace\`). **No separate base/CNF package is needed, and no game files are included** — you supply your own game folder.
+**No game files are included.** You supply your own copy of the game.
 
-## Updating without recompiling shaders
+## Updating
 
-Extract a new FULL zip to a *new* folder, then copy `cache\`, `data\` and `game-dir.txt` from the old folder — or simply extract the **UPDATE** zip over your existing folder. Starting from an empty `cache\` forces a full shader recompile.
+The launcher checks for a newer release once, when it opens. When there is one, it offers it, and on your word it:
 
-Since **v1.1.7 (PR #376)**, native Windows pipeline blobs are stored per adapter, driver version, and PIX mode (`cache\pipelines\blobs-windows-v1-<adapter>-<driver>-plain`), so driver updates automatically start a clean cache folder without colliding with older driver blobs. You can also relocate `cache\pipelines` to another drive with `WOOL_PIPELINE_CACHE_DIR` or `pipeline_cache_dir` in `settings.ini` (**#512**).
+1. Downloads the zip and checks it against its `.sha256` file.
+2. Waits until the launcher is closed and `wool.exe` is not running, then swaps the files.
+3. Copies every file it replaces to `backup-<old version>` first. If anything goes wrong, those files are put back.
 
-**Release policy:** Patch releases (`v1.1.x`) stay **Cache: NONE** whenever possible; shader-translator upgrades are batched together into major milestones (such as `v1.2.0`) so users only recompile once.
+An update never writes or removes your own files: `controls.ini`, `launcher.json`, `game-dir.txt`, and the `cache\`, `logs\`, `reports\`, `mods\` and `data\` folders.
 
-## Shader/pipeline cache label (in every release's notes)
+The launcher's **Versions** page takes the play folder back to a saved version, or forward again. The newest 3 saved versions are kept.
 
-Every release states, right under its title, what updating from the previous release does to your cache — so you can skip an update if you don't want to recompile:
+**Updating by hand:** extract the new zip to a new folder, then copy your own files and folders listed above from the old folder. Keeping `cache\` means the shaders are not prepared again.
 
-| Label | Meaning |
-|---|---|
-| **NONE** | No shader/pipeline recompile. Drop-in `wool.exe` update, first launch is normal. |
-| **PARTIAL** | Only pipelines for new/changed features are created on first launch (a bit longer, not a full recompile). The existing shader cache is reused. |
-| **FULL** | The shader translator or replacement shaders changed, so the first launch recompiles all shaders/pipelines (can take a while). Later launches reuse the new cache. Keep your `cache\` folder — it is invalidated automatically, deleting it changes nothing. |
+## Shader cache
 
-The label is per file when a release ships different builds (e.g. the NVIDIA zip can be **NONE** while the Linux zip in the same release is **FULL**). Maintainers: the label is decided by whether `crates/wool-shader/`, `crates/wool-gpu/src/shader_cache.rs` or `shaders/replace/` changed since the previous tag (`git diff <prev-tag>..<tag> -- crates/wool-shader crates/wool-gpu/src/shader_cache.rs shaders`) — any change there means **FULL** for that build; pipeline-only feature work is **PARTIAL**; neither is **NONE**.
+The pipeline cache is kept per graphics card, driver version and mode (`cache\pipelines\blobs-windows-v1-<card>-<driver>-<mode>`). After a driver update, wooL starts a new cache folder by itself, so there's no need to delete `cache\`.
+
+To keep the pipeline cache on another drive, set `pipeline_cache_dir` in the game's `settings.ini` (in `data\<title id>\`), for example `pipeline_cache_dir = D:\wool cache\pipelines`.
 
 ## Verifying a download
 
-Every release lists the SHA-256 of its zips and of `bin\wool.exe` in its notes. In PowerShell: `Get-FileHash .\the-file.zip -Algorithm SHA256`.
+The launcher checks the SHA-256 of every update by itself. To check a zip you downloaded yourself, in PowerShell:
+
+```powershell
+Get-FileHash -Algorithm SHA256 .\wooL-X.Y.Z.zip
+```
+
+Compare the result with the `.sha256` file of the same release.

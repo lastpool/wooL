@@ -42,7 +42,7 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
   1. When a buffer's `getDimensions` size query shared a uniform heap handle with the buffer's loads.
   2. When compiling pixel shader `cad3ecfdcdcf2a7d` (breakable-glass alpha prepass).
 - **Fix:**
-  1. On the Releases page, choose the newest **AMD Radeon [Test]** pre-release. Extract its Windows AMD **UPDATE** zip over your existing wooL installation, or choose **FULL** for a fresh install. See [release channels](releases.md#channels).
+  1. Update to the latest wooL release (the launcher offers it when it opens). See [Releases](releases.md#updating).
   2. **Delete the entire `wooL\cache` folder** (mandatory — otherwise previously cached DXIL before the translator fix will still be fed to `amdxc64.dll`!).
   3. Launch `series-s.cmd`.
   4. If a specific new shader hash still faults on an experimental AMD driver, you can skip it via `$env:WOOL_LEAVE_OUT = '<16-char-hex-hash>'`.
