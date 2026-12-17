@@ -1,6 +1,9 @@
 # Troubleshooting, Exit Codes & Crash Address Self-Diagnosis
 
-Use this guide to diagnose any startup error, exit code, or mid-game crash in seconds using `wooL\logs\play.log` and `wooL\data\7952987A\crashes.log`.
+Use this guide to diagnose any startup error, exit code, or mid-game crash using the run's log and `wooL\data\7952987A\crashes.log`.
+
+- **The run's log:** every run writes one to `wooL\logs\` (`wool-<mode>-<input>-<time>.log`). The launcher's **Logs** page opens it, and when the game closes with an error the launcher links to it.
+- **Trying a switch (`WOOL_*`) for one run:** open a Command Prompt in your `wooL` folder, `set` the switch, then start `wool-launcher.exe` from that same window. The game started from it gets the switch. See [Environment variables](environment-variables.md#2-environment-variables-wool_).
 
 ---
 
@@ -8,10 +11,10 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
 
 | Exit Code (Decimal) | Hex Code | Meaning | Primary Fix |
 |---|---|---|---|
-| **`-2005270523`** | `0x887A0005` | `DXGI_ERROR_DEVICE_REMOVED` (GPU hung / driver reset) | **NVIDIA:** Run `wool.exe nv-profile --mb 2048` (or `1024`) as Admin.<br>**AMD / Low VRAM:** Use `series-s.cmd`, lower `stream_budget`, delete `wooL\cache`. |
-| **`-2005270522`** | `0x887A0006` | `DXGI_ERROR_DEVICE_HUNG` | See section 2A. Include the removal reason and DRED output from `play.log` when reporting the hang. |
-| **`-1073741819`** | `0xC0000005` | Access violation | If `crashes.log` names `amdxc64.dll` during shader compilation on Windows Radeon, see section 2B for the AMD build. |
-| **`-1073740791`** | `0xC0000409` | Intentional abort (`WaterTarget: no host copy of the texture; stopping`) | **Laptops/Dual-GPU:** Force `wooL\bin\wool.exe` to **High Performance GPU** in Windows Graphics Settings.<br>**8 GB GPUs:** Use `series-s.cmd` and set `stream_budget = 2500` in `options.ini`. |
+| **`-2005270523`** | `0x887A0005` | `DXGI_ERROR_DEVICE_REMOVED` (GPU hung / driver reset) | **NVIDIA:** check that the shader heap is 2048 MB (launcher **Settings**), see section 2A.<br>**AMD / low VRAM:** play as **Light** and lower **F1 → Memory → Streaming budget**. |
+| **`-2005270522`** | `0x887A0006` | `DXGI_ERROR_DEVICE_HUNG` | See section 2A. Include the removal reason and DRED output from the log when reporting the hang. |
+| **`-1073741819`** | `0xC0000005` | Access violation | If `crashes.log` names `amdxc64.dll` during shader compilation on Windows Radeon, see section 2B. |
+| **`-1073740791`** | `0xC0000409` | Intentional abort (`WaterTarget: no host copy of the texture; stopping`) | **Laptops/Dual-GPU:** Force `wooL\bin\wool.exe` to **High Performance GPU** in Windows Graphics Settings.<br>**8 GB GPUs:** play as **Light** and set **Streaming budget** to 2000 MB. See section 2C. |
 | **`-2147483645`** | `0x80000003` | Engine breakpoint / assertion (`int3`) | Check the `+0x...` offset in `wooL\data\7952987A\crashes.log` against **Section 3** below! (Usually missing `ttdb_graphics.ttpf` or custom `resolution` in `settings.ini`). |
 
 ---
@@ -20,22 +23,22 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
 
 ### A. Device removed (`0x887A0005`) or device hung (`0x887A0006`)
 - **On NVIDIA GPUs:** Almost always caused by NVIDIA's default **512 MiB shader heap** filling up once ~2,200+ ray-tracing/compute pipelines are loaded right after the loading screen.
-  - **Fix:** Open **PowerShell as Administrator** and run one command:
+  - **Fix:** the first **Play** in the launcher asks Windows once to set it to 2048 MB, and the launcher's **Settings** page shows its value. If it still says 512 MB, open **PowerShell as Administrator** and run:
     ```powershell
     & "C:\path\to\wooL\bin\wool.exe" nv-profile --mb 2048
     ```
-    *(Use `--mb 1024` on 8 GB cards.)* Verify it applied by running `& "C:\path\to\wooL\bin\wool.exe" nv-profile`.
+    Verify it applied by running `& "C:\path\to\wooL\bin\wool.exe" nv-profile`.
   - Make sure **Resizable BAR** is enabled in BIOS and Windows **Hardware-Accelerated GPU Scheduling (HAGS)** is on.
-- **NVIDIA, removal minutes into play with the shader heap already set:** the log line `no breadcrumbs (... 0x887A0004)` in older builds is *not* the reason (it only means device-removed data was off); the reason is the `0x887A0005` after it. To find which part of the layer goes with the removal, run one change at a time from a `cmd` window in the `wooL` folder, each until it crashes or clearly outlasts the usual time:
-  1. `set WOOL_D3D12_DRED=1` — no change in behaviour; the log then names the command and faulting address. Attach that `play.log` to the issue. If it says no list was in flight and no page fault, the device was removed outside wooL's command lists: check the shader heap above first.
+- **NVIDIA, removal minutes into play with the shader heap already set:** a log line `no breadcrumbs (... 0x887A0004)` is *not* the reason (it only means device-removed data was off); the reason is the `0x887A0005` after it. To find which part of the layer goes with the removal, try one switch at a time (see the top of this page), each until it crashes or clearly outlasts the usual time:
+  1. `set WOOL_D3D12_DRED=1` — no change in behaviour; the log then names the command and faulting address. Attach that log to your report. If it says no list was in flight and no page fault, the device was removed outside wooL's command lists: check the shader heap above first.
   2. `set WOOL_BYTE_VIEWS=0` — buffer views by element instead of the 1.620 byte-offset views.
   3. `set WOOL_SHADER_REPLACE=0` — no replacement shaders (first start rebuilds the affected pipelines).
-  Then `series-s.cmd`. The first switch that makes the removal go away names the suspect. The log also names Windows' TDR settings (`TdrLevel`, `TdrDelay`, `TdrDdiDelay`), and warns when a GPU hang would freeze the PC or blue-screen it instead of ending the run with a device removal.
-- **On AMD GPUs (e.g., RX 6700 XT / 6900 XT / 7000 / 9000):**
-  - Launch with **`series-s.cmd`** first (Series X mode allocates significantly larger heaps and ray-tracing pools).
-  - Delete `wooL\cache` after updating drivers or `wool.exe`.
-  - In `options.ini`, set `stream_budget = 2500` (for 8–12 GB cards) to prevent VRAM eviction hangs during world entry.
-- **Which D3D12 runtime runs:** wool.exe asks Windows for the Agility SDK runtime in `bin\D3D12\` (1.620). If that `D3D12Core.dll` is missing, or is another version, wooL uses Windows' own runtime or the file's version, and says so in the log (`D3D12 runtime: asking Windows for SDK version ...`). To bisect a device removal, `set WOOL_AGILITY=0` runs on Windows' own D3D12 runtime instead (it also turns byte-offset buffer views off).
+
+  The first switch that makes the removal go away names the suspect. The log also names Windows' TDR settings (`TdrLevel`, `TdrDelay`, `TdrDdiDelay`), and warns when a GPU hang would freeze the PC or blue-screen it instead of ending the run with a device removal.
+- **On AMD GPUs (e.g., RX 6700 XT / 6900 XT / 7000 / 9000; untested):**
+  - Play as **Light** first (High allocates significantly larger heaps and ray-tracing pools).
+  - On 8–12 GB cards, set **F1 → Memory → Streaming budget** to 2000 or 3000 MB to prevent VRAM eviction hangs during world entry.
+- **Which D3D12 runtime runs:** if `bin\D3D12\D3D12Core.dll` (Microsoft's Agility SDK runtime, 1.620) is beside `wool.exe`, wooL uses it. The release does not include it, so Windows' own runtime runs, and the log says so (`D3D12 runtime: asking Windows for SDK version ...`). `set WOOL_AGILITY=0` forces Windows' own runtime even when the file is there (it also turns byte-offset buffer views off).
 
 ### B. `exit -1073741819` (`0xC0000005`) on AMD RX 9060 XT / RX 9070 / RX 9070 XT
 - **Cause:** AMD's `amdxc64.dll` shader compiler had two null-pointer crashes on RDNA 3/4 drivers:
@@ -43,29 +46,29 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
   2. When compiling pixel shader `cad3ecfdcdcf2a7d` (breakable-glass alpha prepass).
 - **Fix:**
   1. Update to the latest wooL release (the launcher offers it when it opens). See [Releases](releases.md#updating).
-  2. **Delete the entire `wooL\cache` folder** (mandatory — otherwise previously cached DXIL before the translator fix will still be fed to `amdxc64.dll`!).
-  3. Launch `series-s.cmd`.
-  4. If a specific new shader hash still faults on an experimental AMD driver, you can skip it via `$env:WOOL_LEAVE_OUT = '<16-char-hex-hash>'`.
+  2. **Delete the entire `wooL\cache` folder** (otherwise DXIL cached before the translator fix is still fed to `amdxc64.dll`).
+  3. Play as **Light**.
+  4. If a specific new shader hash still faults on an experimental AMD driver, you can skip it with `set WOOL_LEAVE_OUT=<16-char-hex-hash>`.
 
 ### C. `exit -1073740791` (`WaterTarget: no host copy of the texture; stopping`)
 - Also check your Windows **commit limit**: this title allocates far beyond physical RAM. Press `Win+R`, run `SystemPropertiesPerformance.exe` → Advanced → Virtual memory: use **System managed size**, or a custom pagefile of at least **2× your physical RAM**, on an SSD with free space. A small/disabled pagefile on 16–32 GB machines is a known cause of this exit (and of multi-second freezes while Windows expands commit).
 - **Cause:** `wooL` could not allocate the host D3D12 texture/readback copy for `WaterTarget` at startup.
-- **Fix 1 (90% of cases — Laptops & Desktop CPUs with iGPUs like Ryzen 7000/9000 or Intel non-F):**
-  - Windows routed `wool.exe` to your integrated Radeon/Intel graphics instead of your dedicated GPU!
+- **Fix 1 (most cases — laptops, and desktop CPUs with built-in graphics like Ryzen 7000/9000 or Intel non-F):**
+  - Windows routed `wool.exe` to your integrated Radeon/Intel graphics instead of your dedicated GPU.
   - Go to **Windows Settings > System > Display > Graphics**, click **Add desktop app**, browse to `wooL\bin\wool.exe`, and set it to **High Performance**.
-- **Fix 2 (Tight VRAM on 6–8 GB GPUs):**
-  - Use **`series-s.cmd`** (not `series-x.cmd`).
-  - Edit `wooL\options.ini` and set `stream_budget = 2000` (or `2500`).
+- **Fix 2 (tight VRAM on 6–8 GB GPUs):**
+  - Play as **Light**.
+  - Set **F1 → Memory → Streaming budget** to 2000 MB.
   - Close VRAM-heavy background apps (web browsers, Wallpaper Engine, hardware-accelerated overlays).
 
 ### D. `Error: no replacement shaders: none of these folders exists`
-- **Cause:** You ran `wool.exe` outside the wooL runtime folder. (A source build run from `target\release\` finds `target\shader-replace` on its own; with a custom `CARGO_TARGET_DIR`, set `WOOL_SHADER_REPLACE` to the repository's `target\shader-replace`.)
-- **Fix:** Copy `wool.exe` into your full wooL package's **`wooL\bin\`** folder (right beside `shader-replace\`, `dlss\`, and `fsr\`), and start the game via `series-s.cmd` or `series-x.cmd`.
+- **Cause:** `wool.exe` was run outside the play folder, away from `bin\shader-replace\`. (A source build run from `target\release\` finds `target\shader-replace` on its own; with a custom `CARGO_TARGET_DIR`, set `WOOL_SHADER_REPLACE` to the repository's `target\shader-replace`.)
+- **Fix:** Start the game with `wool-launcher.exe` from the folder you extracted the release zip to. Don't move `wool.exe` out of `bin\`.
 
-### E. Command Prompt Opens and Closes Immediately
-- **Cause:** Either `configure.cmd` was never run (`no game-dir.txt`), `game-dir.txt` points to the wrong folder (no `game_scarlett_master.exe`), `options.ini` has an invalid value (`frame_rate` only accepts `30`, `40`, or `60`), or you double-clicked `wool.exe` directly.
-- **Fix:** Run `configure.cmd` first, check `wooL\options.ini`, and run `series-s.cmd` from an open Command Prompt window to read any error message printed.
-- **If the error says `options.ini: not an option: game_dir =`:** remove the `game_dir` line from `options.ini`. The launcher does not accept the game path as an `options.ini` setting; select the folder with `configure.cmd` (which writes `game-dir.txt`). When launching `wool.exe` directly, the equivalent runtime setting is the `WOOL_GAME_DIR` environment variable.
+### E. The Game Closes Right After Play
+- The launcher says **The game closed with an error** and links to the run's log: open it and look at its last lines.
+- If the game folder is wrong (no `game_scarlett_master.exe`), the launcher says so: choose the folder again on its **Settings** page (**Game folder → Change**).
+- If you start `wool.exe` yourself instead of the launcher, it needs the game folder in `WOOL_GAME_DIR` (the launcher sets it, with the other folders).
 
 ---
 
@@ -83,25 +86,25 @@ Match the **`+0x...`** offset after `dll` to the table below:
 - **Fix:** Check `<game_dir>\data\ttdb\graphics\ttdb_graphics.ttpf`. Restore/recheck that file from a complete game package, and verify `wooL\game-dir.txt` points to the complete game directory.
 
 ### `+0x247af2d` — Crashes Immediately at Startup (`System Init, Frame 0`) After Changing Resolution
-- **Exact Cause:** On older builds, changing `resolution` away from the console preset's native output size (`3840x2160` on `series-x.cmd`, `1920x1080` on `series-s.cmd`) asserted the UI render-target pool check at `+0x247af2d`. Current builds automatically patch the retail UI pool (`+0x247AD4A` / `+0x247AD45`) for supported presets (`2560x1440`, `1920x1080`, `1664x936`, `1280x720`, plus `3440x1440` and `5120x1440`), so this error now only triggers on older versions or unsupported custom dimensions.
+- **Exact Cause:** A `resolution` away from the mode's native output size (`3840x2160` on High, `1920x1080` on Light) trips the UI render-target pool check at `+0x247af2d`. wooL patches the title's UI pool (`+0x247AD4A` / `+0x247AD45`) for the supported sizes (`2560x1440`, `1920x1080`, `1664x936`, `1280x720`, plus `3440x1440` and `5120x1440`), so this only happens with other, custom sizes.
 - **Fix:**
-  1. Update to a recent build that supports `2560x1440` / `1440p`, `1920x1080` / `1080p`, `1664x936` / `936p`, and `1280x720` / `720p` on Series X, or delete `resolution = ...` from `wooL\data\7952987A\settings.ini` to reset to console default.
-  2. You can also keep output resolution higher and lower **`Upscaler Scale`** in the `F1` menu (`Quality` / `Balanced` / `Performance`) to reduce internal rendering load.
-  3. For **21:9 / 32:9 Ultrawide**, use `resolution = 3440x1440` or `5120x1440` (or [VI-Ultrawide](https://github.com/outcome/VI-Ultrawide)).
+  1. Use a supported size: `2560x1440` / `1440p`, `1920x1080` / `1080p`, `1664x936` / `936p`, or `1280x720` / `720p` on High, or delete `resolution = ...` from `wooL\data\7952987A\settings.ini` to go back to the mode's own size.
+  2. You can also keep the output size higher and lower **Upscaler mode** in the `F1` menu (`Quality` / `Balanced` / `Performance`) to reduce internal rendering load.
+  3. For **21:9 / 32:9 ultrawide**, use `resolution = 3440x1440` or `5120x1440`.
 
 ### `+0x2473e88` — Crashes Seconds After the First Frame, at a High Render Size
 - **Registers:** `rcx = 0x80000000`, `rax` above it (for example `0x975d0000`)
-- **Exact Cause:** The title's render-target alias pool is full: the render targets it needs at one step (`rax`) are more than the pool holds (`rcx`). Seen upstream on Series X at `3840x2160` with `upscaler_mode = native` and every `[untested]` quality option at `ultra`.
+- **Exact Cause:** The title's render-target alias pool is full: the render targets it needs at one step (`rax`) are more than the pool holds (`rcx`). Seen on High at `3840x2160` with `upscaler_mode = native` and every `[untested]` quality option at `ultra`.
 - **Fix:** Lower the render size (`upscaler_mode = quality` or `balanced`), or set the `[untested]` quality options in `settings.ini` back to `default`.
 
-### `+0x2219650` — Crashes During Boot Screens on Series S
+### `+0x2219650` — Crashes During Boot Screens on Light
 - **Registers:** `rdx = rdi = 0x882000`, `r8 = rsi = 0x10000`
-- **Exact Cause:** Series S mode does not support native `1920x1080` DLAA (`upscaler_mode = native`).
-- **Fix:** Open `wooL\data\7952987A\settings.ini` and change `upscaler_mode` to `quality` or `performance`, or use `series-x.cmd`.
+- **Exact Cause:** Light mode does not support native `1920x1080` DLAA (`upscaler_mode = native`).
+- **Fix:** Open `wooL\data\7952987A\settings.ini` and change `upscaler_mode` to `quality` or `performance`, or play as High.
 
 ### `+0x2237178` or `+0x2237320` — Crashes Within 1 Second (`System Init, Frame 0`)
 - **Exact Cause:** Package mount failure — `appdata0.rpf` is missing, corrupted, renamed (e.g. `appdata0 (1).rpf`), or `game_scarlett_master.exe` is in a parent folder above the `.rpf` files.
-- **Fix:** Keep `game_scarlett_master.exe` in the exact same directory as `appdata0.rpf` and the other `.rpf` archives, and re-run `configure.cmd`.
+- **Fix:** Keep `game_scarlett_master.exe` in the exact same directory as `appdata0.rpf` and the other `.rpf` archives, and choose that folder again in the launcher.
 
 ### `+0x1ce6e13` or `+0x29defb1` — Crashes During Boot or 1–4 Minutes Into Loading Screen
 - **Exact Cause:** Truncated or zero-filled `.rpf` files (often `pack\story000_restofworld\story000_restofworld.rpf` or `levels.rpf` from an interrupted copy/extraction that still shows the expected file size).
@@ -113,10 +116,10 @@ Match the **`+0x...`** offset after `dll` to the table below:
 - **Fix:** Fixed in wooL: the game's early return now goes through its own unlocking exit, so the game keeps running. It has no sound while it has no output, and the log says so (`audio: the title found no audio output it could use`); it may stay silent until the playback device changes or you restart the game. What may help: on the one PC where this was seen, the default playback device had never had its spatial sound set, and setting it once (**Settings → System → Sound → your device → Spatial sound → Windows Sonic for Headphones**, then back to **Off** if you like) made the game's setup succeed from then on. Which step of the setup failed there is not known.
 
 ### `+0x2279daa` — Crashes Minutes Into Play at a Scripted Streaming Wait
-- **Seen on:** 6 GB and 8 GB cards (upstream reports).
-- **Exact Cause:** The title's own streaming deadlock check. The game is paused for a scripted prestream while its stream pool is full, the queued requests stop moving, and the title breaks. The pool is full because its budget is far below what the title is sized for: just under 4000 MB with a Series S `.bat` and just under 6000 MB with a Series X `.bat`.
+- **Seen on:** 6 GB and 8 GB cards.
+- **Exact Cause:** The title's own streaming deadlock check. The game is paused for a scripted prestream while its stream pool is full, the queued requests stop moving, and the title breaks. The pool is full because its budget is far below what the title is sized for: just under 4000 MB on Light and just under 6000 MB on High.
 - **What helps (likely, not certain):**
-  1. On 6–8 GB cards use a Series S `.bat` (not Series X) and lower **Texture detail** in the `F1` menu to save VRAM.
+  1. On 6–8 GB cards play as **Light** (not High) and lower **Texture detail** in the `F1` menu to save VRAM.
   2. On 16 GB RAM PCs, give Windows a page file of 16 GB or more on an SSD.
 
 ### `+0x2215c35` or `+0x23cf683` — Freeze for 30 Seconds Followed by Crash
@@ -129,59 +132,44 @@ Match the **`+0x...`** offset after `dll` to the table below:
 ## 4. Visual, Audio & Input Quirks
 
 - **Controller / Keyboard / Mouse Doesn't Respond at Title Screen:**
-  - Wait for the pipeline compilation counter at the top of the screen to finish! Input is intentionally held until all queued pipelines finish compiling.
-  - If a controller still doesn't respond afterward, close **Steam** (Steam Input hijacks controllers) and **DS4Windows** (not needed — DualSense & DS4 work natively in Enhanced `wool.exe`).
+  - Wait for the pipeline compilation counter at the top of the screen to finish. Input is intentionally held until all queued pipelines finish compiling (the log then says `pipelines: every queued one is made, the title gets its input`).
+  - If a controller still doesn't respond afterward, close **Steam** (Steam Input takes over controllers) and **DS4Windows** (not needed: DualSense and DualShock 4 work without it). See [Controls and input](controls-and-input.md).
 - **Grey Screen After the Compilation Counter Reaches 100%:**
-  - Expected and not a hang: the title is sitting on its idle screen (IIS), which renders as a plain grey screen until it receives a Start press. Press **Enter** (keyboard) or **Start**/**A** (controller) and the title menu appears. Input is *not* held at this point — the title is simply waiting, with the process mostly idle and no errors in `play.log`.
-  - If the screen stays grey/black for minutes with audio playing but no picture ever appearing (no logos, no menu), that is a different fault — attach `zip-logs` (see How to Report a Bug Properly below) instead of deleting the cache.
-- **1440p Monitor Shows a White Picture When Pressing `Alt+Enter` on `series-x.cmd`:**
-  - Known quirk when stretching a `3840x2160` Series X swapchain via `Alt+Enter` on certain `2560x1440` displays (opening the pause menu temporarily restores it).
-  - **Workaround:** Play in the normal window (Windows DWM scales it cleanly without white-out), use a third-party borderless window utility (e.g. Borderless Gaming), or run `series-s.cmd`.
-- **Missing Voices / Audio During Phone Calls:**
-  - **Fixed in `v2026.12.05-enhanced-v5`+** — ported full `DECODE_CONVERT_OPUS` and `CONVERT_PCM` sample-rate conversion (`xapu.dll`) along with XMA2 overlap-buffer carry/resume (`acphal.dll` / `wool-formats`). Replace `wooL\bin\wool.exe` with the latest release.
-  - *(Note: if the caller icon or subtitles shimmer/flicker while FSR Frame Generation is enabled, try toggling **Frame Generation: Off** in `F1`.)*
-- **Windows Defender Flagging `wool.exe` / `wool.zip`:**
-  - False positive: `wool.exe` is an unsigned Rust compatibility layer that maps and patches an Xbox PE executable in memory, which triggers generic heuristic detections. Full GPL-3.0 source is in this repository if you prefer to audit and run `cargo build --release -p wool` yourself.
+  - Expected and not a hang: the title is sitting on its idle screen, which renders as a plain grey screen until it receives a Start press. Press **Enter** (keyboard) or **Start**/**A** (controller) and the title menu appears. Input is *not* held at this point — the title is simply waiting, with the process mostly idle and no errors in the log.
+  - If the screen stays grey/black for minutes with audio playing but no picture ever appearing (no logos, no menu), that is a different fault — send `zip-logs` (see section 5) instead of deleting the cache.
+- **1440p Monitor Shows a White Picture When Pressing `Alt+Enter` on High:**
+  - Known quirk when stretching a `3840x2160` swapchain via `Alt+Enter` on certain `2560x1440` displays (opening the pause menu temporarily restores it).
+  - **Workaround:** Play in a window (Windows scales it cleanly without white-out), set the output to `2560x1440` (**F1 → Display → Resolution**), or play as Light.
+- **Windows Defender Flagging `wool.exe`:**
+  - False positive: `wool.exe` is an unsigned Rust compatibility layer that maps and patches the title's executable in memory, which triggers generic heuristic detections. The full GPL-3.0 source is in [lastpool/wooL](https://github.com/lastpool/wooL) if you prefer to audit it and run `cargo build --release` yourself.
 - **GTX 10-Series (Pascal, e.g., GTX 1080 Ti) / Older GPUs Without DXR or Mesh Shaders:**
-  - The game heavily uses DirectX 12 Ultimate features (Shader Model 6.6, hardware ray tracing / DXR, tiled resources). Cards without DXR / SM 6.6 (GTX 10-series, GTX 16-series) are not supported by wooL's GPU layer. If `logs/play.log` reports `host GPU has no mesh shaders (or no shader model 6.6)`, the host cannot create the affected translated mesh-shader pipeline; missing geometry or black areas can therefore be a hardware-capability limitation, not damaged game textures. Reinstalling the game or clearing its texture cache cannot add these D3D12 features.
-- **Linux / Proton (`vkd3d-proton`):**
-  - Use the **Linux/Proton release zip** and the `linux/` scripts inside it (see `README-LINUX.txt` in the zip) — do not use `configure.cmd`/`series-x.cmd` on Linux (Windows PowerShell wrappers). Scripts are pure LF.
-  - Black world/models but UI fine on Linux = Wine's stub `d3dcompiler_47.dll`: run `linux/setup.sh` (installs Microsoft's real one) or `winetricks -q d3dcompiler_47`.
-  - **NVIDIA GPUs with 12 GB VRAM running Series X:** if card memory is exhausted while entering the world, try `WOOL_WINE_NO_SPARSE=0` for one run (export it in the shell before starting `linux/run.sh`). This restores reserved/tiled buffers; one RTX 5070 12 GB A/B report measured about 0.2–0.6 GiB less whole-card use (issue #897). Treat this as a per-system workaround, not a new default: `WOOL_WINE_NO_SPARSE=1` remains the NVIDIA Wine default to avoid a known Proton/vkd3d-proton GPU-VA mapping failure (`intermapRegisterDmaMapping`). If that failure appears, switch back to `1`.
-  - **AMD RDNA 2 / RADV warm-cache corruption (`#732`):** set `WOOL_PIPELINE_BLOBS=0` in `linux.env` (skips disk blob deserialization while keeping `created-pipelines.bin` and Mesa's cache).
-  - **AMD RADV copy queue (opt-in, `#498`):** set `WOOL_RADV_TRANSFER_QUEUE=1` (or `RADV_EXPERIMENTAL=transfer_queue`) on Mesa RADV — reported ~2x frame-time improvement on RX 7900 XTX.
-  - `Unable to read VR Path Registry ... openvrpaths.vrpath` (`#472`) is harmless on non-VR setups — do not install SteamVR; inspect earlier `play.log` lines for the actual error.
+  - The game heavily uses DirectX 12 Ultimate features (Shader Model 6.6, hardware ray tracing / DXR, tiled resources). Cards without DXR / SM 6.6 (GTX 10-series, GTX 16-series) are not supported by wooL's GPU layer. If the log reports `host GPU has no mesh shaders (or no shader model 6.6)`, the host cannot create the affected translated mesh-shader pipeline; missing geometry or black areas can therefore be a hardware-capability limitation, not damaged game textures. Reinstalling the game or clearing its texture cache cannot add these D3D12 features.
+- **Linux / Proton:** untested, and there is no release for it. The layer has code paths for Wine and `vkd3d-proton` (the `WOOL_WINE_*` switches in [Environment variables](environment-variables.md)), but this release has not been tried there.
 - **AMD Radeon `0x887A0006` / `0x887A0005` (`-2005270523`) at World Entry:**
-  - Use the **`v1.1.8-amd` (or newer `-amd` pre-release)** build, which adds **`WOOL_NO_LIVE_QUADS`** (`#353`/`#430` live-quads kill-form fix) and raw null UAV views (`#761`/`#762`). If it still occurs, run once with `WOOL_D3D12_DRED=1` and attach `zip-logs`.
-- **240Hz+ DSC Monitor Shows "No Signal" in Borderless Fullscreen:**
-  - **Fixed in v1.1.8 (`#804`)** — update to `v1.1.8+`.
-- **DualSense R2 Trigger Stuck Stiff / Pressed with `WOOL_DS_TRIGGERS=1`:**
-  - **Fixed in v1.1.8 (`#875`)** — zero-strength mode `0x26` now emits `effect_off()` (`0x05`) and triggers release cleanly on exit.
+  - AMD cards are untested. Run once with `set WOOL_D3D12_DRED=1` and send `zip-logs` (section 5).
 - **`controls.ini` Seems Ignored / Wrong Keys:**
-  - The log (`logs\play.log`) now tells you exactly: search `controls.ini` — either `loaded custom controls.ini path=... entries=N` or `no controls.ini found (default keybinds in use)` listing every path searched. Put `controls.ini` next to `options.ini` (the `wooL\` folder root), or set `WOOL_CONTROLS_INI` to its full path. In-game, **F1 → Controls** (v1.1.3+) edits and saves it live.
+  - The launcher points the game at `wooL\controls.ini`. The log tells you which file was read: search it for `controls.ini` — either `loaded custom controls.ini path=... entries=N` or `no controls.ini found (default keybinds in use)` with every path searched. The launcher's **Controls** page and **F1 → Controls** edit and save it.
 - **Pipelines Compile Again on Every Launch (Same Version):**
-  - Check the release's **Shader/pipeline cache** label first (NONE updates never recompile). If it still recompiles: (1) you are launching from a different folder than last time — `cache\` lives in the `wooL\` folder, so don't alternate between two extracts; (2) something deletes `cache\` (antivirus cleanup, extracting updates over the folder with "delete extra files"); (3) you updated across a FULL-cache release. Copy `cache\` + `data\` + `game-dir.txt` when moving folders.
+  - (1) You are launching from a different folder than last time — `cache\` lives in the `wooL\` folder, so don't alternate between two extracts; (2) something deletes `cache\` (antivirus cleanup, extracting over the folder with "delete extra files"); (3) a new graphics driver starts a new cache folder, once; (4) going back to an earlier version in the launcher's **Versions** page may translate the shaders again, once. When moving folders, copy `cache\`, `data\`, `game-dir.txt`, `controls.ini` and `launcher.json`.
 - **Stuck in First-Person View After an Update:**
-  - It's a saved setting, not your save file: press **F3** to toggle it back, or set `first_person = off` in `data\7952987A\settings.ini` (F1 → Picture → *First-person view* also shows its state). An accidental F3 press is the usual cause.
+  - It's a saved setting, not your save file: press **F3** to toggle it back, or set `first_person = off` in `data\7952987A\settings.ini` (**F1 → Controls → First-person view** also shows its state). An accidental F3 press is the usual cause.
 - **Pixelated / Blocky Shadows (Worse Above 1080p):**
-  - Try in order: in-game RT Local Shadows on **Low**, `series-s.cmd` (its shadow setup differs), and F1 *Texture detail* at full. If the blocks appear only while pipelines are still compiling at launch and clear after a minute, that's pipeline warm-up, not settings. Still blocky afterwards? Attach `zip-logs` — we need the first `refused`/`dropped` lines.
-  - **NVIDIA sun-shadow workaround (e.g. RTX 3080 Ti, Series X & S):** if coarse square shadow blocks persist on sunlit surfaces, set `directional_screen_space_shadow_quality = 0`, `rt_directional_shadows = low`, and `shadow_soft_shadows = low` in `data\7952987A\settings.ini`.
-- **Stutter Every 5 Seconds / Progressive Slowdown & Audio Crackle Over Time:**
-  - **Update to v1.1.8+**, which removes the blocking 5-second GPU `settle()` hitch (`#464`), fixes the progressive host RAM leak (`#795`/`#826`), decouples XMA audio decoding from mixer stalls (`#515`), and adds `WOOL_AUDIO_LOCK=1` (`#860`).
-  - For shader-compile hitches while driving, launch with `WOOL_PIPELINE_WAIT_MS=8`, keep your Windows pagefile on an SSD with room, and check pacing data in the `F2` panel.
+  - Try in order: in-game RT Local Shadows on **Low**, playing as Light (its shadow setup differs), and F1 *Texture detail* at full. If the blocks appear only while pipelines are still compiling at launch and clear after a minute, that's pipeline warm-up, not settings. Still blocky afterwards? Send `zip-logs` — we need the first `refused`/`dropped` lines.
+  - **NVIDIA sun-shadow workaround (e.g. RTX 3080 Ti, both modes):** if coarse square shadow blocks persist on sunlit surfaces, set `directional_screen_space_shadow_quality = 0`, `rt_directional_shadows = low`, and `shadow_soft_shadows = low` in `data\7952987A\settings.ini`.
+- **Shader-Compile Hitches While Driving:**
+  - Try `set WOOL_PIPELINE_WAIT_MS=8`, keep your Windows pagefile on an SSD with room, and check pacing data in the `F2` panel.
 
 ---
 
-## 5. How to Report a Bug Properly (`wooL zip-logs`)
+## 5. How to Report a Bug Properly (`wool.exe zip-logs`)
 
-If your issue isn't solved above, bundle your logs safely in one click (this **automatically strips your Windows username** from all paths!):
+If your issue isn't solved above, bundle your logs safely in one step (this **automatically strips your Windows username** from all paths):
 
 1. Open **PowerShell** or **Command Prompt** and run:
    ```powershell
    & "C:\path\to\wooL\bin\wool.exe" zip-logs
    ```
 2. Find the generated `wool-logs-<timestamp>.zip` inside **`wooL\logs\`**.
-3. Open a new issue on the project's issue tracker and attach:
-   - The `wool-logs-*.zip` file
+3. Post it on [Discord](https://discord.gg/cNrZR9qhUx) with:
    - Your **GPU model + VRAM**, **driver version**, **CPU**, and **RAM**
-   - Whether you launched **`series-s.cmd`** or **`series-x.cmd`**
+   - The wooL version, and whether you played as **High** or **Light**
