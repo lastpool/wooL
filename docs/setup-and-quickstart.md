@@ -55,7 +55,7 @@ wooL\
 
 ## 4. Launcher Settings
 
-- **Console:** the mode the game runs in. **Auto** picks it from your card's memory: 16 GB cards play as **High** (the 16 GB console, `3840x2160` output by default), smaller cards as **Light** (the 10 GB console, `1920x1080` output by default). The F1 menu has the same choice; it takes effect at the next start.
+- **Console:** the mode the game runs in. **Auto** plays as **Light** (the 10 GB console, `1920x1080` output by default) on every card. Choose **High** (the 16 GB console, `3840x2160` output by default) yourself if your card has 16 GB or more. A choice you made stays. The F1 menu has the same choice; it takes effect at the next start.
 - **Controls:** **Auto** picks the controller that's plugged in; with none, keyboard and mouse.
 - **Versions kept:** how many earlier versions updates keep for going back.
 

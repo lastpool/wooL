@@ -1,6 +1,7 @@
 //! The small performance panel: a smoke glass pill with the pulse tile, the frame rate, a line of
-//! the last frames' times, then unless hidden the frame time and the 1 % low, and with frame
-//! generation the rate shown.
+//! the last frames' times, then unless hidden the frame time and the 1 % low. With frame
+//! generation on, the rate is the screen's (generated frames included) and a chip marks it with
+//! the factor and the title's own rate; the frame time, the line and the low stay the title's.
 
 use super::super::panels::{self, Part};
 use super::canvas::Canvas;
@@ -27,16 +28,17 @@ pub(super) fn paint(s: &Snapshot, height: u32) -> Canvas {
 /// The pill, with its glass or without it (its figures alone, as it opens into the card).
 pub(super) fn paint_with(s: &Snapshot, height: u32, glass: bool) -> Canvas {
     let k = (height as f32 / REF_H).max(0.5) * SIZE * panels::scale();
-    let rate = if s.counted || s.fps > 0.0 { format!("{:.0}", s.fps) } else { "--".into() };
+    let rate = if s.counted || s.fps > 0.0 { format!("{:.0}", s.shown_fps()) } else { "--".into() };
     let detail = panels::shows(Part::SmallDetail);
-    let generated = (s.generation.0 > 1).then(|| format!("{:.0}", s.screen_fps));
+    // With frame generation: the mark, and whether it generates now (else dimmed).
+    let generated = s.generating().map(|now| (super::paint::mark(s.generation.0, s.fps), now));
 
     // The widths, in reference units, left to right.
     let ms = format!("{:.1}", s.frame_ms);
     let low = if s.counted { format!("{:.0}", s.low1_fps) } else { "--".into() };
     let detail_w = style::width(15.0, 600, &ms) + 4.0 + style::width(12.0, 500, "ms") + 12.0
         + style::width(12.0, 500, "1%") + 4.0 + style::width(15.0, 600, &low);
-    let chip_w = generated.as_ref().map(|g| 20.0 + style::width(12.0, 600, "FG") + 5.0 + style::width(15.0, 600, g));
+    let chip_w = generated.as_ref().map(|(g, _)| 20.0 + style::width(12.0, 600, g));
     let mut w = 6.0 + 34.0 + 12.0 + style::width(26.0, 700, &rate) + 5.0 + style::width(11.0, 600, "FPS") + 12.0 + 84.0;
     if detail {
         w += 12.0 + 1.0 + 12.0 + detail_w;
@@ -74,13 +76,11 @@ pub(super) fn paint_with(s: &Snapshot, height: u32, glass: bool) -> Canvas {
         x += small.put(&mut c, x, 12.0 * k, 500, FAINT, "1%") + 4.0 * k;
         x += small.put(&mut c, x, 15.0 * k, 600, INK_2, &low);
     }
-    if let (Some(g), Some(chip)) = (generated, chip_w) {
+    if let (Some((g, now)), Some(chip)) = (generated, chip_w) {
         x += 10.0 * k;
         let ch = 24.0 * k;
-        c.rounded((x, mid - ch / 2.0, chip * k, ch), ch / 2.0, |_, _| (style::VIOLET, 0.22));
-        let at = x + 10.0 * k;
-        let at = at + small.put(&mut c, at, 12.0 * k, 600, [0xD9, 0xC4, 0xFF], "FG") + 5.0 * k;
-        small.put(&mut c, at, 15.0 * k, 600, INK, &g);
+        c.rounded((x, mid - ch / 2.0, chip * k, ch), ch / 2.0, |_, _| (style::VIOLET, if now { 0.22 } else { 0.10 }));
+        small.put(&mut c, x + 10.0 * k, 12.0 * k, 600, if now { [0xD9, 0xC4, 0xFF] } else { FAINT }, &g);
     }
     c
 }

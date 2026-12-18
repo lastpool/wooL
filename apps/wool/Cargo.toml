@@ -23,6 +23,7 @@ walkdir.workspace = true
 wool-tracy.workspace = true
 tracing.workspace = true
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_LibraryLoader", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Shell"] }
+mimalloc.workspace = true
 
 [dev-dependencies]
 # Test fixtures: the title's packed shader records (raw deflate).

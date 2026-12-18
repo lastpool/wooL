@@ -834,6 +834,12 @@ struct Structure {
     top: bool,
     /// Built with `ALLOW_UPDATE`.
     updatable: bool,
+    /// The host build flags it was built with, `PERFORM_UPDATE` left out: an in-place update
+    /// must ask for the same (#5464, [`update_compatible`]).
+    build_flags: u32,
+    /// Its geometry's or instances' layout when it was built ([`geom_signature`]): an in-place
+    /// update must have the same (#5464).
+    geom_sig: u64,
     /// A top level: the bottom levels alive when it was built (what its instances may name).
     holds: Option<Arc<Holds>>,
     /// A bottom level's copy of its positions, a top level's instance
@@ -2090,8 +2096,16 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
             // input"), not a full build's: the title updates a compacted structure in the range
             // it allocated at the compacted size. An update with no structure to update is made
             // a full build ([`record_jobs`]) and needs a full build's.
+            // An update its structure cannot take in place (#5464) is made a full build too.
             let standing = (job.flags & 0x20 != 0)
-                .then(|| map_read().as_ref().and_then(|m| m.get(&dest)).filter(|s| s.top == job.top && s.updatable).map(|s| s.size))
+                .then(|| {
+                    let sig = geom_signature(job.top, job.count, &job.geometries);
+                    map_read()
+                        .as_ref()
+                        .and_then(|m| m.get(&dest))
+                        .filter(|s| update_compatible((s.top, s.updatable, s.build_flags, s.geom_sig), job.top, job.flags, sig))
+                        .map(|s| s.size)
+                })
                 .flatten();
             let (need, what) = match standing {
                 Some(size) => (size, "an update"),
@@ -2275,6 +2289,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             return;
         };
         let (from_gpu, top, holds) = (from.gpu, from.top, from.holds.clone());
+        let (build_flags, geom_sig) = (from.build_flags, from.geom_sig);
         // A compacted structure takes updates as its source did (D3D12 keeps in it what an
         // update needs while ALLOW_UPDATE is set, and an update's output needs its input's
         // bytes: the title updates it in place, in the range of the compacted size) and is not
@@ -2357,6 +2372,8 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 span,
                 top,
                 updatable,
+                build_flags,
+                geom_sig,
                 holds,
                 range,
                 ranges,
@@ -3123,17 +3140,28 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 continue;
             }
             // The structure mapped there now (its level, whether it takes updates, its size,
-            // buffer and address, its range of a slab): the map is not locked over the host's
-            // calls below.
-            let mapped = map_read()
-                .as_ref()
-                .and_then(|m| m.get(&job.dest))
-                .map(|s| (s.top, s.updatable, s.size, s.resource.clone(), s.gpu, s.lease.clone()));
+            // buffer and address, its range of a slab, the flags and layout it was built with):
+            // the map is not locked over the host's calls below.
+            let mapped = map_read().as_ref().and_then(|m| m.get(&job.dest)).map(|s| {
+                (s.top, s.updatable, s.size, s.resource.clone(), s.gpu, s.lease.clone(), s.build_flags, s.geom_sig)
+            });
             let mut flags = job.flags;
-            let update = flags & 0x20 != 0;
-            if update && !mapped.as_ref().is_some_and(|s| s.0 == job.top && s.1) {
-                C[C_UPDATE_WITHOUT].fetch_add(1, Ordering::Relaxed);
-                flags &= !0x20;
+            let geom_sig = geom_signature(job.top, job.count, &job.geometries);
+            if flags & 0x20 != 0 {
+                match mapped.as_ref() {
+                    // An update D3D12 does not allow on its structure (#5464): other flags, or
+                    // another geometry or instance layout. A full build in its place.
+                    Some(s) if s.0 == job.top && s.1 => {
+                        if !update_compatible((s.0, s.1, s.6, s.7), job.top, flags, geom_sig) {
+                            update_mismatch(job.top, s.6 != flags & !0x20);
+                            flags &= !0x20;
+                        }
+                    }
+                    _ => {
+                        C[C_UPDATE_WITHOUT].fetch_add(1, Ordering::Relaxed);
+                        flags &= !0x20;
+                    }
+                }
             }
             // SAFETY: a live buffer.
             let instance_descs = instances.map_or(0, |t| unsafe { t.1.GetGPUVirtualAddress() });
@@ -3268,6 +3296,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     span,
                     top: job.top,
                     updatable: flags & 0x1 != 0,
+                    build_flags: flags & !0x20,
+                    geom_sig,
                     holds,
                     range,
                     ranges,
@@ -5030,6 +5060,142 @@ pub(crate) fn report(frames: f64) {
     );
     if !examples.is_empty() {
         tracing::debug!("  host ray tracing, committed hits' samples (lanes since the last report):\n{}", examples.join("\n"));
+    }
+}
+
+/// Whether a structure `existing` (its level, whether it takes updates, its build flags without
+/// `PERFORM_UPDATE`, its [`geom_signature`]) may be updated in place by a build of `flags` over
+/// a layout of `geom_sig` (#5464). D3D12 asks an update for the same level, the same flags
+/// besides `PERFORM_UPDATE`, and the same geometries (count, types, flags, formats, vertex and
+/// index counts, whether a transform is given) or instance count as the build it updates; one
+/// that differs is undefined, and can remove the device.
+fn update_compatible(existing: (bool, bool, u32, u64), top: bool, flags: u32, geom_sig: u64) -> bool {
+    existing.0 == top && existing.1 && existing.2 == flags & !0x20 && existing.3 == geom_sig
+}
+
+/// The layout of a build's geometries (a bottom level) or the count of its instances (a top
+/// level), as [`update_compatible`] compares it. Addresses are left out: an update may move
+/// its buffers.
+fn geom_signature(top: bool, count: u32, geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    top.hash(&mut h);
+    count.hash(&mut h);
+    if !top {
+        geometries.len().hash(&mut h);
+        for d in geometries {
+            d.Type.0.hash(&mut h);
+            d.Flags.0.hash(&mut h);
+            if d.Type == D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES {
+                // SAFETY: a triangles description.
+                let t = unsafe { d.Anonymous.Triangles };
+                t.VertexFormat.0.hash(&mut h);
+                t.VertexCount.hash(&mut h);
+                t.IndexFormat.0.hash(&mut h);
+                t.IndexCount.hash(&mut h);
+                (t.Transform3x4 != 0).hash(&mut h);
+            } else if d.Type == D3D12_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS {
+                // SAFETY: a procedural description.
+                let a = unsafe { d.Anonymous.AABBs };
+                a.AABBCount.hash(&mut h);
+            }
+        }
+    }
+    h.finish()
+}
+
+/// In-place updates made full builds because their structure could not take them (#5464).
+static UPDATE_MISMATCHES: AtomicU64 = AtomicU64::new(0);
+
+/// Counts an update made a full build for a mismatch, and says so at the 1st, 10th, 100th, …
+fn update_mismatch(top: bool, flags_differ: bool) {
+    let n = UPDATE_MISMATCHES.fetch_add(1, Ordering::Relaxed) + 1;
+    if said_at(n) {
+        tracing::info!(
+            count = n,
+            "ray tracing: an in-place update of a {} its structure cannot take ({}), built in full instead; \
+             {n} since the start",
+            if top { "top level" } else { "bottom level" },
+            if flags_differ { "other build flags" } else { "another geometry or instance layout" },
+        );
+    }
+}
+
+/// Whether the `n`th event is said: 1, 10, 100, and so on.
+fn said_at(n: u64) -> bool {
+    let mut p = 1;
+    while p < n {
+        p = p.saturating_mul(10);
+    }
+    p == n
+}
+
+#[cfg(test)]
+mod update_tests {
+    use super::*;
+
+    fn triangles(
+        vertices: u32,
+        indices: u32,
+        format: DXGI_FORMAT,
+        transform: u64,
+        flags: D3D12_RAYTRACING_GEOMETRY_FLAGS,
+    ) -> D3D12_RAYTRACING_GEOMETRY_DESC {
+        D3D12_RAYTRACING_GEOMETRY_DESC {
+            Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+            Flags: flags,
+            Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+                Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                    Transform3x4: transform,
+                    IndexFormat: format,
+                    VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
+                    IndexCount: indices,
+                    VertexCount: vertices,
+                    IndexBuffer: 0,
+                    VertexBuffer: Default::default(),
+                },
+            },
+        }
+    }
+
+    #[test]
+    fn an_update_must_match_its_structures_flags_and_layout() {
+        let opaque = D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE;
+        let base = [triangles(100, 300, DXGI_FORMAT_R16_UINT, 0, opaque)];
+        let sig = geom_signature(false, 1, &base);
+        // Built with ALLOW_UPDATE | PREFER_FAST_TRACE.
+        let existing = (false, true, 0x05, sig);
+        // The same, with PERFORM_UPDATE: allowed; moved buffers are not compared.
+        assert!(update_compatible(existing, false, 0x25, sig));
+        let mut moved = base;
+        moved[0].Anonymous.Triangles.IndexBuffer = 0x1234_0000;
+        assert!(update_compatible(existing, false, 0x25, geom_signature(false, 1, &moved)));
+        // Other build flags (PREFER_FAST_BUILD for PREFER_FAST_TRACE).
+        assert!(!update_compatible(existing, false, 0x29, sig));
+        // Another level, or a structure built without ALLOW_UPDATE.
+        assert!(!update_compatible(existing, true, 0x25, sig));
+        assert!(!update_compatible((false, false, 0x05, sig), false, 0x25, sig));
+        // Any count, format, flag or transform's presence of another value.
+        for other in [
+            triangles(101, 300, DXGI_FORMAT_R16_UINT, 0, opaque),
+            triangles(100, 303, DXGI_FORMAT_R16_UINT, 0, opaque),
+            triangles(100, 300, DXGI_FORMAT_R32_UINT, 0, opaque),
+            triangles(100, 300, DXGI_FORMAT_R16_UINT, 0x1000, opaque),
+            triangles(100, 300, DXGI_FORMAT_R16_UINT, 0, D3D12_RAYTRACING_GEOMETRY_FLAG_NONE),
+        ] {
+            assert!(!update_compatible(existing, false, 0x25, geom_signature(false, 1, &[other])));
+        }
+        // A top level: its instance count.
+        let (ten, eleven) = (geom_signature(true, 10, &[]), geom_signature(true, 11, &[]));
+        assert!(update_compatible((true, true, 0x01, ten), true, 0x21, ten));
+        assert!(!update_compatible((true, true, 0x01, ten), true, 0x21, eleven));
+    }
+
+    #[test]
+    fn mismatches_are_said_at_powers_of_ten() {
+        let said: Vec<u64> = (1..=1000).filter(|&n| said_at(n)).collect();
+        assert_eq!(said, [1, 10, 100, 1000]);
+        assert!(!said_at(0) && !said_at(11) && !said_at(999));
     }
 }
 

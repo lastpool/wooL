@@ -25,7 +25,7 @@ The programs are written to `target\release\`: `wool.exe` (the layer) and `wool-
 
 ## Tests
 
-The workspace has 1,068 unit tests. Run them all with:
+The workspace has 1,091 unit tests. Run them all with:
 
 ```powershell
 cargo test --workspace
@@ -35,14 +35,14 @@ Or one part at a time, for example `cargo test -p wool-gpu`:
 
 | Part | What it covers | Tests |
 |---|---|---|
-| `crates/wool-gpu` | Command streams and GPU memory, translated onto host D3D12 | 439 |
+| `crates/wool-gpu` | Command streams and GPU memory, translated onto host D3D12 | 456 |
 | `crates/wool-hle` | The system API surface the title imports | 241 |
-| `crates/wool-shader` | Shader containers to host shaders | 148 |
+| `crates/wool-shader` | Shader containers to host shaders | 151 |
 | `crates/wool-game` | The title's containers, build identities and patches | 64 |
 | `crates/wool-formats` | Texture layouts, compressed textures, audio codecs | 61 |
-| `apps/wool` | Command-line front end: inspect, census, convert, run | 56 |
+| `apps/wool` | Command-line front end: inspect, census, convert, run | 58 |
 | `crates/wool-core` | Paths, logging, and the guard that keeps game data out of the source tree | 23 |
-| `apps/wool-launcher` | The launcher window | 23 |
+| `apps/wool-launcher` | The launcher window | 24 |
 | `crates/wool-loader` | Runs the title's original x86-64 image inside the process | 10 |
 | `crates/wool-pipeline` | Offline conversion of user-supplied game data, with a content-addressed cache | 3 |
 
@@ -52,6 +52,21 @@ Two tools have their own tests:
   `cargo test --locked --manifest-path tools/audio-tests/Cargo.toml --lib`
 - **Frame report** ([`tools/frame-report`](tools/frame-report/)): compares frame timing between two parts of a log. Needs Python 3.9 or newer.
   `python -m unittest` (in that folder)
+
+## How it works
+
+wooL runs the title's own code on the PC's processor and replaces the console underneath it:
+
+| Part | What it does |
+|---|---|
+| **Loader** (`crates/wool-loader`) | Loads the title's original x86-64 executable into the process and starts it. |
+| **System layer** (`crates/wool-hle`) | Answers the console system calls the title imports: files, memory, threads, input, audio, saves and settings. |
+| **Graphics** (`crates/wool-gpu`) | Reads the title's GPU command streams and replays them on Direct3D 12, with its own memory, texture and ray-tracing handling, DLSS or FSR upscaling, and frame generation. |
+| **Shaders** (`crates/wool-shader`) | Translates the console's GPU programs to DXIL, with rules for specific programs where a plain translation is the wrong shape. |
+| **First start** (`apps/wool`, `wool prepare`) | Before the game opens, reads the shader programs from the player's own game files and builds every pipeline, so the world loads without shader stutter. |
+| **Launcher** (`apps/wool-launcher`) | Picks the game folder and the console profile, runs the first start, and updates wooL with a SHA-256 check and a backup to go back to. |
+
+Every translated shader and pipeline is kept in a local cache, keyed by its own content, so later starts reuse it.
 
 ## Tested on
 
@@ -81,6 +96,17 @@ Results on that PC:
 
 Every scene, stutter count and the full method are in the [Benchmark](https://github.com/lastpool/wooL-releases#benchmark) section of wooL-releases.
 
+## Roadmap
+
+Released versions are in [lastpool/wooL-releases](https://github.com/lastpool/wooL-releases/releases). Planned next, in order:
+
+- **Less CPU time per draw** in busy streets, where the draw count doubles and the graphics card waits.
+- **Sharper textures with DLSS:** an automatic level-of-detail bias that follows the render size.
+- **Shadow detail:** a study of the shadow maps' resolution and its cost.
+- **Ray tracing:** a rare case where a structure update is larger than the space the title gives it.
+
+Reports from other graphics cards (AMD, Intel, and NVIDIA cards with 8 to 12 GB) are the most useful help right now: see [Community and support](#community-and-support).
+
 ## Docs
 
 In [`docs/`](docs/):
@@ -102,7 +128,7 @@ In [`docs/`](docs/):
 
 wooL is licensed under the **GNU General Public License v3.0 or later** (`GPL-3.0-or-later`). See [LICENSE](LICENSE).
 
-Bundled third-party code keeps its own license, next to it in the tree: D3D12 Memory Allocator (`crates/wool-gpu/d3d12ma/`), NVIDIA Image Scaling (`crates/wool-gpu/src/nis/`), the Rubik font (`crates/wool-gpu/src/overlay/painted/Rubik-OFL.txt`) and the Tabler icons (`apps/wool-launcher/ui/icons/LICENSE`).
+Bundled third-party code keeps its own license, next to it in the tree: D3D12 Memory Allocator (`crates/wool-gpu/d3d12ma/`), the RCAS sharpening after AMD FidelityFX FSR 1 (MIT, `crates/wool-gpu/src/sharpen.rs`), the Rubik font (`crates/wool-gpu/src/overlay/painted/Rubik-OFL.txt`) and the Tabler icons (`apps/wool-launcher/ui/icons/LICENSE`).
 
 ## Credits
 
@@ -111,14 +137,6 @@ wooL is a fork of **[larp](https://github.com/gamingwithhomie/larp)** (Community
 ### Upstream foundations
 
 - **larp** (`GPL-3.0-or-later`), from the original commit `1c2a608` and the Community Enhanced Fork.
-- **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and contributors (`GPL-3.0-or-later`).
+- **[VIctory](https://github.com/Marvisak/VIctory)** and contributors (`GPL-3.0-or-later`).
 - **[Darner](https://github.com/tyr0nsur/Darner)** and contributors (`GPL-3.0-or-later`) for DualSense HID, button prompts, `nv-profile`, HDR10, exposure, AMD `amdxc64` fixes, phone audio, direct mouse camera, and Z-ROX controller hold.
-- **[XCL](https://github.com/ivall/xcl)** by ivall and contributors (`GPL-2.0-only`) as behavioral reference.
-
-### larp community contributors and maintainers
-
-- **Core Reviewers, GPU, Shaders, Memory & Stability:** `@vanya890`, `@ZerefDragnee1l`, `@Kal0s-design`, `@weidana678-star`, `@snakeed`, `@erdtreefaithful`, `@yyc160`, `@kadiratesdev`, `@ambrosia-works`, `@Lakanya`, `@smacket-dev`, `@prikhi`, `@SteamEngineAmur`, `@ExzoTikStyle`, `@unluckiestly`, `@mikakod`, `@az1111mb`, `@HolyRoses`, `@DriifterSelf`, `@Logan1h`, `@iws322112`, `@rtho782`, `@kirksw`
-- **AMD RDNA Debugging, Live-Quads Breakthrough & Community Forks:** `@Dyll-Dot`, `@Skilletz-ttv`, `@Spo7ty`, `@iceboerg00` (`larp-amd`), `@Bov3rs` (`larp-amd`), `@Zelbrad` (`VIda-LARP`), `@StormicK` (`larp-amd-linux`), `@MrStuffnStuff` ([`MrStuffnStuff/larp-amd-linux`](https://github.com/MrStuffnStuff/larp-amd-linux)).
-- **Linux / SteamOS / Proton:** `@cadae`, `@r32601366`.
-- **Controls, Input, Ultrawide, UI & Localisation:** `@greedtv92`, `@IndianStalker`, `@Kassadd`, `@860776819`, `@Logard0`, `@Lynat1k`, `@Wraithstalker90`, `@H-Bole`, `@Magn-coder`, `@SheppardX`, `@Omnicrash`, `@compl3xity1337`.
-- **Fluxer Community Moderators:** **Xinsys** (`Xinsys#6772`) and **NotPecunia** (`9soqko#7988`).
+- **[XCL](https://github.com/ivall/xcl)** and contributors (`GPL-2.0-only`) as behavioral reference.

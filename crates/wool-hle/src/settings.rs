@@ -337,7 +337,7 @@ fn ours(target: Target, value: Option<f64>) {
         }
         Target::Upscaler => wool_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
         Target::UpscalerScale => wool_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
-        Target::Sharpening => wool_gpu::sharpen::ask(value.unwrap_or(0.0)),
+        Target::Sharpening => wool_gpu::sharpen::ask(value.unwrap_or(wool_gpu::sharpen::DEFAULT)),
         Target::Exposure => wool_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
         Target::HudPlacement => wool_gpu::hud_layout::ask_placement(value.unwrap_or(0.0)),
         Target::HudScale => wool_gpu::hud_layout::ask_scale(value.unwrap_or(1.0)),

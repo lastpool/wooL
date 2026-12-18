@@ -1,7 +1,7 @@
 //! wooL's launcher: one window in place of the old start scripts. It finds
-//! which console the card can be (by its memory) and which pad is plugged
-//! in, asks for the game folder once, edits `controls.ini`, lists the logs,
-//! and starts `wool.exe` with the switches the scripts set.
+//! which pad is plugged in, asks for the game folder once, edits
+//! `controls.ini`, lists the logs, and starts `wool.exe` with the switches
+//! the scripts set (the console `auto` plays as the Series S).
 //!
 //! When it opens it makes the shaders' pipelines the earlier runs listed
 //! (`wool prepare`), so the title creates them from their blobs: Play
@@ -111,7 +111,6 @@ const ETA_OVER: Duration = Duration::from_secs(20);
 struct App {
     paths: Paths,
     settings: Settings,
-    card: Option<u64>,
     pad: &'static str,
     /// `None` until read.
     heap: Option<play::Heap>,
@@ -134,10 +133,7 @@ struct App {
 
 impl App {
     fn console(&self) -> &str {
-        match self.settings.console.as_str() {
-            "auto" => detect::console_for(self.card),
-            other => other,
-        }
+        detect::console(&self.settings.console)
     }
     /// The controls played with: the F1 menu's choice, or the controller found.
     fn input(&self) -> &'static str {
@@ -165,9 +161,8 @@ impl App {
             "settings": { "lang": self.settings.lang, "console": self.settings.console, "input": files::input_choice(&self.paths), "keep": self.settings.keep() },
             "saved": saved,
             "console": {
-                "auto": detect::console_for(self.card),
+                "auto": detect::AUTO_CONSOLE,
                 "now": self.console(),
-                "cardGb": self.card.map(|b| (b as f64 / (1u64 << 30) as f64).round() as u64),
             },
             "input": { "detected": self.pad, "now": self.input() },
             "game": {
@@ -291,7 +286,6 @@ fn main() {
         .expect("the launcher page (WebView2)");
 
     let mut app = App {
-        card: detect::card_memory(),
         pad: detect::pad(),
         paths,
         settings,

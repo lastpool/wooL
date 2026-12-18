@@ -808,6 +808,92 @@ static UNSUBMITTED: AtomicU64 = AtomicU64::new(0);
 static FEATURES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static COPIES_MADE: AtomicU64 = AtomicU64::new(0);
 
+/// What frame generation did with the title's last frame ([`note_state`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+enum State {
+    Generating = 1,
+    /// No upscaler dispatch came before the present: a menu, the map or a loading screen.
+    NoInputs = 2,
+    NoCamera = 3,
+    SteppedAside = 4,
+    Failed = 5,
+}
+
+impl State {
+    fn said(self) -> &'static str {
+        match self {
+            State::Generating => "generating: the screen shows its frames between the title's",
+            State::NoInputs => {
+                "the title's frames shown as they are: no upscaler dispatch before the present (a menu, the map \
+                 or a loading screen), so nothing to generate from"
+            }
+            State::NoCamera => "the title's frames shown as they are: no camera record for the dispatch",
+            State::SteppedAside => "the title's frames shown as they are: this present steps aside",
+            State::Failed => "the title's frames shown as they are: generation failed (said before)",
+        }
+    }
+}
+
+/// The state an aside counter stands for.
+fn state_of(counter: &AtomicU64) -> State {
+    if std::ptr::eq(counter, &NO_INPUTS) {
+        State::NoInputs
+    } else if std::ptr::eq(counter, &NO_CAMERA) {
+        State::NoCamera
+    } else if std::ptr::eq(counter, &STEPPED_ASIDE) {
+        State::SteppedAside
+    } else {
+        State::Failed
+    }
+}
+
+/// The last state said, and when ([`note_state`]).
+static STATE: Mutex<Option<(State, Instant)>> = Mutex::new(None);
+
+/// Says (at info) when what frame generation does with the title's frames changes, at most once
+/// in [`STATE_EVERY`], so a release log shows whether it generates.
+fn note_state(now: State) {
+    let mut last = held(&STATE);
+    if let Some(next) = state_line(*last, now, Instant::now()) {
+        *last = Some((now, next));
+        tracing::info!(state = ?now, "frame generation: {}", now.said());
+    }
+}
+
+/// How long one state line waits for the next.
+const STATE_EVERY: Duration = Duration::from_secs(3);
+
+/// Whether `now` is said after `last` (the state said and when) at `at`: when it is another
+/// state, and the last line is [`STATE_EVERY`] old. `Some` with the time it is said at.
+fn state_line(last: Option<(State, Instant)>, now: State, at: Instant) -> Option<Instant> {
+    match last {
+        Some((was, _)) if was == now => None,
+        Some((_, when)) if at.duration_since(when) < STATE_EVERY => None,
+        _ => Some(at),
+    }
+}
+
+#[cfg(test)]
+mod state_tests {
+    use super::*;
+
+    #[test]
+    fn a_state_is_said_when_it_changes_at_most_every_few_seconds() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        // The first is said.
+        assert_eq!(state_line(None, State::NoInputs, t0), Some(t0));
+        // The same again: not.
+        assert_eq!(state_line(Some((State::NoInputs, t0)), State::NoInputs, at(10)), None);
+        // Another, too soon: not yet; later: said.
+        assert_eq!(state_line(Some((State::NoInputs, t0)), State::Generating, at(1)), None);
+        assert_eq!(state_line(Some((State::NoInputs, t0)), State::Generating, at(3)), Some(at(3)));
+        assert_eq!(state_of(&NO_INPUTS), State::NoInputs);
+        assert_eq!(state_of(&FAILED[0]), State::Failed);
+    }
+}
+
 fn describe(texture: &ID3D12Resource) -> (D3D12_RESOURCE_DESC, (u64, u32, i32)) {
     // SAFETY: a live resource.
     let desc = unsafe { texture.GetDesc() };
@@ -2000,6 +2086,7 @@ pub(crate) fn present(
     // Why this frame is presented as it is, if it is.
     let aside = |p: &mut Presenting, counter: &AtomicU64| {
         counter.fetch_add(1, Relaxed);
+        note_state(state_of(counter));
         p.anew = true;
         p.earlier = None;
         false
@@ -2274,6 +2361,7 @@ pub(crate) fn present(
     p.earlier = Some(view);
     RESETS.fetch_add(u64::from(reset), Relaxed);
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
+    note_state(State::Generating);
     // The first generated frame now; the others and the title's own at
     // even steps of its frame time.
     p.show(host, Shown::Generated(0));

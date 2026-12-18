@@ -348,8 +348,10 @@ const DLSS_MV_LOW_RES: i32 = 1 << 1;
 const DLSS_MV_JITTERED: i32 = 1 << 2;
 const DLSS_DEPTH_INVERTED: i32 = 1 << 3;
 const DLSS_AUTO_EXPOSURE: i32 = 1 << 6;
-/// `NVSDK_NGX_DLSS_Hint_Render_Preset_M`: the preset requested by default.
-const PRESET_M: u32 = 13;
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_K`: the preset requested by default,
+/// NVIDIA's model for DLAA, Quality and Balanced (M, 13, is the newer one
+/// aimed at Performance; `WOOL_DLSS_PRESET=M` asks for it).
+const PRESET_K: u32 = 11;
 
 /// `NVSDK_NGX_SUCCEED`.
 pub(crate) fn succeeded(result: u32) -> bool {
@@ -890,20 +892,22 @@ fn probe(allocate: GetParams, destroy: DestroyParams) -> Option<Layout> {
     None
 }
 
-/// The preset asked (`WOOL_DLSS_PRESET`: a letter or the number), else M.
+/// The preset asked (`WOOL_DLSS_PRESET`: a letter or the number), else K.
 fn preset() -> u32 {
-    match std::env::var("WOOL_DLSS_PRESET") {
-        Ok(v) => {
-            let v = v.trim();
-            match v.parse::<u32>() {
-                Ok(n) => n,
-                Err(_) => match v.to_ascii_uppercase().as_bytes() {
-                    [c @ b'A'..=b'O'] => u32::from(c - b'A') + 1,
-                    _ => PRESET_M,
-                },
-            }
-        }
-        Err(_) => PRESET_M,
+    preset_from(std::env::var("WOOL_DLSS_PRESET").ok().as_deref())
+}
+
+/// The preset a `WOOL_DLSS_PRESET` value names: a number as it is, a letter
+/// A to O (either case, spaces around it left out) as its number; unset or
+/// anything else, K.
+fn preset_from(value: Option<&str>) -> u32 {
+    let Some(v) = value.map(str::trim) else { return PRESET_K };
+    match v.parse::<u32>() {
+        Ok(n) => n,
+        Err(_) => match v.to_ascii_uppercase().as_bytes() {
+            [c @ b'A'..=b'O'] => u32::from(c - b'A') + 1,
+            _ => PRESET_K,
+        },
     }
 }
 
@@ -1786,10 +1790,31 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
 
 #[cfg(test)]
 mod tests {
-    use super::{History, parse_negate_jitter};
+    use super::{History, parse_negate_jitter, preset_from, preset_name};
 
     const NGX_SUCCESS: u32 = 1;
     const NGX_FAIL: u32 = 0xBAD0_0000;
+
+    #[test]
+    fn preset_is_k_unless_asked() {
+        assert_eq!(preset_from(None), 11);
+        assert_eq!(preset_name(preset_from(None)), "K");
+        // Unreadable values fall back to the default too.
+        assert_eq!(preset_from(Some("")), 11);
+        assert_eq!(preset_from(Some("default")), 11);
+        assert_eq!(preset_from(Some("Z")), 11);
+    }
+
+    #[test]
+    fn preset_override_takes_a_letter_or_a_number() {
+        assert_eq!(preset_from(Some("M")), 13);
+        assert_eq!(preset_from(Some(" m \r\n")), 13);
+        assert_eq!(preset_from(Some("K")), 11);
+        assert_eq!(preset_from(Some("A")), 1);
+        assert_eq!(preset_from(Some("O")), 15);
+        assert_eq!(preset_from(Some("13")), 13);
+        assert_eq!(preset_name(13), "M");
+    }
 
     #[test]
     fn negate_jitter_flag_trims_environment_whitespace() {

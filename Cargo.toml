@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*", "apps/*"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.88"
 license = "GPL-3.0-or-later"
@@ -41,6 +41,9 @@ zlib-rs = { version = "0.6.8", default-features = false, features = ["std"] }
 walkdir = "2.5.1"
 # Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).
 opus-pure = "0.2.4"
+# The `wool` binary's global allocator (MIT; Microsoft's mimalloc, built from
+# C source with the host compiler, no malloc override).
+mimalloc = { version = "0.1.52", default-features = false }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
@@ -66,8 +69,11 @@ opt-level = 2
 [profile.release]
 debug = "line-tables-only"
 # Across crates: every title call enters `wool-hle` and crosses into
-# `wool-gpu`, and without this nothing is inlined over that line.
-lto = "thin"
+# `wool-gpu`, and without this nothing is inlined over that line. Fat, over
+# one code unit: the whole program is optimised as one, for the recording
+# threads' time in heavy scenes.
+lto = "fat"
+codegen-units = 1
 
 # The development build: release code generation plus the `diagnostics`
 # feature (`cargo build --profile diag -p wool --features diagnostics`),

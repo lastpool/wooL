@@ -30,6 +30,14 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 
+/// mimalloc for the layer's own (Rust) allocations: many small blocks a frame, on many threads.
+/// Diagnostics builds keep `wool-gpu`'s counting allocator in front of the system's instead.
+/// The C and C++ code beside it (D3D12MA, the driver, the title) keeps its own heaps: mimalloc
+/// does not take over `malloc`.
+#[cfg(not(feature = "diagnostics"))]
+#[global_allocator]
+static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[derive(Parser)]
 #[command(
     name = "wool",
@@ -127,7 +135,7 @@ enum Command {
         #[arg(long)]
         execute: bool,
         /// The console model the title sees (device type, memory). Without
-        /// it, the one chosen in the settings menu, else Series X.
+        /// it, the one chosen in the settings menu, else Series S.
         #[arg(long, value_enum)]
         console: Option<Console>,
         /// The title's budget for streamed memory (texture levels and

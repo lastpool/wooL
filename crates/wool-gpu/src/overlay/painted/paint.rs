@@ -21,3 +21,28 @@ pub(super) struct Snapshot {
     pub(super) height: u32,
 }
 
+impl Snapshot {
+    /// Frame generation: `None` off; `Some(true)` while it generates (the screen's rate is
+    /// above the title's), `Some(false)` while it is on and shows the title's frames as they are
+    /// (a menu, the map, a loading screen).
+    pub(super) fn generating(&self) -> Option<bool> {
+        (self.generation.0 > 1).then(|| generates(self.screen_fps, self.fps))
+    }
+
+    /// The rate the panels show large: the screen's with frame generation on, else the
+    /// title's.
+    pub(super) fn shown_fps(&self) -> f64 {
+        if self.generating().is_some() { self.screen_fps } else { self.fps }
+    }
+}
+
+/// Whether frames are generated: the screen shows a tenth more frames than the title makes.
+pub(super) fn generates(screen: f64, title: f64) -> bool {
+    screen > title * 1.1
+}
+
+/// The mark beside the large rate with frame generation: its factor and the title's own rate.
+pub(super) fn mark(each: u32, title: f64) -> String {
+    format!("FG \u{d7}{each} \u{b7} {title:.0}")
+}
+

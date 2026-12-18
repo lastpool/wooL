@@ -417,6 +417,7 @@ mod sampler {
                 rate: (n > 0).then(|| (n as f32 * 1000.0 / sum, sum / n as f32)),
                 cap: cap(),
                 shown,
+                generation: each,
                 times: self.times.iter().copied().collect(),
                 lows: super::frame_lows(self.minute.iter().copied()),
                 busy: (!busy.is_nan()).then_some(busy),

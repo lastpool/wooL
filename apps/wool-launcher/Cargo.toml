@@ -17,7 +17,6 @@ wry = "0.57.4"
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
-    "Win32_Graphics_Dxgi",
     "Win32_Networking_WinHttp",
     "Win32_System_Com",
     "Win32_System_Diagnostics_ToolHelp",

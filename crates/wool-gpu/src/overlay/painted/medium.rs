@@ -1,7 +1,9 @@
 //! The medium performance panel on the smoke glass: three rings (the frame rate against its cap,
 //! how busy the card is, the card's memory against its budget), the last frames' times as a line,
-//! the minute's lows with frame generation's rate, then rows of the frame time, what a frame
-//! copied, the processor's use, the process's and the shared memory, and the pipelines.
+//! the minute's lows and its longest frame, then rows of the frame time, what a frame copied, the
+//! processor's use, the process's and the shared memory, and the pipelines. With frame
+//! generation on, the rate ring shows the screen's rate (generated frames included) marked with
+//! the factor and the title's own rate; the line, the lows and the frame time stay the title's.
 
 use super::super::panels;
 use super::canvas::Canvas;
@@ -16,6 +18,8 @@ pub(crate) struct Medium {
     pub cap: f32,
     /// The rate frame generation presents at.
     pub shown: Option<f32>,
+    /// Frame generation: frames shown for each of the title's (0 or 1: off).
+    pub generation: u32,
     /// The last frames' times, milliseconds, oldest first.
     pub times: Vec<f32>,
     /// The last minute's 1 % low, 0.1 % low and longest frame, as times.
@@ -120,17 +124,17 @@ fn contents(c: &mut Canvas, m: &Medium, fill: f32) {
     let mut y = y0 + at(PAD);
     let gap = (inner - 3.0 * at(RING)) / 2.0;
     let ring_at = |i: usize| (left + at(RING) / 2.0 + i as f32 * (at(RING) + gap), y + at(RING) / 2.0);
-    let rate = m.rate.map(|r| r.0);
-    ring(c, ring_at(0), rate.map(|r| r / m.cap.max(1.0)), fill, RATE_RING, &rate.map_or("--".into(), |r| format!("{r:.0}")), "FPS");
+    let r = rate_ring(m);
+    ring(c, ring_at(0), r.share, fill, RATE_RING, &r.figure, (&r.under, r.colour));
     let busy = m.busy.map_or("--".into(), |b| format!("{b:.0}%"));
-    ring(c, ring_at(1), m.busy.map(|b| b / 100.0), fill, BUSY_RING, &busy, "GPU");
+    ring(c, ring_at(1), m.busy.map(|b| b / 100.0), fill, BUSY_RING, &busy, ("GPU", FAINT));
     let (share, used, of) = match m.vram {
         Some(v) => (Some(v.used as f32 / v.budget.max(1) as f32), format!("{:.1}", gb(v.used)), format!("GB · {:.1}", gb(v.budget))),
         None => (None, "--".into(), "GB".into()),
     };
     // (Past the layer's target, the ring warns.)
     let colours = if m.vram.is_some_and(|v| v.used > v.target) { VRAM_OVER } else { VRAM_RING };
-    ring(c, ring_at(2), share, fill, colours, &used, &of);
+    ring(c, ring_at(2), share, fill, colours, &used, (&of, FAINT));
 
     // The frames' times, with the 30 and 60 fps lines.
     y += at(RING + 14.0);
@@ -148,18 +152,15 @@ fn contents(c: &mut Canvas, m: &Medium, fill: f32) {
     }
     style::draw_trace(c, &points, y + gh, at(1.8), 0.32);
 
-    // The minute's lows, and frame generation's rate (or the longest frame without it).
+    // The minute's lows and its longest frame: the title's own frames, with or without frame
+    // generation.
     y += gh + at(16.0);
     let col = inner / 3.0;
     let lows = m.lows;
-    let third = match m.shown {
-        Some(shown) => ("perf.frame_gen", format!("{shown:.0}"), GENERATED),
-        None => ("perf.longest", lows.map_or("--".into(), |l| format!("{:.0} ms", l[2])), INK),
-    };
     let cells = [
         ("perf.1pct_low", lows.map_or("--".into(), |l| format!("{:.0}", 1000.0 / l[0].max(0.001))), INK),
         ("perf.01pct_low", lows.map_or("--".into(), |l| format!("{:.0}", 1000.0 / l[1].max(0.001))), INK),
-        third,
+        ("perf.longest", lows.map_or("--".into(), |l| format!("{:.0} ms", l[2])), INK),
     ];
     for (i, (key, value, colour)) in cells.iter().enumerate() {
         let x = left + i as f32 * col;
@@ -210,9 +211,54 @@ fn contents(c: &mut Canvas, m: &Medium, fill: f32) {
     foot.put_right(c, end, at(13.5), 600, INK, &style::grouped(m.pipelines));
 }
 
+/// The rate ring's figures.
+#[derive(Debug, PartialEq)]
+struct RateRing {
+    /// The rate large in it, the line under it and that line's colour.
+    figure: String,
+    under: String,
+    colour: [u8; 3],
+    /// Its share of the ring: the rate over the cap (times the frames shown for each of the
+    /// title's, with frame generation).
+    share: Option<f32>,
+}
+
+/// The rate ring: the title's rate over "FPS"; with frame generation on, the screen's rate over
+/// the factor and the title's rate, the mark dimmed while nothing is generated (a menu, the map,
+/// a loading screen).
+fn rate_ring(m: &Medium) -> RateRing {
+    let rate = m.rate.map(|r| r.0);
+    let none = || "--".to_owned();
+    match (m.shown, m.generation > 1) {
+        (Some(shown), true) => {
+            let now = rate.is_some_and(|r| super::paint::generates(f64::from(shown), f64::from(r)));
+            RateRing {
+                figure: format!("{shown:.0}"),
+                under: rate.map_or_else(none, |r| super::paint::mark(m.generation, f64::from(r))),
+                colour: if now { GENERATED } else { FAINT },
+                share: Some(shown / (m.cap.max(1.0) * m.generation as f32)),
+            }
+        }
+        _ => RateRing {
+            figure: rate.map_or_else(none, |r| format!("{r:.0}")),
+            under: "FPS".to_owned(),
+            colour: FAINT,
+            share: rate.map(|r| r / m.cap.max(1.0)),
+        },
+    }
+}
+
 /// A ring at `centre` filled to `share` (times `fill`), its colours from start to end, with
-/// `figure` large in it and `under` small below.
-fn ring(c: &mut Canvas, centre: (f32, f32), share: Option<f32>, fill: f32, (from, to): ([u8; 3], [u8; 3]), figure: &str, under: &str) {
+/// `figure` large in it and `under` small below in its colour.
+fn ring(
+    c: &mut Canvas,
+    centre: (f32, f32),
+    share: Option<f32>,
+    fill: f32,
+    (from, to): ([u8; 3], [u8; 3]),
+    figure: &str,
+    (under, colour): (&str, [u8; 3]),
+) {
     let k = c.k;
     let r = (RING - STROKE) / 2.0 * k;
     c.arc(centre, r, STROKE * k, 1.0, 0.08, |_| [0xFF, 0xFF, 0xFF]);
@@ -226,7 +272,35 @@ fn ring(c: &mut Canvas, centre: (f32, f32), share: Option<f32>, fill: f32, (from
     let x = centre.0 - style::width(size, 700, figure) * k / 2.0;
     Line { base: centre.1 + 5.0 * k }.put(c, x, size * k, 700, INK, figure);
     let x = centre.0 - style::width(9.5, 600, under) * k / 2.0;
-    Line { base: centre.1 + 19.0 * k }.put(c, x, 9.5 * k, 600, FAINT, under);
+    Line { base: centre.1 + 19.0 * k }.put(c, x, 9.5 * k, 600, colour, under);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn medium(rate: f32, shown: Option<f32>, generation: u32) -> Medium {
+        Medium { rate: Some((rate, 1000.0 / rate)), cap: 60.0, shown, generation, ..Medium::default() }
+    }
+
+    #[test]
+    fn the_rate_ring_is_the_titles_without_frame_generation() {
+        let r = rate_ring(&medium(58.0, None, 0));
+        assert_eq!((r.figure.as_str(), r.under.as_str(), r.colour), ("58", "FPS", FAINT));
+        assert!((r.share.unwrap() - 58.0 / 60.0).abs() < 1e-6);
+        assert_eq!(rate_ring(&Medium::default()).figure, "--");
+    }
+
+    #[test]
+    fn with_frame_generation_the_ring_is_the_screens_rate() {
+        let r = rate_ring(&medium(58.0, Some(116.0), 2));
+        assert_eq!((r.figure.as_str(), r.under.as_str(), r.colour), ("116", "FG \u{d7}2 \u{b7} 58", GENERATED));
+        // Full at the cap times the frames shown for each of the title's.
+        assert!((r.share.unwrap() - 116.0 / 120.0).abs() < 1e-6);
+        // On, but nothing generated (a menu): the title's rate twice, the mark dimmed.
+        let idle = rate_ring(&medium(60.0, Some(60.0), 2));
+        assert_eq!((idle.figure.as_str(), idle.colour), ("60", FAINT));
+    }
 }
 
 /// `text` with its first letter a capital.

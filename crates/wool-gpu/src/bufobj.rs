@@ -528,6 +528,17 @@ pub(crate) fn lock_closing(object: &Object) -> bool {
     seen
 }
 
+/// A write lock opened on `object` while it was in the class closes after
+/// it left (#5591): whether one was open. None open: the unlock is of a
+/// lock opened after it left, which `crate::wcheap`'s `OPEN` holds.
+pub(crate) fn lock_closing_left(object: &Object) -> bool {
+    let seen = object.open.fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1)).is_ok();
+    if seen {
+        object.events.fetch_add(1, Relaxed);
+    }
+    seen
+}
+
 /// What a close of a write lock did with the object's bytes.
 #[derive(Clone, Copy)]
 pub(crate) enum Closed {

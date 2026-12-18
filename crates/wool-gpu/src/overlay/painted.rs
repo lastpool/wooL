@@ -383,6 +383,26 @@ mod tests {
         }
     }
 
+    /// With frame generation on, the large rate is the screen's and the mark carries the factor
+    /// and the title's rate; while it generates nothing (a menu), the mark says so by its dim
+    /// colour, and the rate is the title's own.
+    #[test]
+    fn frame_generation_shows_the_screens_rate() {
+        let mut s = sample_pill(1080);
+        assert_eq!((s.generating(), s.shown_fps()), (None, 58.0));
+        s.generation = (2, false);
+        s.screen_fps = 116.0;
+        assert_eq!((s.generating(), s.shown_fps()), (Some(true), 116.0));
+        assert_eq!(paint::mark(2, s.fps), "FG \u{d7}2 \u{b7} 58");
+        // On, in a menu: no dispatch to generate from, the screen shows the title's frames.
+        s.fps = 60.0;
+        s.screen_fps = 60.0;
+        assert_eq!((s.generating(), s.shown_fps()), (Some(false), 60.0));
+        // A single frame shown for each of the title's is no generation.
+        s.generation = (1, false);
+        assert_eq!(s.generating(), None);
+    }
+
     /// The 1 % low is shown from 100 frames and includes the whole slow tail.
     #[test]
     fn low_needs_enough_frames() {
@@ -472,6 +492,7 @@ mod tests {
             rate: Some((58.0, 17.2)),
             cap: 60.0,
             shown: Some(116.0),
+            generation: 2,
             times: (0..120).map(|i| match i { 50 => 31.0, 88 => 38.0, _ => wave(i) }).collect(),
             lows: Some([20.4, 24.4, 38.0]),
             busy: Some(92.0),

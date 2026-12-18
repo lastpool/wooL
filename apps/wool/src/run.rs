@@ -93,11 +93,9 @@ pub fn run(
     let temp = cfg.data_subdir(&format!("{:08X}/temp", title.id))?;
     wool_hle::modules::files::mount_at('T', &temp);
     wool_hle::runtime::set_title(wool_hle::runtime::Title { storage, ..title });
-    // The command line's console, else the one chosen in the settings menu
-    // (kept beside the settings file), else Series X.
     let chosen = wool_hle::settings::chosen_console(&wool_hle::runtime::title().settings_file());
     wool_hle::settings::console_from_command_line(console.is_some());
-    let console = console.unwrap_or(if chosen == Some(true) { Console::SeriesS } else { Console::SeriesX });
+    let console = pick_console(console, chosen);
     wool_hle::console::set(match console {
         Console::SeriesX => wool_hle::console::Console::SeriesX,
         Console::SeriesS => wool_hle::console::Console::SeriesS,
@@ -487,6 +485,35 @@ fn pipelines_dir(cfg: &wool_core::Config, settings: &Path) -> Result<std::path::
         }
     }
     cfg.cache_subdir("pipelines")
+}
+
+/// The console the title sees: the command line's, else the one chosen in
+/// the settings menu (kept beside the settings file, `Some(true)` for the
+/// Series S), else the Series S. The Series X is the player's own choice.
+fn pick_console(given: Option<Console>, chosen: Option<bool>) -> Console {
+    given.unwrap_or(match chosen {
+        Some(false) => Console::SeriesX,
+        _ => Console::SeriesS,
+    })
+}
+
+#[cfg(test)]
+mod console_tests {
+    use super::{Console, pick_console};
+
+    #[test]
+    fn nothing_chosen_plays_as_the_series_s() {
+        assert!(pick_console(None, None) == Console::SeriesS);
+    }
+
+    #[test]
+    fn a_choice_wins_and_the_command_line_wins_over_the_menu() {
+        assert!(pick_console(None, Some(false)) == Console::SeriesX);
+        assert!(pick_console(None, Some(true)) == Console::SeriesS);
+        assert!(pick_console(Some(Console::SeriesX), None) == Console::SeriesX);
+        assert!(pick_console(Some(Console::SeriesX), Some(true)) == Console::SeriesX);
+        assert!(pick_console(Some(Console::SeriesS), Some(false)) == Console::SeriesS);
+    }
 }
 
 fn keep_graphics_pipelines(env: Option<&std::ffi::OsStr>, setting: Option<&str>) -> bool {
