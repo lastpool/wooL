@@ -96,7 +96,7 @@
 //! instance array).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
@@ -1326,6 +1326,9 @@ struct Lease {
     resource: ID3D12Resource,
     /// The range's card address.
     gpu: u64,
+    /// A bottom level the title allocated, built here for want of room in its range
+    /// ([`oversize_backing`]): counted in [`BACKING`] while it lives.
+    backing: bool,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -1334,7 +1337,7 @@ unsafe impl Send for Lease {}
 impl Lease {
     /// A range for a structure of `size` bytes: in the first slab with room, else in a new one;
     /// over [`SLAB_OWN`] bytes, a slab of its own. `None` when no buffer could be made (counted).
-    fn take(size: u64) -> Option<Lease> {
+    fn take(size: u64, backing: bool) -> Option<Lease> {
         let len = size.max(1).next_multiple_of(256);
         let mut s = slabs();
         let found = if len > SLAB_OWN {
@@ -1364,12 +1367,25 @@ impl Lease {
         let (resource, gpu) = (b.resource.clone(), b.gpu + at);
         s.leases += 1;
         s.leased += len;
-        Some(Lease { slab: id, at, len, resource, gpu })
+        drop(s);
+        if backing {
+            let alive = BACKING[B_ALIVE].fetch_add(1, Ordering::Relaxed) + 1;
+            let bytes = BACKING[B_BYTES].fetch_add(len, Ordering::Relaxed) + len;
+            BACKING[B_PEAK].fetch_max(alive, Ordering::Relaxed);
+            BACKING[B_PEAK_BYTES].fetch_max(bytes, Ordering::Relaxed);
+            BACKING_CHANGED.store(true, Ordering::Relaxed);
+        }
+        Some(Lease { slab: id, at, len, resource, gpu, backing })
     }
 }
 
 impl Drop for Lease {
     fn drop(&mut self) {
+        if self.backing {
+            BACKING[B_ALIVE].fetch_sub(1, Ordering::Relaxed);
+            BACKING[B_BYTES].fetch_sub(self.len, Ordering::Relaxed);
+            BACKING_CHANGED.store(true, Ordering::Relaxed);
+        }
         let emptied = {
             let mut s = slabs();
             s.leases -= 1;
@@ -2060,6 +2076,9 @@ struct Job {
     /// Where the title asks for the structure's compacted size (its post-build
     /// descriptions' destinations).
     posts: Vec<u64>,
+    /// A bottom level built in the layer's own memory for want of room in the title's range
+    /// (`WOOL_RT_OVERSIZE_BACKING`, [`oversize_backing`]): its [`Lease`] is counted as one.
+    backed: bool,
     /// Top level: the title's instance descriptions as read at the call, for the report.
     #[cfg(feature = "diagnostics")]
     described: Vec<[u32; 16]>,
@@ -2079,6 +2098,8 @@ struct Job {
 pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     let Some(ready) = ready() else { return };
     C[C_CALL_BUILDS].fetch_add(1, Ordering::Relaxed);
+    // (read, and said, at the first build call)
+    let _ = oversize_backing();
     let count = u64::from(count.min(4096));
     // Every description's scratch address (+0x28): each build's range ends where the next of
     // the call begins.
@@ -2097,21 +2118,58 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
             // it allocated at the compacted size. An update with no structure to update is made
             // a full build ([`record_jobs`]) and needs a full build's.
             // An update its structure cannot take in place (#5464) is made a full build too.
-            let standing = (job.flags & 0x20 != 0)
+            let updating = job.flags & 0x20 != 0;
+            // The structure the update would update: whether item 7's check takes it, why not
+            // ([`full_build_reason`]), its size, and whether it lies in the layer's own memory.
+            let mapped = updating
                 .then(|| {
                     let sig = geom_signature(job.top, job.count, &job.geometries);
-                    map_read()
-                        .as_ref()
-                        .and_then(|m| m.get(&dest))
-                        .filter(|s| update_compatible((s.top, s.updatable, s.build_flags, s.geom_sig), job.top, job.flags, sig))
-                        .map(|s| s.size)
+                    map_read().as_ref().and_then(|m| m.get(&dest)).map(|s| {
+                        let existing = (s.top, s.updatable, s.build_flags, s.geom_sig);
+                        (full_build_reason(Some(existing), job.top, job.flags, sig), s.size, s.lease.is_some())
+                    })
                 })
                 .flatten();
+            let reason = if updating { mapped.map_or(Some(R_NO_RECORD), |m| m.0) } else { None };
+            let standing = mapped.filter(|m| m.0.is_none()).map(|m| (m.1, m.2));
+            if let Some(why) = reason {
+                count_backing(B_FULL + why);
+            }
+            // A refit of a bottom level the layer built in its own memory: in place there, never
+            // weighed against the title's range again.
+            if let Some((_, true)) = standing
+                && !job.top
+            {
+                count_backing(B_REFITS);
+                let need = job.info.UpdateScratchDataSizeInBytes;
+                let Some(scratch) = backed_scratch(dest, scratches[i as usize], &scratches, need) else { continue };
+                (job.backed, job.scratch) = (true, scratch);
+                jobs.push(job);
+                continue;
+            }
             let (need, what) = match standing {
-                Some(size) => (size, "an update"),
-                None if job.flags & 0x20 != 0 => (job.info.ResultDataMaxSizeInBytes, "an update with no structure, a full build"),
+                Some((size, _)) => (size, "an update"),
+                None if updating => (job.info.ResultDataMaxSizeInBytes, "an update with no structure, a full build"),
                 None => (job.info.ResultDataMaxSizeInBytes, "a build"),
             };
+            // An update made a full build (no structure, or one item 7 refuses to update in
+            // place): where it fits the title's range, there as before; where it does not, a bottom
+            // level goes to the layer's own memory ([`oversize_backing`]) instead of being refused.
+            if reason.is_some() {
+                let range = range_at(dest).map_or(0, |r| r.1);
+                match oversize_choice(oversize_backing(), job.top, need, range) {
+                    Choice::Fits => count_backing(B_FIT),
+                    Choice::Refused => count_backing(B_REFUSED),
+                    Choice::Backed => {
+                        count_backing(B_BACKED);
+                        let full = job.info.ScratchDataSizeInBytes;
+                        let Some(scratch) = backed_scratch(dest, scratches[i as usize], &scratches, full) else { continue };
+                        (job.backed, job.scratch) = (true, scratch);
+                        jobs.push(job);
+                        continue;
+                    }
+                }
+            }
             let Some((block, span)) = placed(dest, need, what) else { continue };
             let Some(scratch) = title_scratch(dest, scratches[i as usize], &scratches) else { continue };
             job.block = Some(block);
@@ -2304,6 +2362,11 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             C[C_COMPACTED_TO].fetch_add(n, Ordering::Relaxed);
         }
         let (from_resource, from_span) = (from.resource.clone(), from.span.clone());
+        // A source in a range of a slab (a prebuilt structure, or one the layer built in its own
+        // memory, [`oversize_backing`]): the range is not handed out again before this list has run.
+        if let Some(lease) = &from.lease {
+            l.hold(Box::new(lease.clone()));
+        }
         let (from_range, ranges) = (from.range.clone(), from.ranges.clone());
         let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else {
             gone(m, dest);
@@ -2430,6 +2493,7 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
         span: None,
         scratch: None,
         posts: Vec::new(),
+        backed: false,
         #[cfg(feature = "diagnostics")]
         described: Vec::new(),
         #[cfg(feature = "diagnostics")]
@@ -3163,29 +3227,36 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     }
                 }
             }
-            // SAFETY: a live buffer.
-            let instance_descs = instances.map_or(0, |t| unsafe { t.1.GetGPUVirtualAddress() });
-            let inputs = host_inputs(job.top, flags, job.count, &job.geometries, instance_descs);
-            let info = job.info;
-            let updating = flags & 0x20 != 0;
-            let compactable = flags & ALLOW_COMPACTION != 0;
             // (buffer, address, the structure's range of a slab) it is built into. One the
             // title allocated: at its destination, in its block ([`placed`]), the console's
             // structure the same bytes; an update is in place there. A rehydrate's (a prebuilt
             // structure, [`Lease`]): into the mapped one's range where that is one and large
             // enough (the console's rehydrate is in place too, at the same address), else into
             // a new range, and the mapped one's goes back when the new one replaces it.
+            let mut in_place = job.block.is_some();
             let placed = match &job.block {
                 Some(block) => Some((block.clone(), job.dest, None)),
-                None => match mapped.filter(|s| s.0 == job.top && s.2 >= info.ResultDataMaxSizeInBytes && s.5.is_some()) {
+                None => match mapped.filter(|s| s.0 == job.top && s.2 >= job.info.ResultDataMaxSizeInBytes && s.5.is_some()) {
                     Some(s) => {
                         C[C_IN_PLACE].fetch_add(1, Ordering::Relaxed);
+                        in_place = true;
                         Some((s.3, s.4, s.5))
                     }
-                    None => Lease::take(info.ResultDataMaxSizeInBytes)
+                    None => Lease::take(job.info.ResultDataMaxSizeInBytes, job.backed)
                         .map(|l| (l.resource.clone(), l.gpu, Some(Arc::new(l)))),
                 },
             };
+            // An update in a range of a slab that is not the one it updates (a new range: the old
+            // was too small) has nothing to update from: a full build.
+            if flags & 0x20 != 0 && !in_place {
+                flags &= !0x20;
+            }
+            // SAFETY: a live buffer.
+            let instance_descs = instances.map_or(0, |t| unsafe { t.1.GetGPUVirtualAddress() });
+            let inputs = host_inputs(job.top, flags, job.count, &job.geometries, instance_descs);
+            let info = job.info;
+            let updating = flags & 0x20 != 0;
+            let compactable = flags & ALLOW_COMPACTION != 0;
             let mut m = map();
             let m = m.get_or_insert_with(BTreeMap::new);
             let Some((resource, gpu, lease)) = placed else {
@@ -5069,6 +5140,156 @@ pub(crate) fn report(frames: f64) {
 /// besides `PERFORM_UPDATE`, and the same geometries (count, types, flags, formats, vertex and
 /// index counts, whether a transform is given) or instance count as the build it updates; one
 /// that differs is undefined, and can remove the device.
+/// Why an update is made a full build ([`built`], item 7, #5464): [`R_NO_RECORD`] (no structure
+/// there), else the first of item 7's conditions the structure fails ([`update_compatible`]):
+/// another level, not built with `ALLOW_UPDATE`, other build flags, another geometry or instance
+/// layout. `None`: it takes the update in place. `existing`: the structure's (level, updatable,
+/// build flags, layout), if one is there.
+fn full_build_reason(existing: Option<(bool, bool, u32, u64)>, top: bool, flags: u32, geom_sig: u64) -> Option<usize> {
+    let Some(e) = existing else { return Some(R_NO_RECORD) };
+    if update_compatible(e, top, flags, geom_sig) {
+        return None;
+    }
+    Some(if e.0 != top {
+        R_LEVEL
+    } else if !e.1 {
+        R_NOT_UPDATABLE
+    } else if e.2 != flags & !0x20 {
+        R_FLAGS
+    } else {
+        R_LAYOUT
+    })
+}
+
+const R_NO_RECORD: usize = 0;
+const R_LEVEL: usize = 1;
+const R_NOT_UPDATABLE: usize = 2;
+const R_FLAGS: usize = 3;
+const R_LAYOUT: usize = 4;
+
+/// Where an update made a full build goes ([`oversize_choice`]).
+#[derive(Debug, PartialEq, Eq)]
+enum Choice {
+    /// Its host size fits the range the title gave it: built there.
+    Fits,
+    /// It does not, and a bottom level is built in the layer's own memory.
+    Backed,
+    /// It does not: refused, as before (the switch off, or a top level).
+    Refused,
+}
+
+/// [`Choice`] for a full build of `need` bytes where the title's range is `range` bytes (0: no
+/// range of the title's), with the switch `backing` ([`oversize_backing`]) and `top` its level.
+/// A full build with no range of the title's is refused by [`placed`] as before.
+fn oversize_choice(backing: bool, top: bool, need: u64, range: u64) -> Choice {
+    if range == 0 {
+        Choice::Refused
+    } else if need <= range {
+        Choice::Fits
+    } else if backing && !top {
+        Choice::Backed
+    } else {
+        Choice::Refused
+    }
+}
+
+/// `WOOL_RT_OVERSIZE_BACKING` (on by default; `=0` refuses as before): an update of a bottom
+/// level that is made a full build (no structure to update, or one item 7, #5464, will not
+/// update in place) and that does not fit the range the title gave it (the title updates a
+/// compacted structure, in a range of the compacted size; a full build needs about 1.3 times
+/// that) is built in a range of a layer slab ([`Lease`], as a rehydrated structure is), its
+/// record still named by the title's address, so the instance pass's table maps the title's
+/// address to it and its next refits are in place there. Refused, the structure was left out of
+/// every ray (its instances masked) for as long as the title kept refitting it.
+fn oversize_backing() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let switch = crate::switches::read("WOOL_RT_OVERSIZE_BACKING", true);
+        tracing::info!(
+            "host ray tracing: an update made a full build too large for the title's range built in the layer's \
+             own memory: {}",
+            switch.said("WOOL_RT_OVERSIZE_BACKING")
+        );
+        switch.on
+    })
+}
+
+/// The scratch of a build in the layer's own memory ([`oversize_backing`]) that needs `need`
+/// bytes: the range of the title's scratch the call names ([`title_scratch`]) where it is large
+/// enough, else `None`, the layer's own for the call (as a rehydrate's). The outer `None`: the
+/// title's scratch was refused (the record at `dest` ended, counted).
+fn backed_scratch(dest: u64, at: u64, all: &[u64], need: u64) -> Option<Option<(u64, u64)>> {
+    let (gpu, range) = title_scratch(dest, at, all)?;
+    Some((need <= range).then_some((gpu, range)))
+}
+
+/// The counts of [`oversize_backing`] since the start: updates made full builds by reason
+/// ([`B_FULL`] + [`R_NO_RECORD`] .. [`R_LAYOUT`]), of those that fit, were built in the layer's
+/// memory and were refused; refits in place there; the layer's structures alive, their bytes,
+/// the most of each.
+static BACKING: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
+const B_FULL: usize = 0;
+const B_FIT: usize = 5;
+const B_BACKED: usize = 6;
+const B_REFUSED: usize = 7;
+const B_REFITS: usize = 8;
+const B_ALIVE: usize = 9;
+const B_BYTES: usize = 10;
+const B_PEAK: usize = 11;
+const B_PEAK_BYTES: usize = 12;
+
+/// [`BACKING`] changed since [`backing_line`] said it.
+static BACKING_CHANGED: AtomicBool = AtomicBool::new(false);
+
+fn count_backing(i: usize) {
+    BACKING[i].fetch_add(1, Ordering::Relaxed);
+    BACKING_CHANGED.store(true, Ordering::Relaxed);
+}
+
+/// Once a second with the frame line: [`BACKING`], at info, when it changed and 5 s have gone
+/// since the last time (the layer's structures alive are the leak watch).
+pub(crate) fn backing_line() {
+    static SAID: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    if !BACKING_CHANGED.load(Ordering::Relaxed) {
+        return;
+    }
+    {
+        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+        if said.is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(5)) {
+            return;
+        }
+        *said = Some(std::time::Instant::now());
+    }
+    BACKING_CHANGED.store(false, Ordering::Relaxed);
+    let b = BACKING.each_ref().map(|c| c.load(Ordering::Relaxed));
+    tracing::info!("{}", backing_words(&b));
+}
+
+/// [`backing_line`]'s words.
+fn backing_words(b: &[u64; 13]) -> String {
+    let mb = |n: u64| n as f64 / (1 << 20) as f64;
+    let full: u64 = b[B_FULL..B_FULL + 5].iter().sum();
+    format!(
+        "host ray tracing: updates made full builds since the start {full} (no structure {}; item 7's refusals: another \
+         level {}, not updatable {}, other build flags {}, another layout {}); of them fit the title's range {}, built \
+         in the layer's own memory {} (WOOL_RT_OVERSIZE_BACKING), refused {}; refits in place in the layer's memory {}; \
+         the layer's own structures alive {} ({:.1} MB), the most {} ({:.1} MB)",
+        b[B_FULL + R_NO_RECORD],
+        b[B_FULL + R_LEVEL],
+        b[B_FULL + R_NOT_UPDATABLE],
+        b[B_FULL + R_FLAGS],
+        b[B_FULL + R_LAYOUT],
+        b[B_FIT],
+        b[B_BACKED],
+        b[B_REFUSED],
+        b[B_REFITS],
+        b[B_ALIVE],
+        mb(b[B_BYTES]),
+        b[B_PEAK],
+        mb(b[B_PEAK_BYTES]),
+    )
+}
+
 fn update_compatible(existing: (bool, bool, u32, u64), top: bool, flags: u32, geom_sig: u64) -> bool {
     existing.0 == top && existing.1 && existing.2 == flags & !0x20 && existing.3 == geom_sig
 }
@@ -5133,6 +5354,49 @@ fn said_at(n: u64) -> bool {
 #[cfg(test)]
 mod update_tests {
     use super::*;
+
+    #[test]
+    fn a_full_builds_reason_is_the_first_condition_it_fails() {
+        let e = (false, true, 0x3, 42);
+        assert_eq!(full_build_reason(None, false, 0x23, 42), Some(R_NO_RECORD));
+        assert_eq!(full_build_reason(Some(e), false, 0x23, 42), None);
+        assert_eq!(full_build_reason(Some(e), true, 0x23, 42), Some(R_LEVEL));
+        assert_eq!(full_build_reason(Some((false, false, 0x3, 42)), false, 0x23, 42), Some(R_NOT_UPDATABLE));
+        assert_eq!(full_build_reason(Some(e), false, 0x21, 42), Some(R_FLAGS));
+        assert_eq!(full_build_reason(Some(e), false, 0x23, 7), Some(R_LAYOUT));
+    }
+
+    #[test]
+    fn an_oversize_bottom_level_goes_to_the_layers_memory_with_the_switch() {
+        // The 12-19 case: 1,396,736 bytes for a range of 1,075,456.
+        assert_eq!(oversize_choice(true, false, 1_396_736, 1_075_456), Choice::Backed);
+        assert_eq!(oversize_choice(false, false, 1_396_736, 1_075_456), Choice::Refused);
+        // A top level is left as it was.
+        assert_eq!(oversize_choice(true, true, 1_396_736, 1_075_456), Choice::Refused);
+        // It fits: built in the title's range.
+        assert_eq!(oversize_choice(true, false, 1_000_000, 1_075_456), Choice::Fits);
+        assert_eq!(oversize_choice(true, false, 1_075_456, 1_075_456), Choice::Fits);
+        // No range of the title's: refused by `placed`, as before.
+        assert_eq!(oversize_choice(true, false, 100, 0), Choice::Refused);
+    }
+
+    #[test]
+    fn the_backing_line_says_reasons_outcomes_and_the_leak_watch() {
+        let mut b = [0u64; 13];
+        (b[B_FULL + R_NO_RECORD], b[B_FULL + R_LAYOUT], b[B_FULL + R_FLAGS]) = (3, 5, 1);
+        (b[B_FIT], b[B_BACKED], b[B_REFUSED], b[B_REFITS]) = (1, 8, 0, 120);
+        (b[B_ALIVE], b[B_BYTES], b[B_PEAK], b[B_PEAK_BYTES]) = (2, 3 << 20, 4, 6 << 20);
+        let line = backing_words(&b);
+        assert!(
+            line.contains(
+                "updates made full builds since the start 9 (no structure 3; item 7's refusals: another level 0, not \
+                 updatable 0, other build flags 1, another layout 5); of them fit the title's range 1, built in the \
+                 layer's own memory 8 (WOOL_RT_OVERSIZE_BACKING), refused 0; refits in place in the layer's memory 120; \
+                 the layer's own structures alive 2 (3.0 MB), the most 4 (6.0 MB)"
+            ),
+            "{line}"
+        );
+    }
 
     fn triangles(
         vertices: u32,

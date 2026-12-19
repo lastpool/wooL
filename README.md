@@ -25,7 +25,7 @@ The programs are written to `target\release\`: `wool.exe` (the layer) and `wool-
 
 ## Tests
 
-The workspace has 1,091 unit tests. Run them all with:
+The workspace has 1,099 unit tests. Run them all with:
 
 ```powershell
 cargo test --workspace
@@ -35,7 +35,7 @@ Or one part at a time, for example `cargo test -p wool-gpu`:
 
 | Part | What it covers | Tests |
 |---|---|---|
-| `crates/wool-gpu` | Command streams and GPU memory, translated onto host D3D12 | 456 |
+| `crates/wool-gpu` | Command streams and GPU memory, translated onto host D3D12 | 464 |
 | `crates/wool-hle` | The system API surface the title imports | 241 |
 | `crates/wool-shader` | Shader containers to host shaders | 151 |
 | `crates/wool-game` | The title's containers, build identities and patches | 64 |
@@ -100,10 +100,8 @@ Every scene, stutter count and the full method are in the [Benchmark](https://gi
 
 Released versions are in [lastpool/wooL-releases](https://github.com/lastpool/wooL-releases/releases). Planned next, in order:
 
-- **Less CPU time per draw** in busy streets, where the draw count doubles and the graphics card waits.
-- **Sharper textures with DLSS:** an automatic level-of-detail bias that follows the render size.
 - **Shadow detail:** a study of the shadow maps' resolution and its cost.
-- **Ray tracing:** a rare case where a structure update is larger than the space the title gives it.
+- **Less CPU time per draw, part two:** the table lists every draw builds, about half of each bind's time in busy streets.
 
 Reports from other graphics cards (AMD, Intel, and NVIDIA cards with 8 to 12 GB) are the most useful help right now: see [Community and support](#community-and-support).
 

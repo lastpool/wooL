@@ -446,6 +446,11 @@ fn on_message(
             win::open_url(DISCORD);
             false
         }
+        // A link in the update's notes: https only (`win::open_url`).
+        "openUrl" => {
+            win::open_url(&arg("url"));
+            false
+        }
         "update" => {
             let release = match &app.update {
                 Upd::Offered(r) | Upd::Failed(r) => r.clone(),

@@ -8851,11 +8851,8 @@ impl Host {
         let list_us = crate::hitch::us_since(listing);
         let made = drained.mirrors.len() as u64;
         let mirroring = crate::hitch::clock();
-        let ((), registry_us) = crate::texevents::registry_waits(|| {
-            for handle in drained.mirrors {
-                crate::descriptor::mirror_now(handle);
-            }
-        });
+        // On several threads when they are many (`WOOL_DRAIN_MIRRORS_PARALLEL`); all made here.
+        let ((), registry_us) = crate::texevents::registry_waits(|| crate::descriptor::mirror_all(drained.mirrors));
         [unbind_us, list_us, made, crate::hitch::us_since(mirroring), registry_us]
     }
 
@@ -8879,7 +8876,11 @@ impl Host {
         // (The kept textures' look, `crate::mips::submission`, is the
         // caller's: `Host::texture_send`.)
         let whole = crate::hitch::clock();
-        let ops = crate::mips::take();
+        // Held to a budget of copies a frame (`WOOL_MIPS_SEND_BUDGET`), the rest to the next frame.
+        let ops = match crate::mips::send_budget() {
+            Some(most) => crate::mips::take_within(most),
+            None => crate::mips::take(),
+        };
         if ops.is_empty() {
             return;
         }
@@ -15121,6 +15122,29 @@ impl Meter {
             crate::draw::HEAP_BUFFER_MICROS.swap(0, Ordering::Relaxed) as f64 / 1e3 / frames;
         let [picked_views, picked_copies] =
             [0, 1].map(|i| crate::draw::HEAP_PASS_VIEWS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+        // With `WOOL_CARD_TIMES`, at info: the pass's time a frame, its longest and the thread
+        // that ran that one (a recording thread, by the ids their raise names, holds a phase
+        // up while it runs).
+        let [longest, longest_thread] = [0, 1].map(|i| crate::draw::HEAP_PASS_LONGEST[i].swap(0, Ordering::Relaxed));
+        let ahead = crate::draw::SCAN_AHEAD_DONE.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
+        crate::mips::budget_line(frames);
+        crate::rt::backing_line();
+        let parallel = crate::descriptor::MIRRORED_PARALLEL.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
+        if crate::cardzones::times() {
+            tracing::info!(
+                "the heap's buffer views pass (WOOL_CARD_TIMES), per frame: {picked:.2} passes, {picked_ms:.3} ms, \
+                 {picked_views:.0} buffer views looked at, {picked_copies:.0} host copies refreshed; the longest pass \
+                 since the last line {:.3} ms, on thread {longest_thread}; looked at ahead on the helper \
+                 (WOOL_HEAP_SCAN_AHEAD): {:.2} looks, {:.3} ms, {:.0} slots; drains with their slots made on several \
+                 threads (WOOL_DRAIN_MIRRORS_PARALLEL) {:.2}, {:.0} slots",
+                longest as f64 / 1e3,
+                ahead[0],
+                ahead[1] / 1e3,
+                ahead[2],
+                parallel[0],
+                parallel[1],
+            );
+        }
         // Copies between depth textures and their colour twins, each way.
         let [twin_to_depth, twin_to_colour] =
             [2, 3].map(|i| crate::resource::TWINS[i].swap(0, Ordering::Relaxed) as f64 / frames);

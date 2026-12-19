@@ -57,33 +57,38 @@ pub(crate) fn opt_release_held() -> bool {
     )
 }
 
-/// `WOOL_RECORD_PRIORITY` (opt-in, unlike the flags above; an opt-in switch in #6004,
-/// `79a3a467`, too): 1 (`1` or `on`) raises the title's recording
-/// threads to `THREAD_PRIORITY_HIGHEST` (`crate::list`'s `recording_priority`); 2 (`ab`)
-/// switches that at every frame-rate line of the log, for an A/B measurement in one run; 0
-/// (unset, empty, `0`, `off`, or a value not read, which is warned of) leaves them as the title
-/// made them. Read once, at the first reset of a title list, which says the mode in the log.
+/// `WOOL_RECORD_PRIORITY`: 1 raises the title's recording threads to
+/// `THREAD_PRIORITY_HIGHEST` (`crate::list`'s `recording_priority`), the default since 0.1.2
+/// (an opt-in switch in #6004, `79a3a467`; in a crowd here +8% fps at 9k draws and more, the
+/// slope per draw 1.32 to 1.07 us); 2 (`ab`) switches that at every frame-rate line of the log,
+/// for an A/B measurement in one run; 0 (`0`, `off`, `false` or `no`) leaves them as the title
+/// made them. Unset, empty or a value not read (which is warned of) is the default, 1. Read
+/// once, at the first reset of a title list, which says the mode in the log and where it came
+/// from.
 pub(crate) fn opt_record_priority() -> u8 {
     *RECORD_PRIORITY.get_or_init(|| {
-        let value = std::env::var_os("WOOL_RECORD_PRIORITY");
-        let mode = record_priority_mode(value.as_deref());
-        if mode == 0
-            && let Some(v) = value.as_deref().and_then(|v| v.to_str())
-            && !matches!(v.trim().to_ascii_lowercase().as_str(), "" | "0" | "off")
-        {
-            tracing::warn!(value = v, "WOOL_RECORD_PRIORITY: not 0, 1 or ab; the title's recording threads are left as they are");
-        }
-        match mode {
-            1 => tracing::info!("recording threads: raised to HIGHEST priority for the run (WOOL_RECORD_PRIORITY=1)"),
-            2 => tracing::info!(
+        let value = std::env::var("WOOL_RECORD_PRIORITY").ok();
+        let (mode, switch) = record_priority_mode(value.as_deref());
+        match (mode, switch) {
+            (2, _) => tracing::info!(
                 "recording threads: raised and as the title made them by turns, switched at every frame-rate line \
                  (WOOL_RECORD_PRIORITY=ab); an A/B line follows each"
             ),
-            _ => tracing::info!("recording threads: as the title made them (WOOL_RECORD_PRIORITY=1 raises them to HIGHEST)"),
+            (_, Some(switch)) if switch.on => tracing::info!(
+                "recording threads: raised to HIGHEST priority for the run: {}",
+                switch.said(RECORD_PRIORITY_NAME)
+            ),
+            (_, Some(switch)) => tracing::info!(
+                "recording threads: as the title made them: {}",
+                switch.said(RECORD_PRIORITY_NAME)
+            ),
+            (_, None) => {}
         }
         mode
     })
 }
+
+const RECORD_PRIORITY_NAME: &str = "WOOL_RECORD_PRIORITY";
 
 /// [`opt_record_priority`]'s mode, read once.
 static RECORD_PRIORITY: OnceLock<u8> = OnceLock::new();
@@ -95,14 +100,16 @@ pub(crate) fn record_priority_if_read() -> u8 {
     RECORD_PRIORITY.get().copied().unwrap_or(0)
 }
 
-/// The mode a value of `WOOL_RECORD_PRIORITY` asks for: `1` or `on` 1, `ab` 2 (case and
-/// surrounding spaces aside), anything else (unset included) 0.
-fn record_priority_mode(value: Option<&std::ffi::OsStr>) -> u8 {
-    match value.and_then(|v| v.to_str()).map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-        Some("1" | "on") => 1,
-        Some("ab") => 2,
-        _ => 0,
+/// The mode a value of `WOOL_RECORD_PRIORITY` asks for, and for the on/off values the switch
+/// it is (`crate::switches`): `ab` (case and surrounding spaces aside) 2 and no switch; else
+/// 1 or 0 as `crate::switches::of` reads it with the default on (unset, empty or a value not
+/// read: 1, from the default).
+fn record_priority_mode(value: Option<&str>) -> (u8, Option<crate::switches::Switch>) {
+    if value.is_some_and(|v| v.trim().eq_ignore_ascii_case("ab")) {
+        return (2, None);
     }
+    let switch = crate::switches::of(RECORD_PRIORITY_NAME, value, true);
+    (u8::from(switch.on), Some(switch))
 }
 
 #[cfg(test)]
@@ -129,21 +136,24 @@ mod tests {
     }
 
     #[test]
-    fn record_priority_is_opt_in() {
+    fn record_priority_is_on_by_default() {
         use super::record_priority_mode;
-        for (v, mode) in [
-            (None, 0),
-            (Some(""), 0),
-            (Some("0"), 0),
-            (Some("off"), 0),
-            (Some("yes"), 0),
-            (Some("1"), 1),
-            (Some(" on "), 1),
-            (Some("ON"), 1),
-            (Some("ab"), 2),
-            (Some("AB\r\n"), 2),
+        use crate::switches::Switch;
+        let default = Some(Switch { on: true, set: false });
+        for (v, mode, switch) in [
+            (None, 1, default),
+            (Some(""), 1, default),
+            (Some("maybe"), 1, default),
+            (Some("0"), 0, Some(Switch { on: false, set: true })),
+            (Some(" off "), 0, Some(Switch { on: false, set: true })),
+            (Some("no"), 0, Some(Switch { on: false, set: true })),
+            (Some("1"), 1, Some(Switch { on: true, set: true })),
+            (Some(" on "), 1, Some(Switch { on: true, set: true })),
+            (Some("yes"), 1, Some(Switch { on: true, set: true })),
+            (Some("ab"), 2, None),
+            (Some("AB\r\n"), 2, None),
         ] {
-            assert_eq!(record_priority_mode(v.map(std::ffi::OsStr::new)), mode, "{v:?}");
+            assert_eq!(record_priority_mode(v), (mode, switch), "{v:?}");
         }
     }
 }

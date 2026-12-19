@@ -153,13 +153,24 @@ const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
 /// title's Reset is to skip a clear the lander already made
 /// (`crate::draw::State::reset`, `WOOL_STATE_CLEAR_ONCE`).
 #[inline]
-fn with_state_raw(this: This, mark_used: bool, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
+fn with_state_raw(
+    this: This,
+    mark_used: bool,
+    draw: bool,
+    f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State),
+) {
     let Some(list) = host_list(this) else { return };
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
+    // With `WOOL_CARD_TIMES`: one in 16 of a thread's calls timed, whole and by its wait for
+    // the list's lock (`crate::bellcpu::call`); counted when it goes, after the lock.
+    let mut clock = crate::bellcpu::call(draw);
     // SAFETY: the title passes one of our lists.
     let state = unsafe { &(*this.cast::<List>()).state };
     let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(clock) = clock.as_mut() {
+        clock.locked();
+    }
     if mark_used {
         guard.mark_used();
     }
@@ -171,7 +182,13 @@ fn with_state_raw(this: This, mark_used: bool, f: impl FnOnce(&crate::host::Host
 /// Runs `f` with the host list and draw state of a title list, if there
 /// is a host GPU.
 pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
-    with_state_raw(this, true, f);
+    with_state_raw(this, true, false, f);
+}
+
+/// [`with_state`] for a draw or dispatch (counted apart by `WOOL_CARD_TIMES`'s
+/// per-thread line, `crate::bellcpu::call`).
+fn with_state_draw(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
+    with_state_raw(this, true, true, f);
 }
 
 /// The submission of `lists` has run: each gives its descriptor tables'
@@ -974,7 +991,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     }
     // (Not marked used: a draw state the lander cleared and nothing used
     // since need not be cleared again, `WOOL_STATE_CLEAR_ONCE`.)
-    with_state_raw(this, false, |host, state| {
+    with_state_raw(this, false, false, |host, state| {
         crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
         host.reset();
         crate::cardzones::own(host, crate::cardzones::START);
@@ -983,8 +1000,8 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     S_OK
 }
 
-/// The title's recording threads (`WOOL_RECORD_PRIORITY`, opt-in; #6004, `79a3a467`, where
-/// it is an opt-in switch too): a thread that resets one of the title's lists,
+/// The title's recording threads (`WOOL_RECORD_PRIORITY`, on by default since 0.1.2; #6004,
+/// `79a3a467`, where it is an opt-in switch): a thread that resets one of the title's lists,
 /// below `THREAD_PRIORITY_HIGHEST`, is raised to it for as long as the setting asks, and put
 /// back to the priority it had when it no longer does.
 ///
@@ -998,10 +1015,10 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
 /// touched: a thread already at `HIGHEST` or above (the render thread) is left as it is, and
 /// nothing is ever lowered below where it was.
 ///
-/// `1` (or `on`) raises them for the run; `ab` switches the setting at every frame-rate line of
-/// the log ([`record_priority_line`]), for an A/B measurement in one run; unset, `0` or anything
-/// else leaves every thread as the title made it. The `ab` switch is lazy per thread, like the
-/// raise itself: a thread follows at its next list reset, so one that stops recording while
+/// `1` (or `on`), unset or a value not read raises them for the run; `ab` switches the setting
+/// at every frame-rate line of the log ([`record_priority_line`]), for an A/B measurement in one
+/// run; `0` (or `off`) leaves every thread as the title made it. The `ab` switch is lazy per
+/// thread, like the raise itself: a thread follows at its next list reset, so one that stops recording while
 /// raised stays at `HIGHEST` into the next segment until it next resets a list.
 fn recording_priority() {
     let mode = crate::perf_flags::opt_record_priority();
@@ -1185,7 +1202,7 @@ mod record_priority_tests {
     use super::{AbSums, record_priority_wanted};
 
     #[test]
-    fn unset_never_raises() {
+    fn off_never_raises() {
         assert!(!record_priority_wanted(0, false));
         assert!(!record_priority_wanted(0, true));
     }
@@ -2365,7 +2382,7 @@ extern "system" fn ignored_state(_: This) {}
 /// The title's draw state (decision 0007, step 3), kept for its draws or
 /// set on the host list at once. Without a host GPU these do nothing.
 mod state {
-    use super::{This, with_state};
+    use super::{This, with_state, with_state_draw};
     use crate::draw::{IndexView, VertexView};
     use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
@@ -2581,19 +2598,19 @@ mod state {
     ) {
         let _zone = wool_tracy::zone_fine!("list: draw");
         super::count_draw();
-        with_state(this, |list, s| {
+        with_state_draw(this, |list, s| {
             s.draw(list, vertices, instances, first, first_instance)
         });
     }
     pub(super) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
         let _zone = wool_tracy::zone_fine!("list: dispatch");
         super::count_dispatch();
-        with_state(this, |list, s| s.dispatch(list, x, y, z, false));
+        with_state_draw(this, |list, s| s.dispatch(list, x, y, z, false));
     }
     /// `DispatchX`; `threads`: x, y and z count threads.
     pub(super) fn dispatch_x(this: This, x: u32, y: u32, z: u32, threads: bool) {
         super::count_dispatch();
-        with_state(this, |list, s| s.dispatch(list, x, y, z, threads));
+        with_state_draw(this, |list, s| s.dispatch(list, x, y, z, threads));
     }
     /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
     /// programs take `x` groups only.
@@ -2604,7 +2621,7 @@ mod state {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(x, y, z, "mesh dispatches: one with y or z groups; only x is run (said once)"));
         }
-        with_state(this, |list, s| s.dispatch_mesh(list, x));
+        with_state_draw(this, |list, s| s.dispatch_mesh(list, x));
     }
     /// `DispatchMeshX(x, flags, indirect arguments, payload)`.
     /// shortcut: dispatches whose group count is in GPU memory (indirect)
@@ -2623,7 +2640,7 @@ mod state {
             ONCE.call_once(|| tracing::warn!("mesh dispatches: an indirect one dropped (said once)"));
             return;
         }
-        with_state(this, |list, s| s.dispatch_mesh(list, x));
+        with_state_draw(this, |list, s| s.dispatch_mesh(list, x));
     }
     pub(super) extern "system" fn draw_indexed(
         this: This,
@@ -2635,7 +2652,7 @@ mod state {
     ) {
         let _zone = wool_tracy::zone_fine!("list: draw");
         super::count_draw();
-        with_state(this, |list, s| {
+        with_state_draw(this, |list, s| {
             s.draw_indexed(list, indices, instances, first, base, first_instance)
         });
     }
@@ -2680,7 +2697,7 @@ extern "system" fn execute_indirect(
         const DISPATCH: u32 = 2;
         const DISPATCH_SINGLE: u32 = 105;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
-        with_state(this, |list, s| {
+        with_state_draw(this, |list, s| {
             ran = s.execute_indirect(list, (kind, stride, max), address, counter);
             if kind != DISPATCH {
                 s.queried(list, ran);

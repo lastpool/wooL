@@ -167,6 +167,17 @@ fn shader_heaps_change(f: impl FnOnce(&mut Vec<(u64, u64, usize)>)) {
     SHADER_HEAPS_READ.store(read, std::sync::atomic::Ordering::Release);
 }
 
+/// The shader-visible heap whose object lies at `at`, if it has not left [`SHADER_HEAPS`]
+/// (`crate::draw`'s helper looking ahead at a heap's slots). A heap's drop leaves that list
+/// first and then waits for `crate::draw`'s heap-pass lock before its fields go; the caller
+/// holds that lock for as long as it reads the heap.
+pub(crate) fn live_heap<'a>(at: usize) -> Option<&'a Heap> {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: in the list, the heap is not dropped yet, and its drop waits for the lock the
+    // caller holds (above).
+    heaps.iter().any(|&(_, _, h)| h == at).then(|| unsafe { &*(at as *const Heap) })
+}
+
 /// The shader-visible heap holding `handle`, and the descriptor's index.
 fn shader_slot<'a>(handle: u64) -> Option<(&'a Heap, u32)> {
     // SAFETY: null, or a list published for the run.
@@ -216,6 +227,77 @@ fn mirror(handle: u64, by: host::By) {
 /// slot is made null).
 pub(crate) fn mirror_now(handle: u64) {
     mirror(handle, host::By::Drain);
+}
+
+/// `WOOL_DRAIN_MIRRORS_PARALLEL` (on by default; `=0` turns it off): a submission's drain makes
+/// the slots its texture events wrote ([`mirror_now`], `Host::texture_drain`) on up to
+/// [`MIRROR_WORKERS`] threads when there are [`MIRRORS_EACH`] or more for each, instead of one
+/// after another inside the title's ExecuteCommandLists (in a crowd 2,000-10,000 slots in one
+/// drain, 7-29 ms). Every one is still made before the drain returns, ahead of the
+/// submission's lists; a slot named twice is made once.
+pub(crate) fn mirrors_parallel() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let switch = crate::switches::read("WOOL_DRAIN_MIRRORS_PARALLEL", true);
+        tracing::info!(
+            "drain mirrors in parallel: a drain's slots made on up to {MIRROR_WORKERS} threads when it has {MIRRORS_EACH} \
+             or more for each: {}",
+            switch.said("WOOL_DRAIN_MIRRORS_PARALLEL")
+        );
+        switch.on
+    })
+}
+
+/// The most threads [`mirror_all`] makes slots on, and the slots each must have.
+pub(crate) const MIRROR_WORKERS: usize = 4;
+pub(crate) const MIRRORS_EACH: usize = 512;
+
+/// Since the last frame-rate line: drains whose slots were made on several threads, and their
+/// slots.
+pub(crate) static MIRRORED_PARALLEL: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// The threads [`mirror_all`] uses for `n` slots: 1 below two workers' worth.
+fn mirror_workers(n: usize) -> usize {
+    (n / MIRRORS_EACH).clamp(1, MIRROR_WORKERS)
+}
+
+/// [`mirror_now`] of each of `handles` (a drain's), with [`mirrors_parallel`] on several threads
+/// when they are many; all of them made when it returns.
+pub(crate) fn mirror_all(handles: Vec<u64>) {
+    let workers = if mirrors_parallel() { mirror_workers(handles.len()) } else { 1 };
+    if workers < 2 {
+        for handle in handles {
+            mirror_now(handle);
+        }
+        return;
+    }
+    let mut seen = crate::host::FastSet::default();
+    let once: Vec<u64> = handles.into_iter().filter(|&h| seen.insert(h)).collect();
+    MIRRORED_PARALLEL[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    MIRRORED_PARALLEL[1].fetch_add(once.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    let each = once.len().div_ceil(workers).max(1);
+    std::thread::scope(|scope| {
+        for part in once.chunks(each) {
+            scope.spawn(move || {
+                for &handle in part {
+                    mirror_now(handle);
+                }
+            });
+        }
+    });
+}
+
+#[cfg(test)]
+mod mirror_all_tests {
+    #[test]
+    fn workers_grow_with_the_slots_up_to_four() {
+        use super::{MIRRORS_EACH, mirror_workers};
+        assert_eq!(mirror_workers(0), 1);
+        assert_eq!(mirror_workers(2 * MIRRORS_EACH - 1), 1);
+        assert_eq!(mirror_workers(2 * MIRRORS_EACH), 2);
+        assert_eq!(mirror_workers(100 * MIRRORS_EACH), 4);
+    }
 }
 
 /// The title is about to give the view slot at `handle` back to its pool

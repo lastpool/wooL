@@ -544,6 +544,179 @@ pub(crate) fn take() -> Vec<Op> {
     std::mem::take(&mut *OPS.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
+/// `WOOL_MIPS_SEND_BUDGET` (on by default, [`SEND_BUDGET`] copies a frame; `=<n>` sets the copies,
+/// `=0` turns it off): the mip handles' copies the drains of one frame send ([`take_within`]) are
+/// held to the budget, so that a respawn's or a map return's 15,000-21,000 copies do not all go
+/// inside one frame's ExecuteCommandLists (one frame recorded 21,163 of them in 32.7 ms). A
+/// frame's first drain takes at least its first change whole; a later one takes the changes that
+/// fit what the frame has left. The rest go with the next frame's drains, cut only after a handle's
+/// switch ([`Op::Shows`]): a handle shows its old texture, whose levels it has, until its new
+/// one's copies have run, as with any drain ([`crate::texevents::hold`]). Under the budget, all go
+/// as before. `None` with the switch off: [`take`], all of them.
+pub(crate) fn send_budget() -> Option<usize> {
+    static BUDGET: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let value = std::env::var("WOOL_MIPS_SEND_BUDGET").ok();
+        let (budget, set) = budget_setting(value.as_deref());
+        let said = match (budget, set) {
+            (Some(n), false) => format!("on, {n} copies a frame (the default; WOOL_MIPS_SEND_BUDGET=0 turns it off, =<n> sets the copies)"),
+            (Some(n), true) => format!("on, {n} copies a frame (from the environment, WOOL_MIPS_SEND_BUDGET)"),
+            (None, _) => "off (from the environment, WOOL_MIPS_SEND_BUDGET)".to_owned(),
+        };
+        tracing::info!("mips drain budget: the mip handles' copies of one frame's drains held, the rest to the next frame, cut after a handle's switch: {said}");
+        budget
+    })
+}
+
+/// The copies one frame's mips drains record at most by default ([`send_budget`]): at about
+/// 1.2 µs each, about 7 ms.
+pub(crate) const SEND_BUDGET: usize = 6_000;
+
+/// [`send_budget`]'s budget for a value of `WOOL_MIPS_SEND_BUDGET`, and whether the value set it:
+/// `0`, `off`, `false`, `no` off; `1`, `on`, `true`, `yes` the default; a number from 2 that number
+/// of copies a frame; unset, empty or anything else (warned of) the default.
+fn budget_setting(value: Option<&str>) -> (Option<usize>, bool) {
+    let Some(text) = value.map(str::trim).filter(|v| !v.is_empty()) else {
+        return (Some(SEND_BUDGET), false);
+    };
+    match text.parse::<usize>() {
+        Ok(0) => (None, true),
+        Ok(1) => (Some(SEND_BUDGET), true),
+        Ok(n) => (Some(n), true),
+        Err(_) => match wool_shader::switch_value(Some(text)) {
+            Some(true) => (Some(SEND_BUDGET), true),
+            Some(false) => (None, true),
+            None => {
+                tracing::warn!(value = text, "WOOL_MIPS_SEND_BUDGET: not 0, off, on or a number of copies; the default taken");
+                (Some(SEND_BUDGET), false)
+            }
+        },
+    }
+}
+
+/// The frame the drains are in ([`take_within`]): its number, the copies its drains sent, and the
+/// copies the queue held after its last drain.
+struct FrameSent {
+    frame: u64,
+    sent: usize,
+    left: usize,
+}
+
+static FRAME_SENT: Mutex<FrameSent> = Mutex::new(FrameSent { frame: 0, sent: 0, left: 0 });
+
+/// Since the last [`budget_line`]: frames ended with copies left for a later frame, those copies
+/// (each frame's left at its end, added up), the most one frame left, and the copies sent.
+static BUDGET_SUMS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// [`take`], held to what the frame has left of `most` copies ([`send_budget`]): the ops up to
+/// the last handle's switch ([`Op::Shows`]) that fit; at a frame's first drain at least its first
+/// change whole; all of them if they fit or if none is a switch. The rest stay first in the queue,
+/// in their order.
+pub(crate) fn take_within(most: usize) -> Vec<Op> {
+    let frame = crate::frame::current();
+    let mut sent = FRAME_SENT.lock().unwrap_or_else(|e| e.into_inner());
+    if sent.frame != frame {
+        if sent.left > 0 {
+            BUDGET_SUMS[0].fetch_add(1, Relaxed);
+            BUDGET_SUMS[1].fetch_add(sent.left as u64, Relaxed);
+            BUDGET_SUMS[2].fetch_max(sent.left as u64, Relaxed);
+        }
+        *sent = FrameSent { frame, sent: 0, left: 0 };
+    }
+    let first = sent.sent == 0;
+    let room = most.saturating_sub(sent.sent);
+    let mut ops = OPS.lock().unwrap_or_else(|e| e.into_inner());
+    let cut = cut_at(ops.iter().map(|op| (op_copies(op), matches!(op, Op::Shows { .. }))), room, first);
+    let taken: Vec<Op> = if cut >= ops.len() { std::mem::take(&mut *ops) } else { ops.drain(..cut).collect() };
+    let copies: usize = taken.iter().map(op_copies).sum();
+    sent.sent += copies;
+    sent.left = ops.iter().map(op_copies).sum();
+    BUDGET_SUMS[3].fetch_add(copies as u64, Relaxed);
+    taken
+}
+
+/// Once a second with the frame line: with the budget on, the frames that left copies for a later
+/// one (said whenever there were any, and every second with `WOOL_CARD_TIMES`), so that a texture
+/// shown blurred for a moment can be matched to it.
+pub(crate) fn budget_line(frames: f64) {
+    let [spilled, left, most, sent] = BUDGET_SUMS.each_ref().map(|c| c.swap(0, Relaxed));
+    let Some(budget) = send_budget() else { return };
+    if spilled == 0 && !crate::cardzones::times() {
+        return;
+    }
+    tracing::info!(
+        "mips drain budget ({budget} copies a frame, WOOL_MIPS_SEND_BUDGET): {spilled} frames since the last line left \
+         copies for the next, {left} copies in all, the most one frame left {most}; {:.0} copies sent a frame",
+        sent as f64 / frames.max(1.0),
+    )
+}
+
+/// The copies an op records.
+fn op_copies(op: &Op) -> usize {
+    match op {
+        Op::Upload { copies, .. } => copies.len(),
+        Op::Copy { subresources, .. } => subresources.len(),
+        Op::Shows { .. } => 0,
+    }
+}
+
+/// [`take_within`]'s cut, over each op's copies and whether it is a switch, with `room` copies
+/// left and whether this is the frame's first drain (`first`: its first change goes even if it is
+/// more): how many ops go now.
+fn cut_at(ops: impl Iterator<Item = (usize, bool)>, room: usize, first: bool) -> usize {
+    let (mut copies, mut cut, mut count, mut over, mut shows) = (0usize, 0usize, 0usize, false, false);
+    for (i, (n, switch)) in ops.enumerate() {
+        count = i + 1;
+        if over {
+            continue;
+        }
+        copies += n;
+        if switch {
+            shows = true;
+            if copies <= room || (cut == 0 && first) {
+                cut = i + 1;
+            }
+            over = copies > room;
+        }
+    }
+    if !shows || (copies <= room && !over) { count } else { cut }
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::{SEND_BUDGET, budget_setting, cut_at};
+
+    #[test]
+    fn the_budget_cuts_after_a_switch() {
+        // Within what is left: all.
+        assert_eq!(cut_at([(10, false), (0, true), (5, false)].into_iter(), 100, true), 3);
+        // Two changes of 60, 100 left: the first change and its switch.
+        assert_eq!(cut_at([(60, false), (0, true), (60, false), (0, true)].into_iter(), 100, true), 2);
+        // The frame's first drain, its first change alone over: it goes whole.
+        assert_eq!(cut_at([(150, false), (0, true), (10, false), (0, true)].into_iter(), 100, true), 2);
+        // A later drain of the frame: a change that does not fit waits for the next frame.
+        assert_eq!(cut_at([(150, false), (0, true), (10, false), (0, true)].into_iter(), 100, false), 0);
+        assert_eq!(cut_at([(10, false), (0, true)].into_iter(), 0, false), 0);
+        // No switch: all, as before.
+        assert_eq!(cut_at([(150, false), (150, false)].into_iter(), 100, false), 2);
+        // Three changes of 40, 100 left: the first two and their switches.
+        assert_eq!(cut_at([(40, false), (0, true), (40, false), (0, true), (40, false), (0, true)].into_iter(), 100, false), 4);
+        assert_eq!(cut_at(std::iter::empty(), 100, true), 0);
+    }
+
+    #[test]
+    fn the_budget_takes_a_number_or_off() {
+        assert_eq!(budget_setting(None), (Some(SEND_BUDGET), false));
+        assert_eq!(budget_setting(Some(" ")), (Some(SEND_BUDGET), false));
+        assert_eq!(budget_setting(Some("0")), (None, true));
+        assert_eq!(budget_setting(Some("off")), (None, true));
+        assert_eq!(budget_setting(Some("1")), (Some(SEND_BUDGET), true));
+        assert_eq!(budget_setting(Some("on")), (Some(SEND_BUDGET), true));
+        assert_eq!(budget_setting(Some(" 10000 ")), (Some(10_000), true));
+        assert_eq!(budget_setting(Some("lots")), (Some(SEND_BUDGET), false));
+    }
+}
+
 /// The record of `handle`, or the premise its use breaks: not of a
 /// handle's shape or never handed out ([`UNKNOWN`]), released ([`STALE`]).
 fn record(m: &mut Mips, handle: u64) -> Result<&mut Record, usize> {
