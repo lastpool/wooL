@@ -293,6 +293,9 @@ pub fn run(
     // Keyboard driving and the vehicle camera auto-center switch (both opt-in).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { wool_hle::vehicle::install(&hash, image.base()) };
+    // The wooL row in the title's pause menu (`WOOL_PAUSE_ENTRY`, on), before the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { wool_hle::pauseentry::install(&hash, image.base()) };
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
@@ -906,7 +909,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
     let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
     let settings = storage.with_file_name("settings.ini");
     let value = |key: &str| wool_hle::settings::menu_value(&settings, key);
-    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 13] = [
+    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 14] = [
         ("controls", "WOOL_CONTROLS", |v| match v {
             "mnk" => Some("mnk"),
             "pad" => Some("pad"),
@@ -932,6 +935,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
             _ => None,
         }),
         ("advisor", "WOOL_NO_ADVISOR", |v| (v == "0").then_some("1")),
+        ("record_priority", "WOOL_RECORD_PRIORITY", |v| (v == "0").then_some("0")),
         ("stretch", "WOOL_STRETCH", |v| (v == "1").then_some("1")),
         ("panel_corner", "WOOL_PANEL_CORNER", |v| match v {
             "top-right" => Some("top-right"),

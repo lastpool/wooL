@@ -72,6 +72,24 @@ fn wanted_for(value: Option<&str>) -> bool {
 }
 
 #[cfg(test)]
+mod preset_ask_tests {
+    use super::{DLSS, FSR, PRESET_SHIFT, UPSCALER_SHIFT, preset_of, upscaler_of};
+
+    /// The settings' preset rides above the upscaler in what is asked and
+    /// taken, and leaves the upscaler and the scale as they read.
+    #[test]
+    fn the_preset_rides_above_the_upscaler() {
+        let scale = u64::from(0.5f32.to_bits());
+        let dlss_m = scale | u64::from(DLSS) << UPSCALER_SHIFT | 13 << PRESET_SHIFT;
+        assert_eq!(upscaler_of(dlss_m), DLSS);
+        assert_eq!(preset_of(dlss_m), 13);
+        assert_eq!(dlss_m as u32, 0.5f32.to_bits());
+        let fsr = scale | u64::from(FSR) << UPSCALER_SHIFT;
+        assert_eq!((upscaler_of(fsr), preset_of(fsr)), (FSR, 0));
+    }
+}
+
+#[cfg(test)]
 mod wanted_tests {
     use super::wanted_for;
 
@@ -99,12 +117,17 @@ const DEFAULT: u32 = u32::MAX;
 /// output size (an `f32`'s bits).
 static ASKED_UPSCALER: AtomicU32 = AtomicU32::new(DEFAULT);
 static ASKED_SCALE: AtomicU32 = AtomicU32::new(0x3F00_0000);
+/// The DLSS preset asked for by the settings ([`ask_preset`]): NGX's
+/// number, 0 for the start's (`WOOL_DLSS_PRESET`, else K).
+static ASKED_PRESET: AtomicU32 = AtomicU32::new(0);
 
 /// What the title is answered with: the scale's bits, the upscaler above
-/// them ([`UPSCALER_SHIFT`]); nothing until the title first asks.
+/// them ([`UPSCALER_SHIFT`]) and, while DLSS answers, the preset above that
+/// ([`PRESET_SHIFT`]); nothing until the title first asks.
 static TAKEN: AtomicU64 = AtomicU64::new(NOT_TAKEN);
 const NOT_TAKEN: u64 = u64::MAX;
 const UPSCALER_SHIFT: u32 = 32;
+const PRESET_SHIFT: u32 = 40;
 
 /// Why DLSS and FSR, by their number less one, cannot answer in this run.
 static MISSING: [OnceLock<String>; 3] = [const { OnceLock::new() }; 3];
@@ -147,7 +170,13 @@ fn name(upscaler: u32) -> &'static str {
 
 /// The upscaler of what is asked or taken.
 fn upscaler_of(taken: u64) -> u32 {
-    (taken >> UPSCALER_SHIFT) as u32
+    ((taken >> UPSCALER_SHIFT) & 0xFF) as u32
+}
+
+/// The DLSS preset of what is asked or taken: NGX's number, 0 for the
+/// start's.
+fn preset_of(taken: u64) -> u32 {
+    ((taken >> PRESET_SHIFT) & 0xFF) as u32
 }
 
 /// The upscaler asked for, as it can answer: the default is DLSS where it
@@ -162,7 +191,11 @@ fn asked_upscaler() -> u32 {
 }
 
 fn asked_for() -> u64 {
-    u64::from(ASKED_SCALE.load(Relaxed)) | u64::from(asked_upscaler()) << UPSCALER_SHIFT
+    let upscaler = asked_upscaler();
+    // The preset only where DLSS answers: a change of it under FSR asks
+    // for no frame reset.
+    let preset = if upscaler == DLSS { ASKED_PRESET.load(Relaxed) } else { 0 };
+    u64::from(ASKED_SCALE.load(Relaxed)) | u64::from(upscaler) << UPSCALER_SHIFT | u64::from(preset) << PRESET_SHIFT
 }
 
 /// Asks for an upscaler: [`OWN`], [`DLSS`] or [`FSR`]; `None` (or any other
@@ -179,6 +212,14 @@ pub fn missing(upscaler: u32, why: &str) {
     if let Some(slot) = upscaler.checked_sub(1).and_then(|i| MISSING.get(i as usize)) {
         let _ = slot.set(why.to_owned());
     }
+}
+
+/// Asks for a DLSS preset by NGX's number (11 K, 13 M; 1 to 15); `None`
+/// (or another number) for the start's, `WOOL_DLSS_PRESET` else K. From any
+/// thread, taken at the title's frame reset, which makes the DLSS feature
+/// again (module comment).
+pub fn ask_preset(preset: Option<u32>) {
+    ASKED_PRESET.store(preset.filter(|p| (1..=15).contains(p)).unwrap_or(0), Relaxed);
 }
 
 /// Asks for a render size of `scale` of the output size (to the title's
@@ -1446,6 +1487,11 @@ fn make_feature(
     if auto_exposure {
         flags |= DLSS_AUTO_EXPOSURE;
     }
+    // The settings' preset as the last frame reset took it, else the start's.
+    let preset = match preset_of(taken()) {
+        0 => ngx.preset,
+        p => p,
+    };
     map.set_u32(c"CreationNodeMask", 1);
     map.set_u32(c"VisibilityNodeMask", 1);
     map.set_u32(c"Width", render[0]);
@@ -1464,7 +1510,7 @@ fn make_feature(
         c"DLSS.Hint.Render.Preset.UltraPerformance",
         c"DLSS.Hint.Render.Preset.UltraQuality",
     ] {
-        map.set_u32(hint, ngx.preset);
+        map.set_u32(hint, preset);
     }
     let mut handle = std::ptr::null_mut();
     // (What the feature takes of the card is in no pool of the account:
@@ -1489,7 +1535,7 @@ fn make_feature(
         render = format_args!("{}x{}", render[0], render[1]),
         output = format_args!("{}x{}", output[0], output[1]),
         perf_quality = quality,
-        preset = preset_name(ngx.preset),
+        preset = preset_name(preset),
         flags = format_args!("{flags:#x}"),
         "DLSS: feature made"
     );

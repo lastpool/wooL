@@ -456,16 +456,73 @@ fn record_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     keys
 }
 
+/// The longest press of the right stick that counts as a tap, not a hold.
+const TAP: Duration = Duration::from_millis(250);
+
+/// Since when the right stick has been held on a pad, and whether the left
+/// stick was clicked with it (the title's two-stick chord, never a tap).
+static RIGHT_STICK_DOWN: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
+
+/// Whether this poll ends a tap of the right stick: let go within [`TAP`] of
+/// its press, with the left stick not clicked meanwhile.
+fn right_stick_tapped(pads: &[Option<PadState>; PADS], now: Instant) -> bool {
+    let buttons = pads.iter().flatten().fold(0, |b, p| b | p.buttons);
+    let mut down = RIGHT_STICK_DOWN.lock().unwrap_or_else(|e| e.into_inner());
+    tap_step(&mut down, buttons & RIGHT_STICK != 0, buttons & LEFT_STICK != 0, now)
+}
+
+/// [`right_stick_tapped`] on its state.
+fn tap_step(down: &mut Option<(Instant, bool)>, held: bool, chord: bool, now: Instant) -> bool {
+    match (held, down.as_mut()) {
+        (true, None) => {
+            *down = Some((now, chord));
+            false
+        }
+        (true, Some((_, with))) => {
+            *with |= chord;
+            false
+        }
+        (false, Some(&mut (since, with))) => {
+            *down = None;
+            !with && now.duration_since(since) <= TAP
+        }
+        (false, None) => false,
+    }
+}
+
+/// A short click of the right stick is a tap; a long one, a click with the
+/// left stick, and a press still held are not.
+#[cfg(test)]
+#[test]
+fn a_right_stick_tap_is_short_and_alone() {
+    let t0 = Instant::now();
+    let ms = |n| t0 + Duration::from_millis(n);
+    let mut down = None;
+    // A tap: pressed, held 120 ms, let go.
+    assert!(!tap_step(&mut down, true, false, ms(0)));
+    assert!(!tap_step(&mut down, true, false, ms(120)));
+    assert!(tap_step(&mut down, false, false, ms(130)));
+    // A hold (look behind): no tap when let go.
+    assert!(!tap_step(&mut down, true, false, ms(1000)));
+    assert!(!tap_step(&mut down, true, false, ms(1400)));
+    assert!(!tap_step(&mut down, false, false, ms(1600)));
+    // With the left stick clicked during it (the two-stick chord): no tap.
+    assert!(!tap_step(&mut down, true, false, ms(2000)));
+    assert!(!tap_step(&mut down, true, true, ms(2050)));
+    assert!(!tap_step(&mut down, false, false, ms(2100)));
+    // Nothing held, nothing tapped.
+    assert!(!tap_step(&mut down, false, false, ms(3000)));
+}
+
 /// The settings menu's share of a poll (`crate::settings`): the actions
 /// held on the host's pads and keyboard. While the menu takes the input
 /// the title gets pads at rest and no keys.
 fn menu_input(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> bool {
     use crate::settings as menu;
-    // Virtual keys: F1, F3, the arrows, Enter, Escape, Tab, Page Up, Page Down,
+    // Virtual keys: F3, the arrows, Enter, Escape, Tab, Page Up, Page Down,
     // Q and E (the tabs of the new look), Space and F (back to the default:
-    // the row, the tab).
-    const KEYS: [(u8, u32); 15] = [
-        (0x70, menu::TOGGLE),
+    // the row, the tab). F1 is below.
+    const KEYS: [(u8, u32); 14] = [
         (0x72, menu::FIRST_PERSON),
         (0x26, menu::UP),
         (0x28, menu::DOWN),
@@ -497,6 +554,18 @@ fn menu_input(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> bool {
         .iter()
         .filter(|(vk, _)| keys.iter().any(|k| k.virtual_key == *vk))
         .fold(0, |all, (_, action)| all | action);
+    // F1 switches the first-person view, as F3 does; with Ctrl or Shift held
+    // it opens or closes the menu (which the pause menu's wooL Settings row
+    // and the pad's chords open too).
+    if keys.iter().any(|k| k.virtual_key == 0x70) {
+        let modifier = keys.iter().any(|k| matches!(k.virtual_key, 0x10 | 0x11 | 0xA0..=0xA3));
+        held |= if modifier { menu::TOGGLE } else { menu::FIRST_PERSON };
+    }
+    // A short click of the right stick switches the first-person view too;
+    // the click still reaches the title (its look behind while held).
+    if !menu::is_open() && right_stick_tapped(pads, Instant::now()) {
+        held |= menu::FIRST_PERSON;
+    }
     for pad in pads.iter().flatten() {
         // Controller toggle for the F1 settings menu (Issue #32):
         // View + Menu (Back+Start / Create+Options) or LB + RB + View.

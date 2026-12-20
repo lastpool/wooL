@@ -11,6 +11,9 @@ pub(crate) struct Canvas {
     pub px: Vec<u8>,
     /// The layout's scale: pixels a reference unit.
     pub k: f32,
+    /// Where the panel itself is on the picture (x, y, width, height): the rest is room for its
+    /// shadow.
+    pub panel: (f32, f32, f32, f32),
 }
 
 /// A text's face (Verdana where Windows has not got the one asked for).
@@ -20,6 +23,8 @@ pub(crate) enum Face {
     Plain,
     /// Rubik, the launcher's face, built in ([`rubik`]).
     Rubik,
+    /// Inter, the performance panels' face, built in one file a weight ([`inter`]).
+    Inter,
     /// Segoe UI, whose links reach Windows' Chinese, Japanese and Korean faces.
     Ui,
 }
@@ -30,7 +35,30 @@ impl Face {
         match self {
             Face::Plain => "Verdana",
             Face::Rubik => "Rubik",
+            Face::Inter => "Inter",
             Face::Ui => "Segoe UI",
+        }
+    }
+
+    /// The name Windows knows the face of `weight` by: Inter's weights between regular and
+    /// bold, and above bold, are families of their own.
+    fn name_at(self, weight: i32) -> &'static str {
+        match (self, weight) {
+            (Face::Inter, 500) => "Inter Medium",
+            (Face::Inter, 600) => "Inter SemiBold",
+            (Face::Inter, 800..) => "Inter ExtraBold",
+            _ => self.name(),
+        }
+    }
+
+    /// How far its cell's top is above its baseline, as a share of the size (its Windows
+    /// ascent).
+    pub fn ascent(self) -> f32 {
+        match self {
+            Face::Inter => 1984.0 / 2048.0,
+            Face::Ui => 2210.0 / 2048.0,
+            Face::Plain => 2059.0 / 2048.0,
+            Face::Rubik => 0.935,
         }
     }
 }
@@ -42,6 +70,7 @@ impl Canvas {
             h,
             px: vec![0; (w * h * 4) as usize],
             k: 1.0,
+            panel: (0.0, 0.0, w as f32, h as f32),
         }
     }
 
@@ -64,14 +93,20 @@ impl Canvas {
     /// top at `y`; returns its width. Figures keep one width each, so a changing count stays put.
     #[allow(clippy::too_many_arguments)]
     pub fn label(&mut self, face: Face, x: f32, y: f32, size: f32, weight: i32, color: [u8; 3], text: &str) -> f32 {
-        let Some(found) = glyphs(face, size, weight, text) else { return 0.0 };
+        self.label_ex(face, (x, y), (size, weight, 0.0), (color, 1.0), text)
+    }
+
+    /// [`Canvas::label`] with its letters `track` of the size apart (CSS's letter spacing, after
+    /// each letter), in `colour` at `alpha`; returns its width.
+    pub fn label_ex(&mut self, face: Face, (x, y): (f32, f32), (size, weight, track): (f32, i32, f32), (color, alpha): ([u8; 3], f32), text: &str) -> f32 {
+        let Some(found) = glyphs(face, size, weight, track, text) else { return 0.0 };
         let (w, h, mask) = (found.0, found.1, &found.2);
         let (x0, y0) = (x.round() as i32, y.round() as i32);
         for yy in 0..h {
             for xx in 0..w {
                 let m = mask[(yy * w + xx) as usize];
                 if m > 0 {
-                    self.put(x0 + xx as i32, y0 + yy as i32, color, f32::from(m) / 255.0);
+                    self.put(x0 + xx as i32, y0 + yy as i32, color, alpha * f32::from(m) / 255.0);
                 }
             }
         }
@@ -80,7 +115,12 @@ impl Canvas {
 
     /// How wide [`Canvas::label`] draws `text`.
     pub fn measure(face: Face, size: f32, weight: i32, text: &str) -> f32 {
-        glyphs(face, size, weight, text).map_or(0.0, |g| g.0.saturating_sub(ROOM_AFTER) as f32)
+        Canvas::measure_ex(face, (size, weight, 0.0), text)
+    }
+
+    /// How wide [`Canvas::label_ex`] draws `text`.
+    pub fn measure_ex(face: Face, (size, weight, track): (f32, i32, f32), text: &str) -> f32 {
+        glyphs(face, size, weight, track, text).map_or(0.0, |g| g.0.saturating_sub(ROOM_AFTER) as f32)
     }
 
     /// A rectangle with corners of radius `r`, smoothed at its edges; `paint` gives the colour
@@ -106,6 +146,11 @@ impl Canvas {
 
     /// Lines of `width` with round ends, smoothed: where they meet the colour is laid once.
     pub fn strokes(&mut self, lines: &[((f32, f32), (f32, f32))], width: f32, colour: [u8; 3]) {
+        self.strokes_alpha(lines, width, colour, 1.0);
+    }
+
+    /// [`Canvas::strokes`] at `alpha`.
+    pub fn strokes_alpha(&mut self, lines: &[((f32, f32), (f32, f32))], width: f32, colour: [u8; 3], alpha: f32) {
         let xs = lines.iter().flat_map(|l| [l.0.0, l.1.0]);
         let ys = lines.iter().flat_map(|l| [l.0.1, l.1.1]);
         let (x0, x1) = xs.fold((f32::MAX, f32::MIN), |(a, b), v| (a.min(v), b.max(v)));
@@ -113,30 +158,7 @@ impl Canvas {
         self.each_near((x0, y0, x1 - x0, y1 - y0), width, |c, px, py| {
             let d = lines.iter().map(|&(a, b)| segment_distance(a, b, (px, py))).fold(f32::MAX, f32::min);
             let cover = (width / 2.0 + 0.5 - d).clamp(0.0, 1.0);
-            c.put(px as i32, py as i32, colour, cover);
-        });
-    }
-
-    /// The smoke glass's edges on such a rectangle, as the launcher's CSS has them: a hairline
-    /// all round, a light top edge, a fainter one at the bottom right corner, and a soft dark
-    /// band inside the bottom.
-    pub fn glass_edges(&mut self, rect: (f32, f32, f32, f32), r: f32, k: f32) {
-        let d = |px: f32, py: f32| rounded_distance(rect, r, px, py);
-        self.each_near(rect, 1.0, |c, px, py| {
-            let here = d(px, py);
-            let cover = (0.5 - here).clamp(0.0, 1.0);
-            if cover <= 0.0 {
-                return;
-            }
-            let depth = (-here).max(0.0);
-            let (nx, ny) = (d(px + 0.5, py) - d(px - 0.5, py), d(px, py + 0.5) - d(px, py - 0.5));
-            let band = |width: f32| (1.0 - depth / width).clamp(0.0, 1.0);
-            let light = 0.045 * band(k)
-                + 0.27 * band(1.3 * k) * (-ny).max(0.0)
-                + 0.24 * band(k) * (nx.max(0.0) * ny.max(0.0)).sqrt();
-            let dark = 0.24 * band(4.0 * k) * ny.max(0.0);
-            c.put(px as i32, py as i32, [0, 0, 0], dark * cover);
-            c.put(px as i32, py as i32, [0xFF, 0xFF, 0xFF], light * cover);
+            c.put(px as i32, py as i32, colour, alpha * cover);
         });
     }
 
@@ -159,50 +181,96 @@ impl Canvas {
         });
     }
 
-    /// The area under a line through `points` down to `bottom`, `paint` giving the colour and
-    /// opacity at each height (0 at the line's top `top`, 1 at `bottom`).
-    pub fn under(&mut self, points: &[(f32, f32)], top: f32, bottom: f32, paint: impl Fn(f32) -> ([u8; 3], f32)) {
-        let (Some(first), Some(last)) = (points.first(), points.last()) else { return };
-        let span = (bottom - top).max(1.0);
-        for px in (first.0.floor().max(0.0) as i32)..(last.0.ceil().min(self.w as f32) as i32) {
-            let x = px as f32 + 0.5;
-            let i = points.partition_point(|p| p.0 <= x).clamp(1, points.len() - 1);
-            let (a, b) = (points[i - 1], points[i]);
-            let t = ((x - a.0) / (b.0 - a.0).max(f32::EPSILON)).clamp(0.0, 1.0);
-            let line = a.1 + (b.1 - a.1) * t;
-            for py in (line.floor().max(0.0) as i32)..(bottom.ceil().min(self.h as f32) as i32) {
-                let y = py as f32 + 0.5;
-                let cover = (y + 0.5 - line).clamp(0.0, 1.0) * (bottom - (y - 0.5)).clamp(0.0, 1.0);
-                let (colour, alpha) = paint(((y - top) / span).clamp(0.0, 1.0));
-                self.put(px, py, colour, alpha * cover);
-            }
-        }
-    }
-
-    /// A ring around `centre` of radius `r` (to its middle), `width` thick, from the top clockwise
-    /// over `share` (0 to 1) of the way round with round ends; `paint` gives the colour along it.
-    pub fn arc(&mut self, centre: (f32, f32), r: f32, width: f32, share: f32, alpha: f32, paint: impl Fn(f32) -> [u8; 3]) {
+    /// An arc around `centre` of radius `r` (to its middle), `width` thick, with round ends: from
+    /// `start` (radians from the right, clockwise, y down) over `share` (0 to 1) of `sweep`.
+    /// `paint` gives the colour at each pixel from how far along the arc it is (0 to 1) and where
+    /// it is.
+    #[allow(clippy::too_many_arguments)]
+    pub fn arc(&mut self, centre: (f32, f32), r: f32, width: f32, (start, sweep): (f32, f32), share: f32, alpha: f32, paint: impl Fn(f32, f32, f32) -> [u8; 3]) {
         let share = share.clamp(0.0, 1.0);
         if share <= 0.0 {
             return;
         }
-        let end = std::f32::consts::TAU * share;
-        let tip = (centre.0 + r * end.sin(), centre.1 - r * end.cos());
+        let tau = std::f32::consts::TAU;
+        let end = sweep * share;
+        let at = |a: f32| (centre.0 + r * a.cos(), centre.1 + r * a.sin());
+        let (head, tip) = (at(start), at(start + end));
         let outer = r + width;
         self.each_near((centre.0 - outer, centre.1 - outer, 2.0 * outer, 2.0 * outer), 1.0, |c, px, py| {
             let (dx, dy) = (px - centre.0, py - centre.1);
-            let along = dx.atan2(-dy).rem_euclid(std::f32::consts::TAU);
-            let d = if share >= 1.0 || along <= end {
+            let along = (dy.atan2(dx) - start).rem_euclid(tau);
+            let d = if end >= tau || along <= end {
                 (dx.hypot(dy) - r).abs()
             } else {
-                // Past the end: the distance to the nearer round end.
-                (px - tip.0).hypot(py - tip.1).min((px - centre.0).hypot(py - (centre.1 - r)))
+                // Past either end: the distance to the nearer round end.
+                (px - tip.0).hypot(py - tip.1).min((px - head.0).hypot(py - head.1))
             };
             let cover = (width / 2.0 + 0.5 - d).clamp(0.0, 1.0);
             if cover > 0.0 {
-                c.put(px as i32, py as i32, paint((along / end).min(1.0)), alpha * cover);
+                let t = if along <= end { along / end } else if along > (end + tau) / 2.0 { 0.0 } else { 1.0 };
+                c.put(px as i32, py as i32, paint(t, px, py), alpha * cover);
             }
         });
+    }
+
+    /// The performance panels' edges on such a rectangle: a hairline all round in white at
+    /// `line`, and a light along the top edge in white at `top`, each `k` deep.
+    pub fn hairline(&mut self, rect: (f32, f32, f32, f32), r: f32, k: f32, (line, top): (f32, f32)) {
+        let d = |px: f32, py: f32| rounded_distance(rect, r, px, py);
+        self.each_near(rect, 1.0, |c, px, py| {
+            let here = d(px, py);
+            let cover = (0.5 - here).clamp(0.0, 1.0);
+            if cover <= 0.0 {
+                return;
+            }
+            let band = (1.0 - (-here).max(0.0) / k).clamp(0.0, 1.0);
+            let up = (d(px, py - 0.5) - d(px, py + 0.5)).clamp(0.0, 1.0);
+            let light = band * (line + top * up);
+            c.put(px as i32, py as i32, [0xFF, 0xFF, 0xFF], light.min(1.0) * cover);
+        });
+    }
+
+    /// The picture blurred by a box `radius` pixels each way, `passes` times (three come close
+    /// to a gaussian).
+    pub fn blur(&mut self, radius: f32, passes: u32) {
+        let n = radius.round().max(1.0) as i32;
+        let (w, h) = (self.w as i32, self.h as i32);
+        for _ in 0..passes {
+            for (len, lines, step, line_step) in [(w, h, 4, w * 4), (h, w, w * 4, 4)] {
+                let mut row = vec![[0u32; 4]; len as usize];
+                for l in 0..lines {
+                    let base = l * line_step;
+                    for i in 0..len {
+                        let at = (base + i * step) as usize;
+                        row[i as usize] = std::array::from_fn(|ch| u32::from(self.px[at + ch]));
+                    }
+                    let mut sum = [0u32; 4];
+                    let span = (2 * n + 1) as u32;
+                    for i in -n..=n {
+                        let v = row[i.clamp(0, len - 1) as usize];
+                        (0..4).for_each(|ch| sum[ch] += v[ch]);
+                    }
+                    for i in 0..len {
+                        let at = (base + i * step) as usize;
+                        (0..4).for_each(|ch| self.px[at + ch] = (sum[ch] / span) as u8);
+                        let (out, inn) = (row[(i - n).clamp(0, len - 1) as usize], row[(i + n + 1).clamp(0, len - 1) as usize]);
+                        (0..4).for_each(|ch| sum[ch] = sum[ch] + inn[ch] - out[ch]);
+                    }
+                }
+            }
+        }
+    }
+
+    /// `src` (premultiplied, the same size) at `alpha` over this picture.
+    pub fn over(&mut self, src: &Canvas, alpha: f32) {
+        for (d, s) in self.px.chunks_exact_mut(4).zip(src.px.chunks_exact(4)) {
+            let sa = f32::from(s[3]) * alpha / 255.0;
+            if sa > 0.0 {
+                for n in 0..4 {
+                    d[n] = (f32::from(s[n]) * alpha + f32::from(d[n]) * (1.0 - sa)).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
     }
 
     /// Calls `f` with each pixel's middle within `margin` of the rectangle.
@@ -238,16 +306,43 @@ fn segment_distance(a: (f32, f32), b: (f32, f32), p: (f32, f32)) -> f32 {
 }
 
 /// A text's coverage in `face`, from this thread's GDI.
-fn glyphs(face: Face, size: f32, weight: i32, text: &str) -> Option<std::rc::Rc<(u32, u32, Vec<u8>)>> {
-    if face == Face::Rubik {
-        rubik();
+fn glyphs(face: Face, size: f32, weight: i32, track: f32, text: &str) -> Option<std::rc::Rc<(u32, u32, Vec<u8>)>> {
+    match face {
+        Face::Rubik => rubik(),
+        Face::Inter => inter(),
+        _ => {}
     }
     GDI.with(|g| {
         let mut g = g.borrow_mut();
         let g = g.get_or_insert_with(Gdi::new);
         g.choose(face);
-        g.cached(size, weight, text)
+        g.cached(size, weight, track, text)
     })
+}
+
+/// Hands Windows the built-in Inter for this process' GDI, once: a file a weight (GDI does not
+/// choose a weight of a variable font).
+fn inter() {
+    static ADDED: std::sync::Once = std::sync::Once::new();
+    ADDED.call_once(|| {
+        const FONTS: [&[u8]; 5] = [
+            include_bytes!("Inter-Regular.ttf"),
+            include_bytes!("Inter-Medium.ttf"),
+            include_bytes!("Inter-SemiBold.ttf"),
+            include_bytes!("Inter-Bold.ttf"),
+            include_bytes!("Inter-ExtraBold.ttf"),
+        ];
+        for font in FONTS {
+            let fonts = 0u32;
+            // SAFETY: the font's bytes and their length; Windows copies them.
+            let added = unsafe {
+                windows_sys::Win32::Graphics::Gdi::AddFontMemResourceEx(font.as_ptr().cast(), font.len() as u32, std::ptr::null(), &fonts)
+            };
+            if added.is_null() {
+                tracing::warn!("overlay: the built-in Inter is not taken, panels fall back to Segoe UI");
+            }
+        }
+    });
 }
 
 /// Hands Windows the built-in Rubik for this process' GDI, once.
@@ -299,7 +394,7 @@ struct Gdi {
     face: Face,
     found: std::collections::HashMap<Face, bool>,
     /// Texts drawn before (labels repeat every picture; numbers often do).
-    cache: std::collections::HashMap<(Face, u32, i32, String), std::rc::Rc<(u32, u32, Vec<u8>)>>,
+    cache: std::collections::HashMap<(Face, u32, i32, i32, String), std::rc::Rc<(u32, u32, Vec<u8>)>>,
 }
 
 impl Drop for Gdi {
@@ -375,7 +470,7 @@ impl Gdi {
         let font = match self.fonts.iter().find(|f| f.0 == key) {
             Some(f) => f.1,
             None => {
-                let face: Vec<u16> = self.face.name().encode_utf16().chain([0]).collect();
+                let face: Vec<u16> = self.face.name_at(weight).encode_utf16().chain([0]).collect();
                 // SAFETY: a plain font creation; kept for the run.
                 let f = unsafe {
                     CreateFontW(
@@ -413,13 +508,14 @@ impl Gdi {
     /// Where each character of `wide` goes in the font selected when every digit takes the same
     /// room (a narrower one in its middle), and the whole width: a live figure
     /// keeps its size and place as it changes.
-    fn places(&self, wide: &[u16]) -> (Vec<i32>, u32) {
+    fn places(&self, wide: &[u16], extra: i32) -> (Vec<i32>, u32) {
         use windows_sys::Win32::Graphics::Gdi::GetTextExtentPoint32W;
+        // (A character's extent carries the spacing after it: taken off, then added between.)
         let width = |unit: u16| {
             let mut sz = windows_sys::Win32::Foundation::SIZE::default();
             // SAFETY: our DC; one character.
             unsafe { GetTextExtentPoint32W(self.dc, &unit, 1, &mut sz) };
-            sz.cx.max(0)
+            (sz.cx - extra).max(0)
         };
         let cell = (u16::from(b'0')..=u16::from(b'9'))
             .map(width)
@@ -432,7 +528,7 @@ impl Gdi {
                 let own = width(unit);
                 let room = if is_digit(unit) { cell } else { own };
                 let at = x + (room - own) / 2;
-                x += room;
+                x += room + extra;
                 at
             })
             .collect();
@@ -444,12 +540,14 @@ impl Gdi {
         &mut self,
         size: f32,
         weight: i32,
+        track: f32,
         text: &str,
     ) -> Option<std::rc::Rc<(u32, u32, Vec<u8>)>> {
         let key = (
             self.face,
             (size * 4.0).round() as u32,
             weight,
+            (track * 1000.0).round() as i32,
             text.to_owned(),
         );
         if let Some(found) = self.cache.get(&key) {
@@ -458,13 +556,13 @@ impl Gdi {
         if self.cache.len() > 2000 {
             self.cache.clear();
         }
-        let made = std::rc::Rc::new(self.draw(size, weight, text)?);
+        let made = std::rc::Rc::new(self.draw(size, weight, track, text)?);
         self.cache.insert(key, made.clone());
         Some(made)
     }
 
     /// The text's coverage, one byte a pixel: (width, height, mask).
-    fn draw(&mut self, size: f32, weight: i32, text: &str) -> Option<(u32, u32, Vec<u8>)> {
+    fn draw(&mut self, size: f32, weight: i32, track: f32, text: &str) -> Option<(u32, u32, Vec<u8>)> {
         use windows_sys::Win32::Graphics::Gdi::*;
         if self.dc.is_null() || self.bits.is_null() || text.is_empty() {
             return None;
@@ -472,13 +570,16 @@ impl Gdi {
         let times = self.times(size);
         self.font(size.round() * times as f32, weight);
         let wide: Vec<u16> = text.encode_utf16().collect();
+        // The letters' spacing, in the large picture's pixels.
+        let extra = (track * size * times as f32).round() as i32;
         let mut sz = windows_sys::Win32::Foundation::SIZE::default();
         // SAFETY: our DC, its DIB's memory (bw x bh x 4 bytes), the string and its length.
         unsafe {
+            SetTextCharacterExtra(self.dc, extra);
             GetTextExtentPoint32W(self.dc, wide.as_ptr(), wide.len() as i32, &mut sz);
             let places = ((self.face == Face::Plain && tabular(weight, &wide))
-                || (self.face == Face::Rubik && wide.iter().any(|&u| is_digit(u))))
-            .then(|| self.places(&wide));
+                || (matches!(self.face, Face::Rubik | Face::Inter) && wide.iter().any(|&u| is_digit(u))))
+            .then(|| self.places(&wide, extra));
             if let Some((_, total)) = &places {
                 sz.cx = *total as i32;
             }
@@ -503,6 +604,7 @@ impl Gdi {
             } else {
                 TextOutW(self.dc, 0, 0, wide.as_ptr(), wide.len() as i32);
             }
+            SetTextCharacterExtra(self.dc, 0);
             GdiFlush();
             let mut sum = vec![0u32; (w * h) as usize];
             for row in 0..lh {

@@ -34,6 +34,9 @@ pub(super) struct Place {
     pub(super) reset_everything: bool,
     /// Asking whether to quit the game.
     pub(super) ask_quit: bool,
+    /// The menu opened only to ask that (the pause menu's Exit Game row):
+    /// no closes it again.
+    pub(super) quit_only: bool,
     /// Choosing a value of the row from its list (Enter opened it): the
     /// value the cursor is on.
     pub(super) choosing: Option<usize>,
@@ -95,13 +98,16 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         &[
             // (Two sections: the list shows all of them, quit too, without scrolling.)
             ("look.section.settings", &["language", "*text", "*export", "*import", "*reset_all"]),
+            // An option of the title's that is not graphics.
+            ("look.section.gameplay", &["damage_models_enabled"]),
             ("look.section.game", &["*restart", "*quit"]),
         ],
     ),
     (
         "look.tab.display",
         &[
-            ("look.section.output", &["*console", "+display_mode", "resolution", "+stretch", "frame_rate", "sync_interval"]),
+            // (The console is the launcher's: it always passes `--console`.)
+            ("look.section.output", &["+display_mode", "resolution", "+stretch", "frame_rate"]),
             ("look.section.image", &["gamma", "exposure", "motion_blur", "motion_blur_limit", "motion_blur_scale"]),
         ],
     ),
@@ -118,19 +124,18 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "look.tab.hud",
         &[
-            ("look.section.indicators", &["+advisor"]),
-            (
-                "look.section.panels",
-                &["+panel_shown", "+perf_overlay", "+panel_corner", "+panel_scale", "+panel_opacity", "+panel_color"],
-            ),
+            // The radar's rows act only on a native ultrawide output (`unused`).
+            ("look.section.radar", &["hud_placement", "hud_scale"]),
+            // (The advisor writes to the log only: no row.)
+            ("look.section.panels", &["+perf_overlay", "+panel_corner", "+panel_scale", "+panel_opacity", "+panel_color"]),
             ("look.section.panel_small", &["+panel_small_detail"]),
         ],
     ),
     (
         "look.tab.upscaling",
         &[
-            ("look.section.upscaler", &["upscaler", "scaling_mode", "upscaler_mode", "upscaler_sharpening"]),
-            ("look.section.detail", &["taa", "texture_detail", "+graphics_preset"]),
+            ("look.section.upscaler", &["upscaler", "scaling_mode", "upscaler_mode", "dlss_preset", "upscaler_sharpening"]),
+            ("look.section.detail", &["taa", "+graphics_preset"]),
         ],
     ),
     (
@@ -139,12 +144,30 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.generation", &["frame_generation", "frame_generator", "+fg_backend"]),
             ("look.section.latency", &["reflex"]),
             ("look.section.compat", &["+mfg_unlocker"]),
+            ("look.section.advanced", &["+record_priority"]),
         ],
     ),
     (
         "look.tab.memory",
-        &[("look.section.memory", &["+stream_budget", "+card_budget", "*heap", "nvapi_cvv"])],
+        &[("look.section.memory", &["+stream_budget", "+card_budget", "texture_detail", "*heap", "nvapi_cvv"])],
     ),
+];
+
+/// Options kept and applied from the settings file as ever, but shown in no
+/// tab: no reader of theirs was found in the title (`desired_fps`,
+/// `graphics_quality_preset`, `texture_quality`, `sharpen_intensity`); the
+/// layer turns the title's async compute off and runs its own copy queues
+/// (`async_compute_enabled`, `transfer_queues_enabled`); and the sync
+/// interval counts only with a frame-rate cap of 0, which the cap does not
+/// offer.
+const HIDDEN: &[&str] = &[
+    "sync_interval",
+    "desired_fps",
+    "graphics_quality_preset",
+    "texture_quality",
+    "sharpen_intensity",
+    "async_compute_enabled",
+    "transfer_queues_enabled",
 ];
 
 /// The tab of the options not yet tested, and its sections by their keys.
@@ -162,6 +185,8 @@ fn untested_tab(key: &str) -> usize {
         || key.contains("mip")
         || key.contains("cull")
         || key.contains("decoration")
+        || key.starts_with("max_tex")
+        || key == "vehicle_hd_count"
     {
         2
     } else {
@@ -172,7 +197,8 @@ fn untested_tab(key: &str) -> usize {
 /// The tabs with the options there are, every option in one of them.
 fn tabs(s: &State) -> Vec<Tab> {
     let find = |key: &str| s.opts.iter().position(|o| o.def.key == key);
-    let mut placed = vec![false; s.opts.len()];
+    // A hidden option counts as placed: it goes in no tab.
+    let mut placed: Vec<bool> = s.opts.iter().map(|o| HIDDEN.contains(&o.def.key)).collect();
     let mut tabs: Vec<Tab> = LAYOUT
         .iter()
         .map(|(name, sections)| Tab {
@@ -202,7 +228,7 @@ fn tabs(s: &State) -> Vec<Tab> {
                                 _ => {
                                     if let Some(key) = k.strip_prefix('+') {
                                         items.extend(super::extra::start(key).map(Item::Start));
-                                    } else if let Some(o) = find(k).filter(|&o| s.opts[o].def.page == Page::Picture) {
+                                    } else if let Some(o) = find(k).filter(|&o| !HIDDEN.contains(&s.opts[o].def.key)) {
                                         placed[o] = true;
                                         items.push(Item::Opt(o));
                                     }
@@ -226,7 +252,7 @@ fn tabs(s: &State) -> Vec<Tab> {
     // The options not yet tested: one tab, a section for each kind.
     let mut untested: Vec<Vec<Item>> = vec![Vec::new(); UNTESTED_SECTIONS.len()];
     for (o, opt) in s.opts.iter().enumerate() {
-        if opt.def.page == Page::Untested {
+        if opt.def.page == Page::Untested && !placed[o] {
             untested[untested_tab(opt.def.key)].push(Item::Opt(o));
         }
     }
@@ -323,12 +349,19 @@ pub(super) fn act_on(s: &mut State, act: u32) {
     // Quit the game? Yes or no, nothing else.
     if s.menu.look.ask_quit {
         if act & CONFIRM != 0 {
+            let from_pause_menu = s.menu.look.quit_only;
             s.menu.look.ask_quit = false;
             menu::close(s);
             println!("settings       menu: quitting the game");
-            crate::modules::lifecycle::end_title("quit from the menu", Box::new(|| {}));
+            // The title's own way out (its saves and settings written as at any quit).
+            let why = if from_pause_menu { "quit from the pause menu" } else { "quit from the menu" };
+            crate::modules::lifecycle::end_title(why, Box::new(|| {}));
         } else if act & BACK != 0 {
             s.menu.look.ask_quit = false;
+            if s.menu.look.quit_only {
+                // Opened from the pause menu's Exit Game row: back to it.
+                menu::close(s);
+            }
         }
         return;
     }
@@ -486,7 +519,13 @@ pub(super) fn act_on(s: &mut State, act: u32) {
             Some(&Item::Start(i)) => {
                 let n = super::extra::STARTS[i].values.len();
                 let now = super::extra::current(s, i);
-                let to = if act & RESET != 0 { 0 } else if back { (now + n - 1) % n } else { (now + 1) % n };
+                let to = if act & RESET != 0 {
+                    super::extra::default_index(i)
+                } else if back {
+                    (now + n - 1) % n
+                } else {
+                    (now + 1) % n
+                };
                 super::extra::set(s, i, to);
             }
             Some(Item::Console) if menu::console_fixed() => {
@@ -526,7 +565,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
 enum Control {
     /// Off or on, as a switch.
     Switch(bool),
-    /// One of a list: the value, its place ("2 / 5") and both arrows.
+    /// One of a list: the value and both arrows.
     Choice,
 }
 
@@ -622,7 +661,6 @@ pub(super) fn shows_system(s: &State) -> bool {
 /// The look's own words in the language shown.
 #[derive(Clone)]
 struct Words {
-    options: String,
     buttons: [(String, char); 5],
     reset_title: String,
     reset_text: String,
@@ -877,7 +915,7 @@ fn view(s: &State) -> View {
             });
         }
     }
-    let (help_title, help_text, options, mut notes) = match list.get(at) {
+    let (help_title, help_text, options, notes) = match list.get(at) {
         Some(Item::Mnk) => {
             let on = mouse::live_enabled();
             let notes = if mnk_fixed() {
@@ -972,7 +1010,7 @@ fn view(s: &State) -> View {
             let o = &super::extra::STARTS[i];
             let at = super::extra::current(s, i);
             // What takes effect at once needs no word of the next start.
-            let now = matches!(o.key, "display_mode" | "graphics_preset" | "sensitivity" | "invert_y" | "wheel_invert")
+            let now = matches!(o.key, "display_mode" | "graphics_preset" | "sensitivity" | "invert_y" | "wheel_invert" | "perf_overlay")
                 || o.key.starts_with("panel_")
                 || (o.key == "vehicle_auto_center" && crate::vehicle::auto_center_hook_active());
             let mut notes = if now {
@@ -1030,6 +1068,17 @@ fn view(s: &State) -> View {
             let mut options = vec![(with_size(s, opt, None, default_text), opt.wanted.is_none())];
             options.extend((0..opt.def.choices.len()).map(|i| (with_size(s, opt, Some(i), opt.display_text(Some(i))), opt.wanted == Some(i))));
             let mut notes = Vec::new();
+            // Why a dimmed row does nothing now.
+            let why = match opt.def.key {
+                "taa" => Some("look.unused.taa"),
+                "dlss_preset" => Some("look.unused.dlss_preset"),
+                "hud_placement" | "hud_scale" => Some("look.unused.radar"),
+                "reflex" => Some("look.unused.reflex"),
+                _ => None,
+            };
+            if let Some(key) = why.filter(|_| unused(s, opt)) {
+                notes.push(t(key).to_owned());
+            }
             if matches!(opt.def.key, "scaling_mode" | "upscaler_mode") {
                 let (w, h) = output_size(s);
                 notes.push(wool_core::i18n::format("look.res.output", &[&format!("{w} × {h}")]));
@@ -1051,11 +1100,6 @@ fn view(s: &State) -> View {
                     notes.push(format!("{}\t{running}", super::file::when_localized(when)));
                 }
             }
-            if opt.env.is_none() {
-                // What the first value, the default, is.
-                let key = if opt.def.target.layer_default().is_some() { "look.default.layer" } else { "look.default.title" };
-                notes.push(format!("	{}", t(key)));
-            }
             if s.manager.is_none() && opt.def.target.in_block() {
                 notes.push(t("menu.status.no_hooks").to_owned());
             }
@@ -1063,9 +1107,6 @@ fn view(s: &State) -> View {
         }
         None => (String::new(), String::new(), Vec::new(), Vec::new()),
     };
-    if tabs[tab].name == UNTESTED_TAB {
-        notes.push(format!("\t{}", t("menu.page_about.untested")));
-    }
     let foot_note = match &s.menu.note {
         Some(note) => Some(note.clone()),
         None if pending_any => Some(t("look.pending_restart").to_owned()),
@@ -1098,7 +1139,6 @@ fn view(s: &State) -> View {
         text: text_size(s).2,
         system: if tabs[tab].name == "look.tab.memory" { system(chinese) } else { None },
         words: Words {
-            options: t("look.options").to_owned(),
             buttons: [
                 (upper(t("look.foot.reset_tab"), chinese), 'Y'),
                 (upper(t("look.foot.reset_default"), chinese), 'X'),
@@ -1143,8 +1183,14 @@ fn upscaler_on(s: &State) -> bool {
 /// Whether the option does nothing as the others stand.
 fn unused(s: &State, opt: &super::Opt) -> bool {
     match opt.def.key {
-        "scaling_mode" => upscaler_on(s),
+        // Under DLSS or FSR the title runs its FidelityFX path, not its TAA.
+        "scaling_mode" | "taa" => upscaler_on(s),
         "upscaler_mode" => !upscaler_on(s),
+        // DLSS's model, with another upscaler chosen.
+        "dlss_preset" => opt_of(s, "upscaler").and_then(value_of).is_some_and(|v| v != 1.0),
+        // The radar's rows act on a native ultrawide output only.
+        "hud_placement" | "hud_scale" => wool_core::NATIVE_OUTPUT.get().is_none(),
+        "reflex" => wool_gpu::reflex::unavailable(),
         _ => false,
     }
 }
@@ -1735,16 +1781,10 @@ fn draw_control(
             c.text_right(geo.x(855.0), mid, if on { yes_no.0 } else { yes_no.1 }, font, ink);
         }
         Control::Choice => {
-            // As Darner's: the value, its place in the list ("1 / 4"), then both arrows at the right.
+            // The value, then both arrows at the right.
             let left = geo.x(arrow_right - 36.0);
             let right = geo.x(arrow_right);
-            let at = values.iter().position(|v| v == value);
-            let mut end = geo.x(855.0);
-            if let (Some(i), true) = (at, values.len() > 1) {
-                let count = format!("{}  /  {}", i + 1, values.len());
-                c.text_right(end, mid, &count, font, ink);
-                end -= c.width(&count, font) + geo.s(26.0);
-            }
+            let end = geo.x(855.0);
             let room = (end - label_end - geo.s(40.0)).max(geo.s(200.0));
             let shown = c.fitted(value, font, room);
             c.text_right(end, mid, &shown, font, ink);
@@ -2067,10 +2107,10 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         c.text(geo.x(hx0), geo.y(hy), &l, help_font, WHITE);
         hy += step;
     }
-    if v.options.len() > 1 {
+    // The values are listed only while one is being chosen from them (Enter): the
+    // list is the picker, with the cursor on it.
+    if v.choosing.is_some() && v.options.len() > 1 {
         hy += 18.0;
-        c.text(geo.x(hx0), geo.y(hy), &v.words.options, help_strong, WHITE);
-        hy += 40.0;
         for (n, (o, current)) in v.options.iter().enumerate() {
             if hy > 960.0 {
                 break;
@@ -2156,6 +2196,40 @@ mod tests {
     }
 
     #[test]
+    fn untested_texture_limits_sit_with_the_textures() {
+        assert_eq!(untested_tab("max_tex_upgrades_per_frame"), 2);
+        assert_eq!(untested_tab("vehicle_hd_count"), 2);
+    }
+
+    /// Every key of the layout is an option or a start option, none is hidden,
+    /// every hidden key is an option, and every tab, section and note has its
+    /// words.
+    #[test]
+    fn the_layout_names_what_there_is() {
+        use wool_game::settings::SETTINGS;
+        for key in HIDDEN {
+            assert!(SETTINGS.iter().any(|s| s.key == *key), "hidden {key} is no option");
+        }
+        for (tab, sections) in LAYOUT {
+            assert!(wool_core::i18n::lookup(tab).is_some(), "{tab}");
+            for (title, keys) in sections.iter() {
+                assert!(wool_core::i18n::lookup(title).is_some(), "{title}");
+                for key in keys.iter() {
+                    assert!(!HIDDEN.contains(key), "{key} is hidden and laid out");
+                    if let Some(start) = key.strip_prefix('+') {
+                        assert!(super::super::extra::start(start).is_some(), "{key}");
+                    } else if !key.starts_with('*') {
+                        assert!(SETTINGS.iter().any(|s| s.key == *key), "{key}");
+                    }
+                }
+            }
+        }
+        for key in ["look.unused.taa", "look.unused.dlss_preset", "look.unused.radar", "look.unused.reflex", "menu.choice.games_own"] {
+            assert!(wool_core::i18n::lookup(key).is_some(), "{key}");
+        }
+    }
+
+    #[test]
     fn controls_tab_includes_keyboard_driving_toggle() {
         let controls = LAYOUT
             .iter()
@@ -2196,7 +2270,6 @@ mod tests {
             text: 1.0,
             system: None,
             words: Words {
-                options: "Options".into(),
                 buttons: [('Y', "RESET ALL"), ('X', "RESET"), ('T', "TAB"), ('A', "SELECT"), ('B', "BACK")].map(|(k, w)| (w.to_owned(), k)),
                 reset_title: "RESET?".into(),
                 reset_text: "text".into(),

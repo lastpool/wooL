@@ -150,6 +150,12 @@ pub fn set(mode: Mode) {
     WANTED.store(mode as u8, Relaxed);
 }
 
+/// For the settings menu: NVAPI was looked for and is not there (a card
+/// whose driver is not NVIDIA's), so the mode does nothing in this run.
+pub fn unavailable() -> bool {
+    matches!(API.get(), Some(Err(_)))
+}
+
 /// For the settings menu: how the mode stands now.
 pub fn status() -> String {
     let wanted = wanted_now();

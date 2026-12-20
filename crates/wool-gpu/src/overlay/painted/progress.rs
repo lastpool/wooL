@@ -3,7 +3,18 @@
 //! and how long is left; a small pill for a few new ones made during play.
 
 use super::canvas::{Canvas, Face};
-use super::style::{DIM, INK, PINK, VIOLET, blend, face_for, grouped};
+use super::style::{blend, grouped};
+
+/// The launcher's colours, which this card keeps (the performance panels have their own).
+const INK: [u8; 3] = [0xFF, 0xF4, 0xFB];
+const DIM: [u8; 3] = [0xB9, 0xA3, 0xCF];
+const PINK: [u8; 3] = [0xF0, 0x6B, 0xC8];
+const VIOLET: [u8; 3] = [0x9B, 0x5C, 0xF6];
+
+/// Rubik, the launcher's face, unless the text needs Windows' Chinese, Japanese or Korean faces.
+fn face_for(text: &str) -> Face {
+    if text.chars().any(|c| c as u32 >= 0x2E80) { Face::Ui } else { Face::Rubik }
+}
 
 /// What the panel shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

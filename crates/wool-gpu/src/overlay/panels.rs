@@ -52,13 +52,13 @@ pub fn background() -> [[f32; 3]; 4] {
 }
 
 
-/// The smoke glass of the painted panels: its colour (the menu's, the launcher's smoke for the
-/// default black) and its opacity (from the shade's strength: 70% at its default of 50%).
+/// The ground of the painted panels: its colour (the menu's, a near-black for the default
+/// black) and its opacity (from the shade's strength: 70% at its default of 50%).
 pub fn glass() -> ([u8; 3], f32) {
     background();
     let i = usize::from(COLOUR.load(Ordering::Relaxed)).min(COLOURS.len() - 1);
     let colour = if i == 0 {
-        [31, 31, 38]
+        [12, 12, 14]
     } else {
         let c = COLOURS[i].1;
         std::array::from_fn(|n| ((c[0][n] + c[1][n] + c[2][n] + c[3][n]) / 4.0).round() as u8)

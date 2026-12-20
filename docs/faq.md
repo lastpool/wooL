@@ -14,11 +14,10 @@ Console titles expect a 16 GB **Unified Memory Architecture (UMA)** where CPU an
 ### 2. Is ray tracing on by default? What resolution do High and Light run at?
 - **Ray tracing:** **Yes.** Hardware ray tracing (DXR `Tier 1.1+` via `bvh.rs` / `rt.rs`) is **enabled automatically** in both modes whenever your GPU supports it.
 - **Resolution:**
-  - **Light** outputs a `1920x1080` picture (upscaled with DLSS or FSR from a lower render size, e.g. 720p at Quality or 540p at Performance).
-  - **High** outputs `3840x2160` (4K) by default (upscaled with DLSS or FSR, e.g. 1440p at Quality or 1080p at Performance).
-  - **Playing High below 4K (to use less card memory):** set the output to `2560x1440` (`1440p`), `1920x1080` (`1080p`), `1664x936` (`936p`), or `1280x720` (`720p`) in **F1 → Display → Resolution** (takes effect at the next start), in `settings.ini` (`resolution = 1440p`), or with `WOOL_RESOLUTION=1440p`. The title's UI pool (`+0x247AD4A`) is patched automatically, so the HUD and menus stay scaled properly while render-target and G-buffer memory drops substantially. Combine with **F1 → Memory** (Streaming budget, VRAM limit) or **Texture detail** if needed.
-
-The mode is chosen in the launcher (**Settings → Console**) or in **F1 → Display → Console**. See [Launcher settings](setup-and-quickstart.md#4-launcher-settings).
+  - **`series-s.cmd`** outputs a `1920x1080` picture (upscaled via DLSS or FSR from internal render scale, e.g. 720p at Quality or 540p at Performance).
+  - **`series-x.cmd`** defaults to `3840x2160` (4K) output (upscaled via DLSS or FSR from internal render scale, e.g. 1440p at Quality or 1080p at Performance).
+  - **Playing Series X below 4K (to reduce VRAM usage):** You can set output resolution to `2560x1440` (`1440p`), `1920x1080` (`1080p`), `1664x936` (`936p`), or `1280x720` (`720p`) via **`F1` → Display → `Resolution`** (requires restart), `settings.ini` (`resolution = 1440p`), or `$env:WOOL_RESOLUTION = '1440p'`. The retail UI pool (`+0x247AD4A`) is patched automatically so HUD/menus stay scaled properly while render-target/G-buffer VRAM drops substantially. Combine with **`--card-budget <MB>`** / **`--stream-budget <MB>`** or **`Texture detail`** (`F1` → Memory) if needed.
+  - When you press **`Alt + Enter`** for Borderless Fullscreen, the window stretches cleanly to fill your monitor.
 
 ---
 
@@ -48,10 +47,10 @@ The mode is chosen in the launcher (**Settings → Console**) or in **F1 → Dis
 
 ### 6. Why does my game crash after 5–10 minutes on an 8 GB GPU (e.g., RTX 3070 Laptop / 4060), or have random frame drops while driving?
 - **Crashes after 5–10 minutes:**
-  1. Check the shader heap in the launcher's **Settings** page: it should say 2048 MB, not 512 MB.
-  2. Play as **Light**, and set **F1 → Memory → Streaming budget** to **2000 MB** so streamed textures don't exceed the card's memory as you drive across the map.
-  3. Lower **Texture detail** in F1 if the card's memory still fills up.
-  4. On 16 GB RAM PCs, make sure your Windows **page file (virtual memory)** is on, on an SSD (System managed, or 16–32 GB).
+  1. Verify the NVIDIA shader heap (`0x001ABC0F`) is actually applied to **`wool.exe`** (`& "C:\path\to\wooL\bin\wool.exe" nv-profile` should say `1024 MiB` or `2048 MiB`, not `512 MiB`).
+  2. Open `wooL\options.ini` and set **`stream_budget = 2000`** (or `2200`) so streamed textures don't exceed 8 GB VRAM as you drive across the map.
+  3. Press **`F1`** in-game and set **Memory → Texture detail** to **`1 level down`** if VRAM still hits 100%.
+  4. On 16 GB RAM PCs, make sure your Windows **Pagefile (Virtual Memory)** is enabled on an SSD (System Managed or 16–32 GB).
 - **Stutters / frame drops in new areas:**
   - Optional tuning switches: `WOOL_PIPELINE_WAIT_MS=8` (8 ms per-frame graphics pipeline wait budget), `WOOL_KEPT_MIPS_MB=512` (8–12 GB VRAM relief), `WOOL_KEEP_GRAPHICS_PIPELINES=1` (keep *all* ~100k warmed graphics PSOs — **64 GB+ RAM only**), and `WOOL_WAIT_SPIN_US=50` (opt-in polling for all title-imported non-alertable single-object waits; off by default, capped at 200 µs; start at 50 µs and benchmark the same route because longer spins can hurt frame time). See [how to set them](environment-variables.md#2-environment-variables-wool_).
   - Keep the game and `wooL\cache` on an **NVMe SSD**. You can move `cache\pipelines` to another SSD with `pipeline_cache_dir` in `data\7952987A\settings.ini`, and add that folder to Windows Security's exclusions so it isn't scanned on every pipeline write.
@@ -59,9 +58,9 @@ The mode is chosen in the launcher (**Settings → Console**) or in **F1 → Dis
 
 ---
 
-### 7. How do I switch between controller and keyboard/mouse?
-- **Automatic (the default):** both work at the same time — press a button on your controller or move the mouse. The mouse moves the camera directly (`WOOL_MOUSE_CAMERA=direct`; set it to `stick` for an emulated right stick).
-- **Controller only or keyboard and mouse only:** pick it in the launcher (**Settings → Controls**), or in **F1 → Controls → Controller** (takes effect at the next start). The button prompts (`Auto`, `Xbox`, `PlayStation`, `Keys`) are chosen right beside it.
+### 7. How do I switch between Gamepad and Keyboard/Mouse?
+- **Automatic (default, `WOOL_CONTROLS=auto`):** Both controller and keyboard/mouse work at the same time — just press a button on your controller or move the mouse. Direct 1:1 mouse camera (`WOOL_MOUSE_CAMERA=direct`) is on by default in `v1.1.10+` (set `WOOL_MOUSE_CAMERA=stick` to restore emulated right-stick).
+- **Force Gamepad-only or KBM-only:** Pick **Controls** (`Auto` / `Keyboard & mouse` / `Controller`) under **`F1` → Controls → Controller** (takes effect on next start), or set `$env:WOOL_CONTROLS = 'pad'` (or `'mnk'`) in `wooL\bin\launch.ps1`. You can also choose button prompt icons (`Auto`, `Xbox`, `PlayStation`, `Keys`) right beside it in `F1`.
 
 ---
 

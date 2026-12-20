@@ -31,6 +31,26 @@ pub const RESET: u32 = 0x400;
 /// Every option of the tab back to its default, asked first (Y on a pad, F).
 pub const RESET_ALL: u32 = 0x800;
 
+/// The menu asked to open from elsewhere than a key or a pad (the title's
+/// pause menu rows, `crate::pauseentry`), taken at the next poll of the
+/// input: [`OPEN`], or [`OPEN_TO_QUIT`] (asking whether to quit, and no
+/// more).
+static OPEN_ASKED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+const OPEN: u8 = 1;
+const OPEN_TO_QUIT: u8 = 2;
+
+/// Opens the menu at the next poll of the input, as its key does (from any thread).
+pub fn ask_open() {
+    OPEN_ASKED.store(OPEN, std::sync::atomic::Ordering::Release);
+}
+
+/// Opens the menu at the next poll of the input on its question whether to
+/// quit the game: yes quits as the menu's Quit row does, no closes the
+/// menu again (from any thread).
+pub fn ask_quit() {
+    OPEN_ASKED.store(OPEN_TO_QUIT, std::sync::atomic::Ordering::Release);
+}
+
 /// Whether the last press came from a pad (the new look shows its buttons).
 pub fn from_pad(pad: bool) {
     if let Some(s) = state().as_mut() {
@@ -257,8 +277,15 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
         return true;
     }
 
-    let pressed = held & !s.menu.held;
+    let mut pressed = held & !s.menu.held;
     s.menu.held = held;
+    // Asked to open: as the key's press, only when closed. A button still down
+    // from choosing the row was down before, so it presses nothing in the menu.
+    let asked = OPEN_ASKED.swap(0, std::sync::atomic::Ordering::AcqRel);
+    let quit_only = asked == OPEN_TO_QUIT && !s.menu.open;
+    if asked != 0 && !s.menu.open {
+        pressed |= TOGGLE;
+    }
     if pressed & FIRST_PERSON != 0
         && let Some(o) = s.opts.iter().position(|o| o.def.target == Target::FirstPerson)
     {
@@ -275,6 +302,10 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
             s.menu.open = true;
             super::set_menu_open(true);
             s.menu.swallow = false;
+            if quit_only {
+                s.menu.look.ask_quit = true;
+                s.menu.look.quit_only = true;
+            }
             show(s);
         }
         return true;
@@ -324,6 +355,7 @@ pub(super) fn close(s: &mut State) {
     s.menu.open = false;
     s.menu.look.choosing = None;
     s.menu.look.ask_quit = false;
+    s.menu.look.quit_only = false;
     s.menu.look.reset_everything = false;
     super::set_menu_open(false);
     s.menu.rebind = None;

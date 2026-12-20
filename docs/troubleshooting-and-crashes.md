@@ -88,9 +88,9 @@ Match the **`+0x...`** offset after `dll` to the table below:
 ### `+0x247af2d` — Crashes Immediately at Startup (`System Init, Frame 0`) After Changing Resolution
 - **Exact Cause:** A `resolution` away from the mode's native output size (`3840x2160` on High, `1920x1080` on Light) trips the UI render-target pool check at `+0x247af2d`. wooL patches the title's UI pool (`+0x247AD4A` / `+0x247AD45`) for the supported sizes (`2560x1440`, `1920x1080`, `1664x936`, `1280x720`, plus `3440x1440` and `5120x1440`), so this only happens with other, custom sizes.
 - **Fix:**
-  1. Use a supported size: `2560x1440` / `1440p`, `1920x1080` / `1080p`, `1664x936` / `936p`, or `1280x720` / `720p` on High, or delete `resolution = ...` from `wooL\data\7952987A\settings.ini` to go back to the mode's own size.
-  2. You can also keep the output size higher and lower **Upscaler mode** in the `F1` menu (`Quality` / `Balanced` / `Performance`) to reduce internal rendering load.
-  3. For **21:9 / 32:9 ultrawide**, use `resolution = 3440x1440` or `5120x1440`.
+  1. Update to a recent build that supports `2560x1440` / `1440p`, `1920x1080` / `1080p`, `1664x936` / `936p`, and `1280x720` / `720p` on Series X, or delete `resolution = ...` from `wooL\data\7952987A\settings.ini` to reset to console default.
+  2. You can also keep output resolution higher and lower **`Upscaler mode`** (`F1` → Upscaling) (`Quality` / `Balanced` / `Performance`) to reduce internal rendering load.
+  3. For **21:9 / 32:9 Ultrawide**, use `resolution = 3440x1440` or `5120x1440` (or [VI-Ultrawide](https://github.com/outcome/VI-Ultrawide)).
 
 ### `+0x2473e88` — Crashes Seconds After the First Frame, at a High Render Size
 - **Registers:** `rcx = 0x80000000`, `rax` above it (for example `0x975d0000`)
@@ -119,7 +119,7 @@ Match the **`+0x...`** offset after `dll` to the table below:
 - **Seen on:** 6 GB and 8 GB cards.
 - **Exact Cause:** The title's own streaming deadlock check. The game is paused for a scripted prestream while its stream pool is full, the queued requests stop moving, and the title breaks. The pool is full because its budget is far below what the title is sized for: just under 4000 MB on Light and just under 6000 MB on High.
 - **What helps (likely, not certain):**
-  1. On 6–8 GB cards play as **Light** (not High) and lower **Texture detail** in the `F1` menu to save VRAM.
+  1. On 6–8 GB cards use a Series S `.bat` (not Series X) and lower **Texture detail** (`F1` → Memory) to save VRAM.
   2. On 16 GB RAM PCs, give Windows a page file of 16 GB or more on an SSD.
 
 ### `+0x2215c35` or `+0x23cf683` — Freeze for 30 Seconds Followed by Crash
@@ -152,12 +152,13 @@ Match the **`+0x...`** offset after `dll` to the table below:
 - **Pipelines Compile Again on Every Launch (Same Version):**
   - (1) You are launching from a different folder than last time — `cache\` lives in the `wooL\` folder, so don't alternate between two extracts; (2) something deletes `cache\` (antivirus cleanup, extracting over the folder with "delete extra files"); (3) a new graphics driver starts a new cache folder, once; (4) going back to an earlier version in the launcher's **Versions** page may translate the shaders again, once. When moving folders, copy `cache\`, `data\`, `game-dir.txt`, `controls.ini` and `launcher.json`.
 - **Stuck in First-Person View After an Update:**
-  - It's a saved setting, not your save file: press **F3** to toggle it back, or set `first_person = off` in `data\7952987A\settings.ini` (**F1 → Controls → First-person view** also shows its state). An accidental F3 press is the usual cause.
+  - It's a saved setting, not your save file: press **F1** or **F3** (or click the right stick briefly) to toggle it back, or set `first_person = off` in `data\7952987A\settings.ini` (F1 → Controls → *First-person view* also shows its state). An accidental F3 press is the usual cause.
 - **Pixelated / Blocky Shadows (Worse Above 1080p):**
-  - Try in order: in-game RT Local Shadows on **Low**, playing as Light (its shadow setup differs), and F1 *Texture detail* at full. If the blocks appear only while pipelines are still compiling at launch and clear after a minute, that's pipeline warm-up, not settings. Still blocky afterwards? Send `zip-logs` — we need the first `refused`/`dropped` lines.
-  - **NVIDIA sun-shadow workaround (e.g. RTX 3080 Ti, both modes):** if coarse square shadow blocks persist on sunlit surfaces, set `directional_screen_space_shadow_quality = 0`, `rt_directional_shadows = low`, and `shadow_soft_shadows = low` in `data\7952987A\settings.ini`.
-- **Shader-Compile Hitches While Driving:**
-  - Try `set WOOL_PIPELINE_WAIT_MS=8`, keep your Windows pagefile on an SSD with room, and check pacing data in the `F2` panel.
+  - Try in order: **Ray-traced local shadows** on **Low** (`F1` → Experimental → Shadows), `series-s.cmd` (its shadow setup differs), and F1 → Memory → *Texture detail* at full. If the blocks appear only while pipelines are still compiling at launch and clear after a minute, that's pipeline warm-up, not settings. Still blocky afterwards? Attach `zip-logs` — we need the first `refused`/`dropped` lines.
+  - **NVIDIA sun-shadow workaround (e.g. RTX 3080 Ti, Series X & S):** if coarse square shadow blocks persist on sunlit surfaces, set `directional_screen_space_shadow_quality = 0`, `rt_directional_shadows = low`, and `shadow_soft_shadows = low` in `data\7952987A\settings.ini`.
+- **Stutter Every 5 Seconds / Progressive Slowdown & Audio Crackle Over Time:**
+  - **Update to v1.1.8+**, which removes the blocking 5-second GPU `settle()` hitch (`#464`), fixes the progressive host RAM leak (`#795`/`#826`), decouples XMA audio decoding from mixer stalls (`#515`), and adds `WOOL_AUDIO_LOCK=1` (`#860`).
+  - For shader-compile hitches while driving, launch with `WOOL_PIPELINE_WAIT_MS=8`, keep your Windows pagefile on an SSD with room, and check pacing data in the `F2` panel.
 
 ---
 
