@@ -232,14 +232,14 @@ fn show_medium_canvas(canvas: &canvas::Canvas) {
 }
 
 /// How long the card takes to open from the pill, and its steps (milliseconds from the press):
-/// the pill's figures fade, the glass grows across and then down, the card's figures come in and
-/// its rings fill.
+/// the pill's figures fade, the ground grows across and then down, the card's figures come in and
+/// its gauges fill.
 const OPEN_MS: f32 = 900.0;
 const PILL_GONE_MS: f32 = 110.0;
 const ACROSS: (f32, f32) = (0.0, 200.0);
 const DOWN: (f32, f32) = (120.0, 450.0);
 const FIGURES: (f32, f32) = (200.0, 400.0);
-const RINGS: (f32, f32) = (260.0, 900.0);
+const RINGS: (f32, f32) = (0.0, 450.0);
 /// The time between two pictures of the opening.
 const OPEN_STEP: Duration = Duration::from_millis(16);
 
@@ -259,37 +259,36 @@ fn expand(m: &Medium) {
     }
 }
 
-/// The opening `t` milliseconds in: the glass from the pill's size (its figures, `figures`,
-/// fading) to the card's (its figures coming in, the rings filling).
+/// The opening `t` milliseconds in: the ground from the pill's size (its figures, `figures`,
+/// fading) to the card's (its figures coming in, the gauges filling).
 fn opening(m: &Medium, figures: &canvas::Canvas, t: f32) -> canvas::Canvas {
-    let pill_room = small::ROOM * figures.k;
-    let (pw, ph) = (figures.w as f32 - 2.0 * pill_room, figures.h as f32 - 2.0 * pill_room);
+    let (fx, fy, pw, ph) = figures.panel;
     let k = medium::scale(m.height);
     let (uw, uh) = medium::units(m);
     let (cw, ch) = (uw * k, uh * k);
-    let room = medium::ROOM * k;
     let (right, bottom) = super::panels::sides();
     let ease = |t: f32| 1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3);
     let between = |t: f32, (a, b): (f32, f32)| ((t - a) / (b - a)).clamp(0.0, 1.0);
     let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
     let (across, down) = (ease(between(t, ACROSS)), ease(between(t, DOWN)));
     let (rw, rh) = (lerp(pw, cw, across), lerp(ph, ch, down));
-    let mut frame = canvas::Canvas::new((rw + 2.0 * room).ceil() as u32, (rh + 2.0 * room).ceil() as u32);
+    let room = medium::ROOM * k;
+    let mut frame = style::frame(rw, rh, room, m.height);
     frame.k = k;
-    let rect = (room, room, rw, rh);
-    style::glass(&mut frame, rect, lerp(ph / 2.0, medium::RADIUS * k, down), k);
-    // Where a box `w` by `h` sits in the glass: in the panels' corner.
-    let anchor = |w: f32, h: f32| (room + if right { rw - w } else { 0.0 }, room + if bottom { rh - h } else { 0.0 });
+    let rect = frame.panel;
+    style::ground(&mut frame, rect, lerp(ph / 2.0, medium::RADIUS * k, down), k, room);
+    // Where a box `w` by `h` sits on the ground: in the panels' corner.
+    let anchor = |w: f32, h: f32| (rect.0 + if right { rw - w } else { 0.0 }, rect.1 + if bottom { rh - h } else { 0.0 });
     let fade = 1.0 - t / PILL_GONE_MS;
     if fade > 0.0 {
         let (x, y) = anchor(pw, ph);
-        over(&mut frame, figures, (x - pill_room, y - pill_room), rect, fade);
+        over(&mut frame, figures, (x - fx, y - fy), rect, fade);
     }
     let shown = between(t, FIGURES);
     if shown > 0.0 {
         let card = medium::paint_contents(m, ease(between(t, RINGS)));
         let (x, y) = anchor(cw, ch);
-        over(&mut frame, &card, (x - room, y - room), rect, shown);
+        over(&mut frame, &card, (x - card.panel.0, y - card.panel.1), rect, shown);
     }
     frame
 }
@@ -393,7 +392,7 @@ mod tests {
         s.generation = (2, false);
         s.screen_fps = 116.0;
         assert_eq!((s.generating(), s.shown_fps()), (Some(true), 116.0));
-        assert_eq!(paint::mark(2, s.fps), "FG \u{d7}2 \u{b7} 58");
+        assert_eq!(paint::mark(2, s.fps), "\u{d7}2 \u{b7} 58");
         // On, in a menu: no dispatch to generate from, the screen shows the title's frames.
         s.fps = 60.0;
         s.screen_fps = 60.0;

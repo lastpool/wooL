@@ -12,11 +12,17 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.157"
 sha2 = "0.10.9"
 zlib-rs.workspace = true
+# The F1 menu's options and their texts, for the Game Settings page.
+wool-core.workspace = true
+wool-game.workspace = true
+# The release page's artwork is sealed (`src/art.rs`): only with `release-ui`.
+ring = { version = "0.17.14", optional = true }
 tao = "0.37.3"
 wry = "0.57.4"
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
+    "Win32_Graphics_Dxgi",
     "Win32_Networking_WinHttp",
     "Win32_System_Com",
     "Win32_System_Diagnostics_ToolHelp",
@@ -34,6 +40,11 @@ windows = { workspace = true, features = [
 # The update can be pointed at a test feed or repository (`WOOL_UPDATE_FEED`,
 # `WOOL_RELEASES_REPO`) in a release build too. Never in the one handed out.
 update-test = []
+# The page of the release package (`ui/release/`) in place of the one a
+# build from source shows (`ui/index.html`). Both talk to the same backend.
+# Its artwork is not in the source: it ships sealed beside the launcher
+# (`bin\ui-art.pak`), and without it the page from source shows.
+release-ui = ["dep:ring"]
 
 [lints]
 workspace = true

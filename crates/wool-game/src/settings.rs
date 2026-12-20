@@ -48,6 +48,9 @@ pub enum Target {
     FrameGeneration,
     /// What generates them (`wool_gpu::dlssfg`): 1 DLSS, 2 FSR.
     FrameGenerator,
+    /// NVIDIA's DLSS model, by NGX's preset number (`wool_gpu::dlss`
+    /// `ask_preset`): 11 K, 12 L, 13 M.
+    DlssPreset,
     /// The levels below the title's choice every streamed texture is asked
     /// for (`wool_gpu::cardmem` `ask_texture_drop`): 0 to 2.
     TextureDetail,
@@ -82,6 +85,7 @@ impl Target {
             Target::Reflex => Some("on"),
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
+            Target::DlssPreset => Some("K"),
             Target::TextureDetail => Some("full"),
             Target::NvapiCvv => Some("off"),
             Target::Language => Some("auto"),
@@ -103,6 +107,7 @@ impl Target {
             | Target::Exposure
             | Target::FrameGeneration
             | Target::FrameGenerator
+            | Target::DlssPreset
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson
@@ -213,7 +218,7 @@ const fn untested(
 /// title's graphics, advanced graphics and video parts: what the layer's
 /// presentation decides on this host (adapter and output, the other
 /// resolutions, refresh rate, the window, triple buffering) and the HDR
-/// fields (the layer's swap chain is not an HDR one).
+/// fields (HDR output is the layer's own switch, `WOOL_HDR`).
 pub const SETTINGS: &[Setting] = &[
     Setting {
         key: "language",
@@ -278,7 +283,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler",
         page: Page::Picture,
         label: "Upscaler",
-        about: "What upscales the picture: NVIDIA DLSS, AMD FSR (FSR 4 on the AMD cards that have it, else FSR 3.1) or DittoSR (its folder dittosr beside wool.exe, or WOOL_DITTOSR_PATH), in place of the title's own, which renders at two thirds of the output size (off).",
+        about: "What upscales the picture: NVIDIA DLSS, AMD FSR (FSR 4 on the AMD cards that have it, else FSR 3.1) or DittoSR (its folder dittosr beside wool.exe, or WOOL_DITTOSR_PATH), in place of the title's own, which renders at two thirds of the output size (off, shown as Game's own).",
         target: Target::Upscaler,
         choices: &[c("off", 0.0), c("dlss", 1.0), c("fsr", 2.0), c("dittosr", 3.0)],
         when: When::Reset,
@@ -300,6 +305,18 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Reset,
         env: Some("WOOL_UPSCALER_SCALE"),
+    },
+    Setting {
+        key: "dlss_preset",
+        page: Page::Picture,
+        label: "DLSS preset",
+        about: "NVIDIA's DLSS model: K (the default), or the newer L and M, which NVIDIA made for Ultra performance (L) and Performance (M); L takes more of the card's time. Used only while DLSS upscales.",
+        target: Target::DlssPreset,
+        // The presets NVIDIA's notes give the bundled DLSS (310.9) for super
+        // resolution: K (310.2), L and M (310.5).
+        choices: &[c("K", 11.0), c("L", 12.0), c("M", 13.0)],
+        when: When::Reset,
+        env: Some("WOOL_DLSS_PRESET"),
     },
     Setting {
         key: "upscaler_sharpening",
@@ -326,8 +343,8 @@ pub const SETTINGS: &[Setting] = &[
     Setting {
         key: "hud_placement",
         page: Page::Picture,
-        label: "HUD placement",
-        about: "Experimental radar placement on native ultrawide output.",
+        label: "Radar placement",
+        about: "Where the radar sits on an ultrawide picture: centred with the rest of the HUD, or at the screen's edge. Only at 3440x1440 or 5120x1440.",
         target: Target::HudPlacement,
         choices: &[c("centered", 0.0), c("screen edges", 1.0)],
         when: When::Now,
@@ -336,8 +353,8 @@ pub const SETTINGS: &[Setting] = &[
     Setting {
         key: "hud_scale",
         page: Page::Picture,
-        label: "HUD scale",
-        about: "Experimental radar size, anchored at the bottom left.",
+        label: "Radar size",
+        about: "The radar's size, anchored at the bottom left. Only at 3440x1440 or 5120x1440.",
         target: Target::HudScale,
         choices: &[c("50%", 0.5), c("75%", 0.75), c("100%", 1.0), c("125%", 1.25), c("150%", 1.5)],
         when: When::Now,
@@ -421,7 +438,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "first_person",
         page: Page::Picture,
         label: "First-person view",
-        about: "The view from the character's eyes, on foot and driving (the title has it, no control of its reaches it). F3 switches it too. Game build 1.0.2.1 only.",
+        about: "The view from the character's eyes, on foot and driving (the title has it, no control of its reaches it). F1, F3 or a short click of the right stick switch it too. Game build 1.0.2.1 only.",
         target: Target::FirstPerson,
         choices: SWITCH,
         when: When::Now,

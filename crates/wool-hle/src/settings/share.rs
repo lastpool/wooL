@@ -122,7 +122,7 @@ pub(super) fn snapshot(s: &State) -> Vec<Entry> {
 pub(super) fn render(entries: &[Entry]) -> String {
     let mut out = String::from(
         "; wooL settings export (F1 menu). Share this file and import it with\n\
-         ; F1 > Import settings (Picture tab; Display tab in the new look).\n\
+         ; F1 > General > Import settings.\n\
          ; Never in it: folders (pipeline cache), paths, DLLs, device names,\n\
          ; memory budgets. Unknown keys are ignored and invalid values skipped.\n\n",
     );
@@ -340,7 +340,7 @@ impl Outcome {
 /// mode (set at once, as Alt+Enter does) and not the panels' (read at their
 /// next painting).
 fn start_needs_restart(key: &str) -> bool {
-    key != "display_mode" && !key.starts_with("panel_")
+    !matches!(key, "display_mode" | "perf_overlay") && !key.starts_with("panel_")
 }
 
 /// Whether the Controls values to import wait for the next start: keyboard
@@ -897,6 +897,8 @@ mod tests {
     fn panels_and_the_display_mode_do_not_ask_for_a_restart() {
         assert!(!start_needs_restart("display_mode"));
         assert!(!start_needs_restart("panel_shown"));
+        assert!(!start_needs_restart("perf_overlay"));
+        assert!(start_needs_restart("record_priority"));
         assert!(!start_needs_restart("panel_anything"));
         assert!(start_needs_restart("advisor"));
     }

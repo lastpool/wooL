@@ -32,7 +32,7 @@ use wool_game::hooks::SettingsManager;
 use wool_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
 
 pub use menu::{
-    BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, TOGGLE, UP, from_pad, input,
+    ask_open, ask_quit, BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, TOGGLE, UP, from_pad, input,
     input_with_keys, is_open,
 };
 
@@ -84,7 +84,10 @@ impl Opt {
             When::Now | When::Reset if !live && self.def.target.in_block() => {
                 When::Start("no hook of the condition of the settings manager's update")
             }
-            When::Reset if matches!(self.def.target, Target::Upscaler | Target::UpscalerScale) && !wool_gpu::dlss::live() => {
+            When::Reset
+                if matches!(self.def.target, Target::Upscaler | Target::UpscalerScale | Target::DlssPreset)
+                    && !wool_gpu::dlss::live() =>
+            {
                 When::Start("neither DLSS nor FSR is there, or no hook of the title's frame reset")
             }
             w => w,
@@ -291,6 +294,19 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         }
         // The levels down, 0 to 2 (0 or 1 for a switch), or one of the
         // option's own values.
+        // NGX's preset by its letter (A to O, either case) or its number, as
+        // `wool_gpu::dlss` reads the variable; the menu offers K and M.
+        Target::DlssPreset => {
+            let t = text.trim();
+            match t.parse::<u32>() {
+                Ok(n) if (1..=15).contains(&n) => Some(f64::from(n)),
+                Ok(_) => None,
+                Err(_) => match t.to_ascii_uppercase().as_bytes() {
+                    [c @ b'A'..=b'O'] => Some(f64::from(c - b'A' + 1)),
+                    _ => None,
+                },
+            }
+        }
         Target::TextureDetail | Target::FirstPerson => match text.trim() {
             "0" => Some(0.0),
             "1" => Some(1.0),
@@ -342,6 +358,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::HudPlacement => wool_gpu::hud_layout::ask_placement(value.unwrap_or(0.0)),
         Target::HudScale => wool_gpu::hud_layout::ask_scale(value.unwrap_or(1.0)),
         Target::FrameGenerator => wool_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
+        Target::DlssPreset => wool_gpu::dlss::ask_preset(value.map(|v| v as u32)),
         Target::TextureDetail => wool_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::NvapiCvv => wool_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
@@ -361,6 +378,10 @@ fn ours(target: Target, value: Option<f64>) {
 fn display_choice(target: Target, text: &str) -> String {
     if target == Target::Language {
         return wool_core::i18n::language_name(text).unwrap_or(text).to_owned();
+    }
+    // The upscaler's `off` is the title's own upscaler, not none.
+    if target == Target::Upscaler && text == "off" {
+        return wool_core::i18n::text("menu.choice.games_own").to_owned();
     }
     let key = match text {
         "off" => Some("menu.choice.off"),
@@ -391,7 +412,7 @@ fn ours_status(target: Target) -> String {
     match target {
         Target::Reflex => wool_gpu::reflex::status(),
         Target::FrameGeneration => wool_gpu::dlssfg::status(),
-        Target::Upscaler | Target::UpscalerScale => wool_gpu::dlss::status(),
+        Target::Upscaler | Target::UpscalerScale | Target::DlssPreset => wool_gpu::dlss::status(),
         Target::Sharpening => wool_gpu::sharpen::status(),
         Target::Exposure => wool_gpu::planes::exposure_status(),
         Target::HudPlacement | Target::HudScale => String::new(),
@@ -816,6 +837,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Exposure
             | Target::FrameGeneration
             | Target::FrameGenerator
+            | Target::DlssPreset
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson
@@ -862,6 +884,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Exposure
             | Target::FrameGeneration
             | Target::FrameGenerator
+            | Target::DlssPreset
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson

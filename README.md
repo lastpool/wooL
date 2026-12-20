@@ -25,7 +25,7 @@ The programs are written to `target\release\`: `wool.exe` (the layer) and `wool-
 
 ## Tests
 
-The workspace has 1,099 unit tests. Run them all with:
+The workspace has 1,117 unit tests. Run them all with:
 
 ```powershell
 cargo test --workspace
@@ -35,14 +35,14 @@ Or one part at a time, for example `cargo test -p wool-gpu`:
 
 | Part | What it covers | Tests |
 |---|---|---|
-| `crates/wool-gpu` | Command streams and GPU memory, translated onto host D3D12 | 464 |
-| `crates/wool-hle` | The system API surface the title imports | 241 |
+| `crates/wool-gpu` | Command streams and GPU memory, translated onto host D3D12 | 465 |
+| `crates/wool-hle` | The system API surface the title imports | 252 |
 | `crates/wool-shader` | Shader containers to host shaders | 151 |
 | `crates/wool-game` | The title's containers, build identities and patches | 64 |
 | `crates/wool-formats` | Texture layouts, compressed textures, audio codecs | 61 |
 | `apps/wool` | Command-line front end: inspect, census, convert, run | 58 |
 | `crates/wool-core` | Paths, logging, and the guard that keeps game data out of the source tree | 23 |
-| `apps/wool-launcher` | The launcher window | 24 |
+| `apps/wool-launcher` | The launcher window | 30 |
 | `crates/wool-loader` | Runs the title's original x86-64 image inside the process | 10 |
 | `crates/wool-pipeline` | Offline conversion of user-supplied game data, with a content-addressed cache | 3 |
 

@@ -50,8 +50,12 @@ impl Paths {
         self.root.join("controls.ini")
     }
     /// The F1 menu's own file: `key = value` lines, read by `wool run`.
-    fn menu(&self) -> PathBuf {
+    pub(crate) fn menu(&self) -> PathBuf {
         self.root.join("data").join(TITLE_DATA).join("menu_style.ini")
+    }
+    /// The game's settings file, as the F1 menu writes it.
+    pub(crate) fn game_settings(&self) -> PathBuf {
+        self.root.join("data").join(TITLE_DATA).join("settings.ini")
     }
     fn settings(&self) -> PathBuf {
         self.root.join("launcher.json")

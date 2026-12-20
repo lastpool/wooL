@@ -14,8 +14,11 @@
 
 #![windows_subsystem = "windows"]
 
+#[cfg(feature = "release-ui")]
+mod art;
 mod detect;
 mod files;
+mod game;
 mod play;
 mod update;
 mod win;
@@ -40,6 +43,7 @@ use files::{Paths, Settings};
 
 /// The community's Discord, opened from About.
 const DISCORD: &str = "https://discord.gg/cNrZR9qhUx";
+const KOFI: &str = "https://ko-fi.com/lastpool";
 
 /// How often the pads are looked at.
 const PAD_EVERY: Duration = Duration::from_millis(1500);
@@ -179,6 +183,12 @@ impl App {
             "controls": controls,
             "root": self.paths.root.to_string_lossy(),
             "version": update::VERSION,
+            // When this version was put in place: its game program's time (the Versions page).
+            "installed": std::fs::metadata(self.paths.wool_exe())
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs()),
             "update": self.update_state(),
         })
     }
@@ -243,6 +253,9 @@ fn main() {
     // What an earlier update left: its download, and the installer.
     let _ = std::fs::remove_dir_all(update::work_dir());
     let paths = Paths::find();
+    // The release page's artwork, sealed beside the programs (none: the page from source).
+    #[cfg(feature = "release-ui")]
+    art::load(&paths.bin);
     let _ = std::fs::remove_file(paths.bin.join(update::INSTALLER));
     let mut settings = Settings::load(&paths);
     // A controls choice from before the F1 menu's file kept it, moved there once.
@@ -424,6 +437,12 @@ fn toast(webview: &WebView, key: &str) {
     let _ = webview.evaluate_script(&format!("window.wool&&wool.toast({})", json!(key)));
 }
 
+/// Hands the page the Game Settings page's options (`wool.game(...)`).
+fn send_game(app: &App, webview: &WebView) {
+    let table = game::table(&app.paths, &app.settings.lang);
+    let _ = webview.evaluate_script(&format!("window.wool&&wool.game&&wool.game({table})"));
+}
+
 /// Acts on a message from the page; true when the page's state changed.
 fn on_message(
     text: &str,
@@ -444,6 +463,27 @@ fn on_message(
         }
         "discord" => {
             win::open_url(DISCORD);
+            false
+        }
+        "kofi" => {
+            win::open_url(KOFI);
+            false
+        }
+        // The Game Settings page's options as the files hold them now.
+        "game" => {
+            send_game(app, webview);
+            false
+        }
+        // One of them changed: written where the F1 menu keeps it, never
+        // while the game runs (it writes these files too).
+        "gameSet" => {
+            let index = msg.get("index").and_then(Value::as_u64).unwrap_or(u64::MAX) as usize;
+            if app.running || update::running("wool.exe") {
+                toast(webview, "gameBusy");
+            } else if game::set(&app.paths, &arg("key"), index).is_err() {
+                toast(webview, "saveFailed");
+            }
+            send_game(app, webview);
             false
         }
         // A link in the update's notes: https only (`win::open_url`).
@@ -708,18 +748,55 @@ fn watch_pads(mut last: &'static str, proxy: EventLoopProxy<Ev>) {
 
 /// The page's files, built in.
 fn asset(request: &Request<Vec<u8>>) -> Response<Cow<'static, [u8]>> {
-    let found: Option<(&'static [u8], &str)> = match request.uri().path() {
-        "/" | "/index.html" => Some((include_bytes!("../ui/index.html"), "text/html; charset=utf-8")),
-        "/background.png" => Some((include_bytes!("../ui/background.png"), "image/png")),
-        "/WOOL.png" => Some((include_bytes!("../ui/WOOL.png"), "image/png")),
-        "/Man.webp" => Some((include_bytes!("../ui/Man.webp"), "image/webp")),
-        _ => None,
-    };
+    let found = page_file(request.uri().path());
     match found {
         Some((body, kind)) => Response::builder().header(CONTENT_TYPE, kind).body(Cow::Borrowed(body)),
         None => Response::builder().status(StatusCode::NOT_FOUND).body(Cow::Borrowed(&[][..])),
     }
     .expect("a response")
+}
+
+/// A file of the page a build from source shows.
+fn source_page_file(path: &str) -> Option<(&'static [u8], &'static str)> {
+    match path {
+        "/" | "/index.html" => Some((include_bytes!("../ui/index.html"), "text/html; charset=utf-8")),
+        "/background.png" => Some((include_bytes!("../ui/background.png"), "image/png")),
+        "/WOOL.png" => Some((include_bytes!("../ui/WOOL.png"), "image/png")),
+        "/Man.webp" => Some((include_bytes!("../ui/Man.webp"), "image/webp")),
+        _ => None,
+    }
+}
+
+#[cfg(not(feature = "release-ui"))]
+fn page_file(path: &str) -> Option<(&'static [u8], &'static str)> {
+    source_page_file(path)
+}
+
+/// A file of the page: with the `release-ui` feature and the release
+/// package's artwork beside the launcher (`art`), the release page, its
+/// fonts and its images; else the page a build from source shows.
+#[cfg(feature = "release-ui")]
+fn page_file(path: &str) -> Option<(&'static [u8], &'static str)> {
+    macro_rules! font {
+        ($name:literal) => {
+            include_bytes!(concat!("../ui/release/fonts/ibm-plex-sans-arabic/IBMPlexSansArabic-", $name, ".ttf"))
+        };
+    }
+    if !art::here() {
+        return source_page_file(path);
+    }
+    if let Some(image) = art::image(path) {
+        return Some(image);
+    }
+    match path {
+        "/" | "/index.html" => Some((include_bytes!("../ui/release/index.html"), "text/html; charset=utf-8")),
+        "/fonts/inter/InterVariable.woff2" => Some((include_bytes!("../ui/release/fonts/inter/InterVariable.woff2"), "font/woff2")),
+        "/fonts/ibm-plex-sans-arabic/IBMPlexSansArabic-Regular.ttf" => Some((font!("Regular"), "font/ttf")),
+        "/fonts/ibm-plex-sans-arabic/IBMPlexSansArabic-Medium.ttf" => Some((font!("Medium"), "font/ttf")),
+        "/fonts/ibm-plex-sans-arabic/IBMPlexSansArabic-SemiBold.ttf" => Some((font!("SemiBold"), "font/ttf")),
+        "/fonts/ibm-plex-sans-arabic/IBMPlexSansArabic-Bold.ttf" => Some((font!("Bold"), "font/ttf")),
+        _ => None,
+    }
 }
 
 /// The icons (Tabler, MIT) as `window.WOOL_ICONS`, name to SVG.

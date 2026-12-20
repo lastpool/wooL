@@ -40,13 +40,13 @@ pub(super) const STARTS: &[Start] = &[
     Start {
         key: "vehicle_auto_center",
         store: Store::Controls,
-        values: &[("1", "menu.choice.on"), ("auto", "menu.choice.auto"), ("0", "menu.choice.off")],
+        values: &[("0", "menu.choice.off"), ("auto", "menu.choice.auto"), ("1", "menu.choice.on")],
         first: Some("WOOL_VEHICLE_AUTO_CENTER"),
     },
     Start {
         key: "sensitivity",
         store: Store::Controls,
-        values: &[("1", "1"), ("0.25", "0.25"), ("0.5", "0.5"), ("0.75", "0.75"), ("1.25", "1.25"), ("1.5", "1.5"), ("2", "2"), ("3", "3")],
+        values: &[("0.25", "0.25"), ("0.5", "0.5"), ("0.75", "0.75"), ("1", "1"), ("1.25", "1.25"), ("1.5", "1.5"), ("2", "2"), ("3", "3")],
         first: Some("WOOL_MOUSE_SENS"),
     },
     Start { key: "invert_y", store: Store::Controls, values: OFF_ON, first: Some("WOOL_MOUSE_INVERT_Y") },
@@ -109,7 +109,7 @@ pub(super) const STARTS: &[Start] = &[
     Start {
         key: "panel_opacity",
         store: Store::Menu,
-        values: &[("50", "50%"), ("0", "0%"), ("25", "25%"), ("75", "75%"), ("100", "100%")],
+        values: &[("0", "0%"), ("25", "25%"), ("50", "50%"), ("75", "75%"), ("100", "100%")],
         first: Some("WOOL_PANEL_OPACITY"),
     },
     Start {
@@ -130,7 +130,16 @@ pub(super) const STARTS: &[Start] = &[
     Start {
         key: "stream_budget",
         store: Store::Menu,
-        values: &[("", "menu.value.default"), ("2000", "2000 MB"), ("3000", "3000 MB"), ("4000", "4000 MB"), ("5000", "5000 MB"), ("6000", "6000 MB")],
+        values: &[
+            ("", "menu.value.default"),
+            ("1500", "1500 MB"),
+            ("2000", "2000 MB"),
+            ("2500", "2500 MB"),
+            ("3000", "3000 MB"),
+            ("4000", "4000 MB"),
+            ("5000", "5000 MB"),
+            ("6000", "6000 MB"),
+        ],
         first: Some("--stream-budget"),
     },
     Start {
@@ -139,6 +148,9 @@ pub(super) const STARTS: &[Start] = &[
         values: &[("", "menu.value.default"), ("4096", "4096 MB"), ("6144", "6144 MB"), ("8192", "8192 MB"), ("10240", "10240 MB"), ("12288", "12288 MB")],
         first: Some("--card-budget"),
     },
+    // The title's list-recording threads at the highest priority (on by
+    // default since 0.1.2).
+    Start { key: "record_priority", store: Store::Menu, values: ON_OFF, first: Some("WOOL_RECORD_PRIORITY") },
     Start {
         key: "graphics_preset",
         store: Store::Menu,
@@ -165,9 +177,15 @@ pub(super) fn current(s: &State, i: usize) -> usize {
         return usize::from(performance_backup_available(s));
     }
     let o = &STARTS[i];
-    if o.key == "panel_shown" {
+    if matches!(o.key, "panel_shown" | "perf_overlay") {
         // (What shows now: F2 changes it too.)
         return wool_gpu::overlay::perf::size() as usize;
+    }
+    if fixed(i)
+        && let Some(at) = o.first.and_then(|var| std::env::var(var).ok()).and_then(|v| env_index(o, &v))
+    {
+        // What the environment fixes, not the menu's file.
+        return at;
     }
     let kept = match o.store {
         Store::Menu => menu::value(s, o.key),
@@ -209,10 +227,37 @@ fn set_controls(key: &str, value: &str) -> Result<std::path::PathBuf, String> {
     }
 }
 
-/// The value an option has when the file has none: the first, but for the panels' size, whose
-/// default (100 %) is in the middle so that smaller sizes come before it.
+/// The value of a start option a variable's text names: one of its values
+/// (any case), or for an off/on option the usual words for them.
+fn env_index(o: &Start, text: &str) -> Option<usize> {
+    let t = text.trim();
+    if let Some(at) = o.values.iter().position(|(v, _)| !v.is_empty() && v.eq_ignore_ascii_case(t)) {
+        return Some(at);
+    }
+    let off_on = o.values.len() == 2 && o.values.iter().all(|(v, _)| matches!(*v, "0" | "1"));
+    let word = match t.to_ascii_lowercase().as_str() {
+        "off" | "false" | "no" => "0",
+        "on" | "true" | "yes" => "1",
+        _ => return None,
+    };
+    off_on.then(|| o.values.iter().position(|(v, _)| *v == word)).flatten()
+}
+
+/// The value an option has when the file has none: the first, but for those whose values are in
+/// their natural order with the default among them.
 fn default_of(o: &Start) -> usize {
-    if o.key == "panel_scale" { o.values.iter().position(|(v, _)| *v == "100").unwrap_or(0) } else { 0 }
+    let default = match o.key {
+        "panel_scale" => "100",
+        "panel_opacity" => "50",
+        "sensitivity" | "vehicle_auto_center" => "1",
+        _ => return 0,
+    };
+    o.values.iter().position(|(v, _)| *v == default).unwrap_or(0)
+}
+
+/// The index of start option `i`'s default value.
+pub(super) fn default_index(i: usize) -> usize {
+    default_of(&STARTS[i])
 }
 
 /// Whether what goes first (the environment, the command line) fixes the option.
@@ -242,6 +287,10 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
         println!("settings       menu: panel_shown -> {}", name(o.values[to].1));
         return;
     }
+    if o.key == "perf_overlay" {
+        // At once, as F2 does, and kept for the next start.
+        wool_gpu::overlay::perf::set_size(wool_gpu::overlay::perf::Size::of(to as u32));
+    }
     match o.store {
         Store::Menu => menu::set_value(s, o.key, (to != default_of(o) && !value.is_empty()).then_some(value)),
         Store::Controls => {
@@ -259,6 +308,10 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
         // At once: the panels read it at their next painting.
         wool_gpu::overlay::panels::set(o.key, value);
         println!("settings       menu: {} -> {}", o.key, name(o.values[to].1));
+        return;
+    }
+    if o.key == "perf_overlay" {
+        println!("settings       menu: perf_overlay -> {} (now and at the next start)", name(o.values[to].1));
         return;
     }
     if o.key == "display_mode" {
@@ -519,6 +572,32 @@ mod tests {
         assert_eq!(after_again.as_deref(), Some("windowed"));
         assert_eq!(after_borderless, None);
         assert!(!file_borderless.contains("display_mode"), "{file_borderless:?}");
+    }
+
+    #[test]
+    fn values_in_their_natural_order_keep_their_defaults() {
+        let default = |key: &str| {
+            let i = start(key).expect(key);
+            STARTS[i].values[default_index(i)].0
+        };
+        assert_eq!(default("sensitivity"), "1");
+        assert_eq!(default("panel_opacity"), "50");
+        assert_eq!(default("panel_scale"), "100");
+        assert_eq!(default("vehicle_auto_center"), "1");
+        assert_eq!(default("record_priority"), "1");
+        assert_eq!(default("stream_budget"), "");
+    }
+
+    #[test]
+    fn a_variable_names_a_start_options_value() {
+        let rp = &STARTS[start("record_priority").unwrap()];
+        assert_eq!(env_index(rp, "0").map(|i| rp.values[i].0), Some("0"));
+        assert_eq!(env_index(rp, " OFF ").map(|i| rp.values[i].0), Some("0"));
+        assert_eq!(env_index(rp, "yes").map(|i| rp.values[i].0), Some("1"));
+        assert_eq!(env_index(rp, "ab"), None);
+        let prompts = &STARTS[start("prompts").unwrap()];
+        assert_eq!(env_index(prompts, "PlayStation").map(|i| prompts.values[i].0), Some("playstation"));
+        assert_eq!(env_index(prompts, "on"), None);
     }
 
     #[test]

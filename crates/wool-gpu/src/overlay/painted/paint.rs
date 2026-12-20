@@ -43,6 +43,6 @@ pub(super) fn generates(screen: f64, title: f64) -> bool {
 
 /// The mark beside the large rate with frame generation: its factor and the title's own rate.
 pub(super) fn mark(each: u32, title: f64) -> String {
-    format!("FG \u{d7}{each} \u{b7} {title:.0}")
+    format!("\u{d7}{each} \u{b7} {title:.0}")
 }
 
