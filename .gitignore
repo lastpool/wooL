@@ -1,3 +1,4 @@
 /target
 **/*.rs.bk
-
+# The release package's page stays on the build machine.
+/apps/wool-launcher/ui/release/

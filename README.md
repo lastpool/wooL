@@ -21,7 +21,7 @@ Requirements:
 cargo build --release
 ```
 
-The programs are written to `target\release\`: `wool.exe` (the layer) and `wool-launcher.exe` (the launcher). The launcher built from source has a plainer page than the one in the release, whose artwork is not part of the source; it has no Mods page yet, but the `mods` folder and `wool-mods.exe` work the same.
+The programs are written to `target\release\`: `wool.exe` (the layer) and `wool-launcher.exe` (the launcher). The launcher built from source has a plainer page than the one in the release, which is not part of the source; it has no Mods page yet, but the `mods` folder and `wool-mods.exe` work the same.
 
 ## Tests
 
@@ -109,7 +109,7 @@ In [`docs/`](docs/):
 
 wooL is licensed under the **GNU General Public License v3.0 or later** (`GPL-3.0-or-later`). See [LICENSE](LICENSE).
 
-Bundled third-party code keeps its own license, next to it in the tree: libopus (`third-party/opus-1.5.2/`), libdeflate (`third-party/libdeflate-1.27/`), D3D12 Memory Allocator (`crates/wool-gpu/d3d12ma/`), VI-Ultrawide (`crates/wool-ultrawide/`), NVIDIA Image Scaling (`crates/wool-gpu/src/nis/`), the fonts (`crates/wool-gpu/src/overlay/painted/`, `apps/wool-launcher/ui/release/fonts/`) and the Tabler icons (`apps/wool-launcher/ui/icons/LICENSE`).
+Bundled third-party code keeps its own license, next to it in the tree: libopus (`third-party/opus-1.5.2/`), libdeflate (`third-party/libdeflate-1.27/`), D3D12 Memory Allocator (`crates/wool-gpu/d3d12ma/`), VI-Ultrawide (`crates/wool-ultrawide/`), NVIDIA Image Scaling (`crates/wool-gpu/src/nis/`), the fonts (`crates/wool-gpu/src/overlay/painted/`) and the Tabler icons (`apps/wool-launcher/ui/icons/LICENSE`).
 
 ## Credits
 

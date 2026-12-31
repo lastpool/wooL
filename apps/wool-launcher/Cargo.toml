@@ -43,7 +43,8 @@ windows = { workspace = true, features = [
 update-test = []
 # The page of the release package (`ui/release/`) in place of the one a
 # build from source shows (`ui/index.html`). Both talk to the same backend.
-# Its artwork is not in the source: it ships sealed beside the launcher
+# Neither that page nor its artwork is in the source, so a build from source
+# leaves this off. The artwork ships sealed beside the launcher
 # (`bin\ui-art.pak`), and without it the page from source shows.
 release-ui = ["wool-core/sealed"]
 

@@ -806,7 +806,11 @@ mod tests {
     /// Every control the Keys page shows has a name in each language: the page's own, or this.
     #[test]
     fn every_control_has_a_name() {
-        let pages = [include_str!("../ui/index.html"), include_str!("../ui/release/index.html")];
+        let pages = [
+            include_str!("../ui/index.html"),
+            #[cfg(feature = "release-ui")]
+            include_str!("../ui/release/index.html"),
+        ];
         for c in wool_core::controls::CONTROLS.iter().filter(|c| c.row) {
             let key = format!("controls.bind.{}.label", c.key);
             assert!(wool_core::i18n::lookup(&key).is_some(), "{key}");
@@ -820,8 +824,10 @@ mod tests {
     #[test]
     fn the_restart_does_not_promise_a_save() {
         let said = |page: &'static str| page.split("rsEnding:'").skip(1).map(|t| t.split('\'').next().unwrap()).collect::<Vec<_>>();
-        let (page, release) = (said(include_str!("../ui/index.html")), said(include_str!("../ui/release/index.html")));
-        assert_eq!((page.len(), &page), (13, &release));
+        let page = said(include_str!("../ui/index.html"));
+        assert_eq!(page.len(), 13);
+        #[cfg(feature = "release-ui")]
+        assert_eq!(page, said(include_str!("../ui/release/index.html")));
         assert_eq!(page[..2], ["The game is closing.", "اللعبة تتسكّر الحين."]);
         for word in ["sav", "guard", "저장", "保存", "сохран", "speicher", "sauv", "zapis", "salv", "kayd", "儲存"] {
             assert!(!page.iter().any(|t| t.contains(word)), "{word}");
