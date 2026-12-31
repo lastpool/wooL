@@ -170,11 +170,13 @@ static VTABLE: Methods<8> = Methods([
 
 #[cfg(test)]
 mod tests {
-    use super::disk_free_result;
+    use super::{disk_free, disk_free_result};
 
     #[test]
     fn failed_disk_space_query_is_not_reported_as_unlimited() {
         assert_eq!(disk_free_result(0, u64::MAX), None);
         assert_eq!(disk_free_result(1, 4096), Some(4096));
+        assert!(disk_free(&std::env::temp_dir()).is_some_and(|free| free < u64::MAX));
+        assert_eq!(disk_free(std::path::Path::new(r"C:\no\such\folder\for\this\test")), None);
     }
 }

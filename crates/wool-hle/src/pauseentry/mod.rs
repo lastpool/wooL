@@ -1,8 +1,11 @@
 //! Two rows in the title's pause menu, under its Settings row: "wooL
 //! Settings", which opens the layer's settings menu (the one `F1` opens),
 //! and "Exit Game", which asks whether to quit and quits the way the title
-//! is ended at any quit (its saves and settings written). The title's Store
-//! row is hidden there too. Build 1.0.2.1 only, all in memory while the
+//! is ended at any quit (its saves and settings written). The title's own
+//! Store row opens the layer's page of the add-ons owned
+//! (`crate::settings::ask_addons`): the title's page asks its services first
+//! and stops at a connection error. `WOOL_PAUSE_STORE=title` leaves it the
+//! title's, `=0` hides it. Build 1.0.2.1 only, all in memory while the
 //! title runs: no file of the title's is read or changed for it.
 //! `WOOL_PAUSE_ENTRY=0` turns all of it off.
 //!
@@ -22,8 +25,8 @@
 //!   own array, count and capacity are put back before the grid is torn
 //!   down, so the teardown sees the grid as the title made it;
 //! - the text node's apply-text function: the clones' labels become ours,
-//!   and the Store row is hidden when its label is applied (the title shows
-//!   its rows again after the page attaches);
+//!   and the Store row, if it is to be hidden, is when its label is applied
+//!   (the title shows its rows again after the page attaches);
 //! - the image node's display update (a slot of the image class's table):
 //!   the clones' icons are drawn as our outlines ([`icons`]) with the UI
 //!   runtime's own vector shapes, white, and dark on the highlighted row;
@@ -39,7 +42,7 @@ mod icons;
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering};
 
 /// The build whose places these are (its blake3).
 const BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
@@ -98,6 +101,9 @@ const PAUSE_PAGE: u64 = 0xf513_ba6d_770f_1a11;
 const PAUSE_GRID: u64 = 0x10e9_604e_770f_1a11;
 const SETTINGS_ROW: u64 = 0xb662_fc4e_770f_1a11;
 const STORE_ROW: u64 = 0x5575_29ee_770f_1a11;
+/// The Store row's accept event ("to_store"), taken by the title's pause flow
+/// only, which would first turn the input off for its own page.
+const STORE_EVENT: u32 = 0x5f12_92f6;
 /// The accept behaviour among a row's components.
 const ACCEPT_BEHAVIOUR: u32 = 0xc427_433c;
 /// The trigger's flags of a press that runs an event.
@@ -190,6 +196,10 @@ static ORIGINAL_TRIGGER_FLOW: AtomicUsize = AtomicUsize::new(0);
 static STORE_ITEM: AtomicUsize = AtomicUsize::new(0);
 static STORE_TEXT: AtomicUsize = AtomicUsize::new(0);
 static STORE_HIDDEN: AtomicBool = AtomicBool::new(false);
+/// What the Store row does ([`Store`]).
+static STORE: AtomicU8 = AtomicU8::new(Store::Ours as u8);
+/// The open pause menu's Store row has the event expected, so that its press is ours.
+static STORE_TAKEN: AtomicBool = AtomicBool::new(false);
 /// The grid whose array was replaced, and the title's own array, count and capacity.
 static GRID: AtomicUsize = AtomicUsize::new(0);
 static GRID_ARRAY: AtomicUsize = AtomicUsize::new(0);
@@ -199,16 +209,44 @@ static GRID_CAPACITY: AtomicU32 = AtomicU32::new(0);
 static INSERTED: AtomicU32 = AtomicU32::new(0);
 static ICONS_DRAWN: AtomicU32 = AtomicU32::new(0);
 
-/// `WOOL_PAUSE_ENTRY`: on unless `0`, `off`, `false` or `no`.
-fn wanted(value: Option<&str>) -> (bool, bool) {
+/// The value of the switch `name`: on unless `0`, `off`, `false` or `no`.
+fn wanted(name: &str, value: Option<&str>) -> (bool, bool) {
     match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
         None | Some("") => (true, false),
         Some("0" | "off" | "false" | "no") => (false, true),
         Some("1" | "on" | "true" | "yes") => (true, true),
         Some(other) => {
-            tracing::warn!("WOOL_PAUSE_ENTRY={other}: not 0, off, false, no, 1, on, true or yes; the default (on) taken");
+            tracing::warn!("{name}={other}: not 0, off, false, no, 1, on, true or yes; the default (on) taken");
             (true, false)
         }
+    }
+}
+
+/// `WOOL_PAUSE_STORE`: what the title's Store row does.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+enum Store {
+    /// Hidden.
+    Hidden,
+    /// Opens the layer's page of the add-ons owned (the default).
+    Ours,
+    /// Opens the title's own page.
+    Title,
+}
+
+impl Store {
+    fn of(value: Option<&str>) -> Store {
+        if value.is_some_and(|v| v.trim().eq_ignore_ascii_case("title")) {
+            Store::Title
+        } else if wanted("WOOL_PAUSE_STORE", value).0 {
+            Store::Ours
+        } else {
+            Store::Hidden
+        }
+    }
+
+    fn is(self) -> bool {
+        STORE.load(Ordering::Acquire) == self as u8
     }
 }
 
@@ -219,13 +257,20 @@ fn wanted(value: Option<&str>) -> (bool, bool) {
 /// # Safety
 /// `base` is the mapped title image and no title thread runs yet.
 pub unsafe fn install(blake3_hex: &str, base: usize) {
-    let (on, from_env) = wanted(std::env::var("WOOL_PAUSE_ENTRY").ok().as_deref());
+    let (on, from_env) = wanted("WOOL_PAUSE_ENTRY", std::env::var("WOOL_PAUSE_ENTRY").ok().as_deref());
+    let store = Store::of(std::env::var("WOOL_PAUSE_STORE").ok().as_deref());
+    STORE.store(store as u8, Ordering::Release);
+    let store_said = match store {
+        Store::Hidden => "hidden",
+        Store::Ours => "opens the add-ons owned",
+        Store::Title => "left to the title",
+    };
     let said = match (on, from_env) {
         (true, false) => "on (the default; WOOL_PAUSE_ENTRY=0 turns it off)",
         (false, _) => "off (from the environment, WOOL_PAUSE_ENTRY)",
         (true, true) => "on (from the environment, WOOL_PAUSE_ENTRY)",
     };
-    tracing::info!("pause menu entry: the wooL Settings and Exit Game rows (and the Store row hidden): {said}");
+    tracing::info!("pause menu entry: the wooL Settings and Exit Game rows: {said}; the Store row {store_said} (WOOL_PAUSE_STORE)");
     if !on {
         return;
     }
@@ -480,7 +525,7 @@ unsafe extern "C" fn image_updated(node: usize, display: usize, dirty: usize) {
     }
 }
 
-/// A text node's text applied: ours read their labels; the Store row is hidden.
+/// A text node's text applied: ours read their labels; the Store row is hidden if it is to be.
 unsafe extern "C" fn text_applied(node: usize, display: usize, mut text: usize, dirty: u32) {
     if node != 0 {
         if let Some(row) = ROWS.iter().find(|r| node == r.text.load(Ordering::Acquire)) {
@@ -495,8 +540,9 @@ unsafe extern "C" fn text_applied(node: usize, display: usize, mut text: usize, 
     unsafe { original(node, display, text, dirty) }
 }
 
-/// A UI flow event triggered: ours open the layer's menu (or its question
-/// whether to quit) and are handled.
+/// A UI flow event triggered: ours open the layer's menu (its question
+/// whether to quit, or for the Store row its page of the add-ons owned) and
+/// are handled.
 unsafe extern "C" fn flow_triggered(event: *const u32, context: *const c_void, flags: u32) -> u32 {
     if !event.is_null() && flags & TRIGGER_PRESS != 0 {
         // SAFETY: the title passes its event's hash by pointer.
@@ -509,6 +555,11 @@ unsafe extern "C" fn flow_triggered(event: *const u32, context: *const c_void, f
         if hash == ROWS[1].event {
             tracing::info!("pause menu entry: Exit Game chosen, asking whether to quit");
             crate::settings::ask_quit();
+            return 1;
+        }
+        if hash == STORE_EVENT && STORE_TAKEN.load(Ordering::Acquire) {
+            tracing::info!("pause menu entry: Store chosen, opening the add-ons owned");
+            crate::settings::ask_addons();
             return 1;
         }
     }
@@ -616,6 +667,7 @@ fn forget_rows() {
     STORE_ITEM.store(0, Ordering::Release);
     STORE_TEXT.store(0, Ordering::Release);
     STORE_HIDDEN.store(false, Ordering::Relaxed);
+    STORE_TAKEN.store(false, Ordering::Release);
 }
 
 fn set_visible(node: usize, visible: bool) {
@@ -769,10 +821,16 @@ unsafe fn insert_rows(base: usize, page: usize) -> Result<&'static str, String> 
             already += 1;
         } else if id == Some(SETTINGS_ROW) {
             settings = Some((i, node));
-        } else if id == Some(STORE_ROW) {
+        } else if id == Some(STORE_ROW) && Store::Hidden.is() {
             let mut seen = 0;
             STORE_TEXT.store(find(base, node, VT_TEXT, 0, 8, &mut seen).unwrap_or(0), Ordering::Release);
             STORE_ITEM.store(node, Ordering::Release);
+        } else if id == Some(STORE_ROW) && Store::Ours.is() {
+            let event = accept_behaviour(base, node).and_then(|b| read_u32(b + COMPONENT_EVENT));
+            STORE_TAKEN.store(event == Some(STORE_EVENT), Ordering::Release);
+            if event != Some(STORE_EVENT) {
+                tracing::warn!("pause menu entry: the Store row's event is {event:x?}, not {STORE_EVENT:#x}: left to the title");
+            }
         }
     }
     if already == ROWS.len() {
@@ -844,7 +902,15 @@ unsafe fn insert_rows(base: usize, page: usize) -> Result<&'static str, String> 
             return Err(format!("the title refused the {} row", row.name()));
         }
     }
-    Ok(if STORE_ITEM.load(Ordering::Acquire) != 0 { ", the Store row hidden" } else { " (no Store row found)" })
+    Ok(if Store::Title.is() {
+        ", the Store row left to the title"
+    } else if STORE_TAKEN.load(Ordering::Acquire) {
+        ", the Store row to open the add-ons owned"
+    } else if STORE_ITEM.load(Ordering::Acquire) != 0 {
+        ", the Store row hidden"
+    } else {
+        " (no Store row found)"
+    })
 }
 
 #[cfg(test)]
@@ -853,13 +919,24 @@ mod tests {
 
     #[test]
     fn the_switch_is_on_unless_turned_off() {
-        assert_eq!(wanted(None), (true, false));
-        assert_eq!(wanted(Some(" ")), (true, false));
+        assert_eq!(wanted("X", None), (true, false));
+        assert_eq!(wanted("X", Some(" ")), (true, false));
         for off in ["0", "off", "FALSE", " no "] {
-            assert_eq!(wanted(Some(off)), (false, true), "{off}");
+            assert_eq!(wanted("X", Some(off)), (false, true), "{off}");
         }
-        assert_eq!(wanted(Some("1")), (true, true));
-        assert_eq!(wanted(Some("maybe")), (true, false));
+        assert_eq!(wanted("X", Some("1")), (true, true));
+        assert_eq!(wanted("X", Some("maybe")), (true, false));
+    }
+
+    #[test]
+    fn the_store_row_is_ours_the_titles_or_hidden() {
+        for ours in [None, Some(""), Some("1"), Some("on"), Some("maybe")] {
+            assert_eq!(Store::of(ours), Store::Ours, "{ours:?}");
+        }
+        assert_eq!(Store::of(Some(" Title ")), Store::Title);
+        for off in ["0", "off", "false", "no"] {
+            assert_eq!(Store::of(Some(off)), Store::Hidden, "{off}");
+        }
     }
 
     #[test]
@@ -867,6 +944,7 @@ mod tests {
         let ids: Vec<u64> = ROWS.iter().map(Row::id).collect();
         assert_ne!(ids[0], ids[1]);
         assert_ne!(ROWS[0].event, ROWS[1].event);
+        assert!(ROWS.iter().all(|r| r.event != STORE_EVENT));
         for id in &ids {
             assert_eq!(*id as u32, PAUSE_APP);
             assert!(![SETTINGS_ROW, STORE_ROW, PAUSE_GRID, PAUSE_PAGE].contains(id));

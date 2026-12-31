@@ -10,20 +10,17 @@
 //! it passes is the constant 0, 0, 1, 1) whatever its size, and the
 //! console's display lays them over each other.
 //!
-//! Here the window's back buffer is the screen: every plane is drawn over
-//! all of it, stretched if it is of another size, the base plane as it is
-//! and each other one, in the order the title gives them, blended over what
-//! is there by its alpha. The blend takes the plane's colours as already
-//! weighted by its alpha (one, one minus alpha): that is what blending
-//! interface elements into a cleared target leaves in it.
+//! The window's back buffer has the first plane's resolution. Later planes
+//! are sampled over the full buffer and blended in the order the title
+//! gives them, so a 4K interface scales to a 1080p scene. The interface is
+//! premultiplied by its alpha when drawn into its cleared target, so the
+//! composition uses blend factors one and one minus source alpha.
 //!
-//! The base is the first plane, except under an HDR output mode with two
-//! planes: there `frame_end` gives the interface first (sRGB, 8 bits) and
-//! the scene second (HDR10 colour space, 10 bits), and the scene is the
-//! base, the interface blended over it (`queue::base_plane`).
-//!
-//! Not read in the title: the blend its own one-plane path uses for the
-//! same picture.
+//! Where the title presents one plane it lays the interface over its
+//! picture itself: by the same factors on an SDR output (its shaders
+//! 0602c2384acbb3b2 and a78d088fa55aa495), in light on an HDR10 one, before
+//! the picture is encoded for the display (88f437208de70cbf and
+//! 6cf64d35bc433830). [`in_light`] says where the layer does as that.
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -34,9 +31,9 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 
 const SOURCE: &str = r#"
 Texture2D<float4> plane : register(t0);
+Texture2D<float4> scene : register(t1);
 SamplerState stretch : register(s0);
 cbuffer Params : register(b0) {
-    float exposure_mul;
     float paper_white_nits;
     uint flags;
 };
@@ -50,79 +47,184 @@ Corner corner(uint i : SV_VertexID) {
     c.at = float4(c.uv.x * 2.0 - 1.0, 1.0 - c.uv.y * 2.0, 0.0, 1.0);
     return c;
 }
-float3 pq_to_linear(float3 pq) {
-    float3 p = pow(max(pq, 0.0), 1.0 / 78.84375);
-    float3 num = max(p - 0.8359375, 0.0);
-    float3 den = max(18.8515625 - 18.6875 * p, 1e-6);
-    return pow(num / den, 1.0 / 0.1593017578125) * 10000.0;
-}
 float3 linear_to_pq(float3 nits) {
     float3 y = saturate(nits / 10000.0);
     float3 p = pow(y, 0.1593017578125);
     return pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 78.84375);
 }
+float3 pq_to_linear(float3 code) {
+    float3 p = pow(saturate(code), 1.0 / 78.84375);
+    return 10000.0 * pow(max(p - 0.8359375, 0.0) / (18.8515625 - 18.6875 * p), 1.0 / 0.1593017578125);
+}
+float3 to_2020(float3 lin709) {
+    return float3(
+        0.6274039 * lin709.r + 0.3292830 * lin709.g + 0.0433131 * lin709.b,
+        0.0690973 * lin709.r + 0.9195404 * lin709.g + 0.0113623 * lin709.b,
+        0.0163914 * lin709.r + 0.0880133 * lin709.g + 0.8955953 * lin709.b
+    );
+}
 float4 texel(Corner c) : SV_Target {
     float4 col = plane.Sample(stretch, c.uv);
-    // flags & 2: SDR UI plane over HDR10 PQ back buffer
+    // flags & 2: SDR UI plane over HDR10 PQ back buffer (un-premultiply before sRGB->PQ, then re-premultiply)
     if ((flags & 2u) != 0u) {
-        float3 lin709 = pow(saturate(col.rgb), 2.2);
-        float3 lin2020 = float3(
-            0.6274039 * lin709.r + 0.3292830 * lin709.g + 0.0433131 * lin709.b,
-            0.0690973 * lin709.r + 0.9195404 * lin709.g + 0.0113623 * lin709.b,
-            0.0163914 * lin709.r + 0.0880133 * lin709.g + 0.8955953 * lin709.b
-        );
-        col.rgb = linear_to_pq(lin2020 * paper_white_nits);
-        return col;
-    }
-    if (exposure_mul != 1.0) {
-        if ((flags & 1u) != 0u) {
-            col.rgb = linear_to_pq(pq_to_linear(col.rgb) * exposure_mul);
-        } else {
-            float3 lin = pow(max(col.rgb, 0.0), 2.2) * exposure_mul;
-            col.rgb = pow(saturate(lin), 1.0 / 2.2);
-        }
+        float alpha = saturate(col.a);
+        float3 straight = col.rgb / max(alpha, 1e-4);
+        col.rgb = linear_to_pq(to_2020(pow(saturate(straight), 2.2)) * paper_white_nits) * alpha;
+        col.a = alpha;
     }
     return col;
 }
+// The interface's light, and what part of the scene's comes through it: as
+// the title's shader 6cf64d35bc433830 has them (the colour stays multiplied
+// by its alpha, and what it covers is the alpha to the power 0.65).
+float4 plane_light(float4 col) {
+    return float4(to_2020(pow(saturate(col.rgb), 2.2)) * paper_white_nits, 1.0 - pow(saturate(col.a), 0.65));
+}
+float3 scene_light(Corner c) {
+    return pq_to_linear(scene.Load(int3(c.at.xy, 0)).rgb);
+}
+// Over a target that holds the scene: left as it is where the plane is empty.
+float4 over_scene(Corner c) : SV_Target {
+    float4 col = plane.Sample(stretch, c.uv);
+    if (!any(col)) discard;
+    float4 ui = plane_light(col);
+    return float4(linear_to_pq(ui.rgb + ui.a * scene_light(c)), 1.0);
+}
+// (The picture's exposure, by the blend: `expose`.)
+float4 one_colour(Corner c) : SV_Target {
+    return float4(paper_white_nits.xxx, 1.0);
+}
+// How much of `over_scene`'s pixel is the interface's, for one who takes the
+// two apart by the display's codes, shown = interface + (1 - cover) * scene:
+// as much as does not follow the scene when that changes, more where the
+// interface would be left with less than nothing. Rounded up to the target's
+// steps: no pixel with an interface on it is told to have none.
+float4 cover_of_scene(Corner c) : SV_Target {
+    float4 col = plane.Sample(stretch, c.uv);
+    if (!any(col)) discard;
+    float4 ui = plane_light(col);
+    float3 now = scene_light(c);
+    float3 more = max(now, 0.5);
+    float3 less = more * 0.5;
+    float3 follows = (linear_to_pq(ui.rgb + ui.a * more) - linear_to_pq(ui.rgb + ui.a * less))
+        / (linear_to_pq(more) - linear_to_pq(less));
+    float3 most = linear_to_pq(ui.rgb + ui.a * now) / linear_to_pq(now);
+    float3 through = min(follows, most);
+    float cover = 1.0 - saturate(min(through.r, min(through.g, through.b)));
+    return max(ceil(cover * 255.0), 1.0) / 255.0;
+}
 "#;
 
-/// Live exposure offset in EV (`WOOL_EXPOSURE`, -2.0 to +2.0, 0.0 = off), stored as f32 bits.
-static EXPOSURE_EV: AtomicU32 = AtomicU32::new(0);
+/// The player's exposure offset in EV (`WOOL_EXPOSURE` or the settings; 0:
+/// none), an f32's bits.
+static EXPOSURE_EV: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
-/// Sets the live exposure offset in EV (clamped to `-2.0..=2.0`, 0.0 = off).
+/// Asks for an exposure offset of `ev` (-2 to 2, 0 none), from any thread:
+/// taken at the next present on an SDR output ([`expose`]). On an HDR10 one
+/// the title's own tone mapping takes it (`crate::tonemap`, which runs there
+/// alone), before the picture is encoded.
 pub fn ask_exposure(ev: f64) {
-    let clamped = if ev.is_finite() { (ev as f32).clamp(-2.0, 2.0) } else { 0.0 };
-    EXPOSURE_EV.store(clamped.to_bits(), Ordering::Relaxed);
+    let ev = if ev.is_finite() { (ev as f32).clamp(-2.0, 2.0) } else { 0.0 };
+    EXPOSURE_EV.store(ev.to_bits(), Ordering::Relaxed);
+    crate::tonemap::ask(crate::tonemap::Field::Exposure as u8, (ev != 0.0).then(|| f64::from(ev.exp2())));
 }
 
-/// Current exposure offset in EV.
-pub fn exposure_ev() -> f32 {
+fn exposure_ev() -> f32 {
     f32::from_bits(EXPOSURE_EV.load(Ordering::Relaxed))
 }
 
-/// Whether a non-zero exposure offset is currently active.
+/// Whether the picture of an SDR output is to be made brighter or darker
+/// ([`expose`]).
 pub(crate) fn exposure_active() -> bool {
-    exposure_ev().abs() > 1e-4
+    exposure_ev() != 0.0 && !crate::hdr::hdr_active()
 }
 
-/// Status string for the F1 settings menu.
+/// For the settings menu: the offset in force, empty with none.
 pub fn exposure_status() -> String {
-    let ev = exposure_ev();
-    if ev.abs() <= 1e-4 {
-        String::new()
-    } else {
-        let sign_ev = format!("{ev:+.2}");
-        let mul = format!("{:.2}", ev.exp2());
-        wool_core::i18n::format("status.exposure_active", &[&sign_ev, &mul])
+    match exposure_ev() {
+        0.0 => String::new(),
+        ev => wool_core::i18n::format("status.exposure_active", &[&format!("{ev:+.2}"), &format!("{:.2}", ev.exp2())]),
     }
 }
 
-/// Views of planes, in a heap of ours used as a ring: a view lasts until
-/// its list has run, and a present records one for each plane it draws.
-const VIEWS: u32 = 64;
+/// What an offset of `ev` makes of a display value: with a display's curve of
+/// 2.2, light times 2^ev is the value times this (at most 1.88).
+fn exposure_gain(ev: f32) -> f32 {
+    (ev / 2.2).exp2()
+}
+
+/// Makes all of `back`, a render target of `size` and `format` with an SDR
+/// picture in it, brighter or darker by the player's offset, by the blend
+/// alone: the picture is read by no shader. As [`record`] leaves the list.
+pub(crate) fn expose(host: &crate::host::Host, list: &ID3D12GraphicsCommandList, back: &ID3D12Resource, size: [u32; 2], format: DXGI_FORMAT) {
+    if !exposure_active() {
+        return;
+    }
+    let Some(pass) = pass(&host.device) else { return };
+    let gain = exposure_gain(exposure_ev());
+    // Darker: the target times the colour. Brighter: the target and, over it,
+    // the target times what the gain has above 1.
+    let (laid, colour) = if gain < 1.0 { (Laid::Times, gain) } else { (Laid::AndTimes, gain - 1.0) };
+    let target = host.rtv(0, Some(back), None);
+    draw(pass, &host.device, list, target, size, format, laid, None, None, [colour.to_bits(), 0]);
+}
+
+/// A view that reads its texture's alpha in all four channels.
+const ALPHA_ALONE: u32 = 3 | 3 << 3 | 3 << 6 | 3 << 9 | 1 << 12;
+
+/// Draws whose views a heap of ours holds, used as a ring: they last until
+/// their list has run, and a present records one draw for each plane.
+const DRAWS: u32 = 64;
+/// The views of a draw: the plane, and the scene it is laid over in light.
+const VIEWS: u32 = 2;
+
+/// How a plane goes into its target.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Laid {
+    /// In place of what the target holds.
+    Alone,
+    /// Blended over it as the display's codes are.
+    Blended,
+    /// Computed from it, in light ([`in_light`]).
+    InLight,
+    /// Not a plane: what the target holds times one colour ([`expose`]).
+    Times,
+    /// The same, added to what the target holds.
+    AndTimes,
+}
+
+/// `WOOL_HDR_UI_LIGHT` (unset: at a 4K output; 1: at every one; 0: at none):
+/// the title's interface is laid over an HDR10 picture of `size` in light,
+/// its white as bright as `crate::hdr::interface_white` says, which is how
+/// the title shows it where it has no plane of its own: at 4K without
+/// `WOOL_UI_PLANE_4K`. Else its colours are blended as the codes they are
+/// encoded in for the display, white at `crate::hdr::paper_white`: that is
+/// not how light mixes, and darkens the scene under a translucent panel far
+/// more than the title means to.
+///
+/// (One difference is left: from nine tenths of the display's peak on the
+/// title dims what it shows a little, there the interface and the scene
+/// together, here the scene alone.)
+pub(crate) fn in_light(size: [u32; 2]) -> bool {
+    static ASKED: OnceLock<Option<bool>> = OnceLock::new();
+    crate::hdr::hdr_active()
+        && light_at(size, *ASKED.get_or_init(|| light_asked(std::env::var("WOOL_HDR_UI_LIGHT").ok().as_deref())))
+}
+
+fn light_at(size: [u32; 2], asked: Option<bool>) -> bool {
+    asked.unwrap_or(size == [3840, 2160])
+}
+
+fn light_asked(value: Option<&str>) -> Option<bool> {
+    match value?.trim().to_ascii_lowercase().as_str() {
+        "1" | "on" | "true" | "yes" => Some(true),
+        "0" | "off" | "false" | "no" => Some(false),
+        _ => None,
+    }
+}
 
 /// What the planes are drawn with: the heap of their views, the root
-/// signature, and a pipeline for each back buffer format, blending or not
+/// signature, and a pipeline for each back buffer format and way to lay one
 /// (`None`: the host refused).
 struct Pass {
     views: ID3D12DescriptorHeap,
@@ -131,7 +233,7 @@ struct Pass {
     step: u32,
     next: AtomicU32,
     root: ID3D12RootSignature,
-    made: Mutex<Vec<(i32, bool, Option<ID3D12PipelineState>)>>,
+    made: Mutex<Vec<(i32, Laid, Option<ID3D12PipelineState>)>>,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -156,7 +258,7 @@ impl Pass {
         let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
         let range = D3D12_DESCRIPTOR_RANGE {
             RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
-            NumDescriptors: 1,
+            NumDescriptors: VIEWS,
             BaseShaderRegister: 0,
             RegisterSpace: 0,
             OffsetInDescriptorsFromTableStart: D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND,
@@ -175,7 +277,7 @@ impl Pass {
                     Constants: D3D12_ROOT_CONSTANTS {
                         ShaderRegister: 0,
                         RegisterSpace: 0,
-                        Num32BitValues: 3,
+                        Num32BitValues: 2,
                     },
                 },
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
@@ -211,10 +313,11 @@ impl Pass {
             let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
             let views: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: kind,
-                NumDescriptors: VIEWS,
+                NumDescriptors: DRAWS * VIEWS,
                 Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                 NodeMask: 0,
             })?;
+            crate::hostmem::descriptor_heap(device, &views);
             Ok(Pass {
                 cpu: views.GetCPUDescriptorHandleForHeapStart().ptr,
                 gpu: views.GetGPUDescriptorHandleForHeapStart().ptr,
@@ -227,34 +330,45 @@ impl Pass {
         }
     }
 
-    /// The pipeline that draws into a target of `format`, blending over it
-    /// (`blend`) or not.
-    fn pipeline(&self, device: &ID3D12Device, format: DXGI_FORMAT, blend: bool) -> Option<ID3D12PipelineState> {
+    /// The pipeline that draws a plane, `laid` so, into a target of `format`.
+    fn pipeline(&self, device: &ID3D12Device, format: DXGI_FORMAT, laid: Laid) -> Option<ID3D12PipelineState> {
         let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, _, pipeline)) = made.iter().find(|m| (m.0, m.1) == (format.0, blend)) {
+        if let Some((_, _, pipeline)) = made.iter().find(|m| (m.0, m.1) == (format.0, laid)) {
             return pipeline.clone();
         }
-        let pipeline = match self.make(device, format, blend) {
+        let pipeline = match self.make(device, format, laid) {
             Ok(pipeline) => Some(pipeline),
             Err(e) => {
-                tracing::warn!(error = %e, format = format.0, blend, "present planes: no pipeline to draw one, it is not shown");
+                let (blend, light) = (laid == Laid::Blended, laid == Laid::InLight);
+                tracing::warn!(error = %e, format = format.0, blend, light, "present planes: no pipeline to draw one, it is not shown");
                 None
             }
         };
-        made.push((format.0, blend, pipeline.clone()));
+        made.push((format.0, laid, pipeline.clone()));
         pipeline
     }
 
-    fn make(&self, device: &ID3D12Device, format: DXGI_FORMAT, blend: bool) -> windows::core::Result<ID3D12PipelineState> {
+    fn make(&self, device: &ID3D12Device, format: DXGI_FORMAT, laid: Laid) -> windows::core::Result<ID3D12PipelineState> {
         use windows::core::s;
         let vs = crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1"))?;
-        let ps = crate::host::compile(SOURCE, s!("texel"), s!("ps_5_1"))?;
+        let ps = match (laid, format) {
+            (Laid::InLight, DXGI_FORMAT_R8_UNORM) => s!("cover_of_scene"),
+            (Laid::InLight, _) => s!("over_scene"),
+            (Laid::Times | Laid::AndTimes, _) => s!("one_colour"),
+            _ => s!("texel"),
+        };
+        let ps = crate::host::compile(SOURCE, ps, s!("ps_5_1"))?;
         let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() };
         let mut blending = D3D12_BLEND_DESC::default();
+        let (of_ours, of_its) = match laid {
+            Laid::Times => (D3D12_BLEND_ZERO, D3D12_BLEND_SRC_COLOR),
+            Laid::AndTimes => (D3D12_BLEND_DEST_COLOR, D3D12_BLEND_ONE),
+            _ => (D3D12_BLEND_ONE, D3D12_BLEND_INV_SRC_ALPHA),
+        };
         blending.RenderTarget[0] = D3D12_RENDER_TARGET_BLEND_DESC {
-            BlendEnable: blend.into(),
-            SrcBlend: D3D12_BLEND_ONE,
-            DestBlend: D3D12_BLEND_INV_SRC_ALPHA,
+            BlendEnable: matches!(laid, Laid::Blended | Laid::Times | Laid::AndTimes).into(),
+            SrcBlend: of_ours,
+            DestBlend: of_its,
             BlendOp: D3D12_BLEND_OP_ADD,
             SrcBlendAlpha: D3D12_BLEND_ONE,
             DestBlendAlpha: D3D12_BLEND_INV_SRC_ALPHA,
@@ -296,49 +410,15 @@ impl Pass {
 /// what `back` holds (`blend`) or in place of it. The draw sets the list's
 /// descriptor heap, root signature, pipeline, target, viewport, scissor
 /// and topology and puts none of them back. False if nothing was drawn.
-/// Computes an aspect-preserving viewport inside `buf` (`[buf_w, buf_h]`) for a window
-/// client size `win` (`[win_w, win_h]`) so DWM's stretch onto 16:10 (`1920x1200`),
-/// 21:9 (`3440x1440`), or 32:9 (`5120x1440`) monitors produces unstretched square pixels
-/// with black letterbox/pillarbox bars (Issue #22). Returns `None` when the aspect ratio
-/// already matches within 1% (all 16:9 monitors) or when `WOOL_STRETCH=1` is set.
-fn aspect_viewport_for(buf: [u32; 2], win: [u32; 2]) -> Option<D3D12_VIEWPORT> {
-    if buf[0] == 0 || buf[1] == 0 || win[0] == 0 || win[1] == 0 {
-        return None;
-    }
-    let buf_ar = buf[0] as f32 / buf[1] as f32;
-    let win_ar = win[0] as f32 / win[1] as f32;
-    if (win_ar - buf_ar).abs() / buf_ar < 0.01 {
-        return None;
-    }
-    let (bw, bh) = (buf[0] as f32, buf[1] as f32);
-    let (x, y, w, h) = if win_ar < buf_ar {
-        // Taller monitor (e.g. 1920x1200 16:10): letterbox top & bottom.
-        let h = bh * (win_ar / buf_ar);
-        (0.0, (bh - h) * 0.5, bw, h)
-    } else {
-        // Wider monitor (e.g. 3440x1440 21:9, 5120x1440 32:9): pillarbox left & right.
-        let w = bw * (buf_ar / win_ar);
-        ((bw - w) * 0.5, 0.0, w, bh)
-    };
-    Some(D3D12_VIEWPORT {
-        TopLeftX: x,
-        TopLeftY: y,
-        Width: w,
-        Height: h,
-        MinDepth: 0.0,
-        MaxDepth: 1.0,
-    })
-}
-
-pub(crate) fn aspect_viewport(buf: [u32; 2]) -> Option<D3D12_VIEWPORT> {
-    static STRETCH: OnceLock<bool> = OnceLock::new();
-    if *STRETCH.get_or_init(|| std::env::var("WOOL_STRETCH").is_ok_and(|v| v.trim() == "1")) {
-        return None;
-    }
-    let win = crate::host::shown_client_size()?;
-    aspect_viewport_for(buf, win)
-}
-
+///
+/// `scene`, readable by pixel shaders too, is the picture of `size` that
+/// `plane` alone is laid over: where that is done [`in_light`], it is
+/// computed from it, and the rest of `back`, which holds the same picture,
+/// stays as it is.
+///
+/// Into a target of one channel goes how much of what is under it the plane
+/// covers (`crate::dlssfg`, for Streamline): its alpha, or what comes to the
+/// same in light.
 pub(crate) fn record(
     host: &crate::host::Host,
     list: &ID3D12GraphicsCommandList,
@@ -348,65 +428,77 @@ pub(crate) fn record(
     plane: &ID3D12Resource,
     viewed: DXGI_FORMAT,
     blend: bool,
+    scene: Option<&ID3D12Resource>,
 ) -> bool {
     let Some(pass) = pass(&host.device) else { return false };
-    let Some(pipeline) = pass.pipeline(&host.device, format, blend) else { return false };
-    let slot = pass.next.fetch_add(1, Ordering::Relaxed) % VIEWS;
-    let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
-        Format: viewed,
-        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
-        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-            Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
-        },
+    let scene = scene.filter(|_| blend && in_light(size));
+    let laid = match (blend, scene) {
+        (false, _) => Laid::Alone,
+        (true, None) => Laid::Blended,
+        (true, Some(_)) => Laid::InLight,
     };
-    let cpu = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + (slot * pass.step) as usize };
-    let gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) };
+    // (An alpha is no colour to be encoded for the display.)
+    let hdr = crate::hdr::hdr_active() && format != DXGI_FORMAT_R8_UNORM;
+    let flags: u32 = if hdr && blend { 2 } else if hdr { 1 } else { 0 };
+    let white = if laid == Laid::InLight { crate::hdr::interface_white() } else { crate::hdr::paper_white() };
     let target = host.rtv(0, Some(back), None);
+    draw(pass, &host.device, list, target, size, format, laid, Some((plane, viewed)), scene, [white.to_bits(), flags])
+}
+
+/// [`record`]'s draw, `laid` so into the view `target` with the shader's
+/// `constants`.
+fn draw(
+    pass: &Pass,
+    device: &ID3D12Device,
+    list: &ID3D12GraphicsCommandList,
+    target: D3D12_CPU_DESCRIPTOR_HANDLE,
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+    laid: Laid,
+    plane: Option<(&ID3D12Resource, DXGI_FORMAT)>,
+    scene: Option<&ID3D12Resource>,
+    constants: [u32; 2],
+) -> bool {
+    let Some(pipeline) = pass.pipeline(device, format, laid) else { return false };
+    let slot = pass.next.fetch_add(1, Ordering::Relaxed) % DRAWS * VIEWS;
+    let alpha = format == DXGI_FORMAT_R8_UNORM;
+    let mapping = if alpha && scene.is_none() { ALPHA_ALONE } else { D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING };
+    // (Without a scene its view, read by no shader then, is the plane's too:
+    // every view of a table is to be one.)
+    // (Without a plane, none is read: null views.)
+    let (plane, viewed) = plane.map_or((None, DXGI_FORMAT_R8G8B8A8_UNORM), |(plane, viewed)| (Some(plane), viewed));
+    let views = [(plane, viewed), scene.map_or((plane, viewed), |scene| (Some(scene), DXGI_FORMAT_R10G10B10A2_UNORM))];
+    let gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) };
     // SAFETY: an open list; a slot of our heap; live resources and objects
     // (the pass's own live as long as the process).
     unsafe {
-        host.device.CreateShaderResourceView(plane, Some(&view), cpu);
-        crate::shows::wrote(cpu, Some(plane), "as a pass's view of a plane");
+        for (i, (texture, format)) in views.into_iter().enumerate() {
+            let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: format,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                Shader4ComponentMapping: mapping,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
+                },
+            };
+            let cpu = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + ((slot + i as u32) * pass.step) as usize };
+            device.CreateShaderResourceView(texture, Some(&view), cpu);
+            crate::shows::wrote(cpu, texture, "as a pass's view of a plane");
+        }
         list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
         list.SetGraphicsRootSignature(&pass.root);
         list.SetPipelineState(&pipeline);
         list.SetGraphicsRootDescriptorTable(0, gpu);
-        let hdr = crate::hdr::hdr_active();
-        let exposure_mul = if blend { 1.0f32 } else { exposure_ev().exp2() };
-        let paper_white = crate::hdr::paper_white();
-        let flags: u32 = if hdr && blend {
-            2
-        } else if hdr {
-            1
-        } else {
-            0
-        };
-        let constants = [exposure_mul.to_bits(), paper_white.to_bits(), flags];
         list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
-        let window_viewport = aspect_viewport(size);
-        let mut vp = window_viewport.unwrap_or(D3D12_VIEWPORT {
+        list.OMSetRenderTargets(1, Some(&target), false, None);
+        list.RSSetViewports(&[D3D12_VIEWPORT {
             TopLeftX: 0.0,
             TopLeftY: 0.0,
             Width: size[0] as f32,
             Height: size[1] as f32,
             MinDepth: 0.0,
             MaxDepth: 1.0,
-        });
-        if blend && !crate::hud_layout::active()
-            && wool_core::NATIVE_OUTPUT.get() == Some(&(size[0], size[1])) {
-            let source = plane.GetDesc();
-            if source.Height > 0 && source.Width * 9 == u64::from(source.Height) * 16 {
-                let width = vp.Width * (size[1] as f32 * 16.0 / 9.0) / size[0] as f32;
-                vp.TopLeftX += (vp.Width - width) * 0.5;
-                vp.Width = width;
-            }
-        }
-        if !blend && window_viewport.is_some() {
-            list.ClearRenderTargetView(target, &[0.0, 0.0, 0.0, 1.0], None);
-        }
-        list.OMSetRenderTargets(1, Some(&target), false, None);
-        list.RSSetViewports(&[vp]);
+        }]);
         list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: size[0] as i32, bottom: size[1] as i32 }]);
         list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
         list.DrawInstanced(3, 1, 0, 0);
@@ -419,17 +511,285 @@ mod tests {
     use super::*;
 
     #[test]
-    fn aspect_viewport_matches_16_9_and_letterboxes_16_10_and_21_9() {
-        assert!(aspect_viewport_for([3840, 2160], [1920, 1080]).is_none());
-        assert!(aspect_viewport_for([3840, 2160], [2560, 1440]).is_none());
-        // 1920x1200 (16:10): letterboxed vertically so displayed image is 1920x1080
-        let vp = aspect_viewport_for([3840, 2160], [1920, 1200]).unwrap();
-        assert_eq!(vp.TopLeftX, 0.0);
-        assert!((vp.Height - 1944.0).abs() < 0.5);
-        assert!((vp.TopLeftY - 108.0).abs() < 0.5);
-        // 3440x1440 (21:9): pillarboxed horizontally so displayed image is 2560x1440
-        let uw = aspect_viewport_for([3840, 2160], [3440, 1440]).unwrap();
-        assert_eq!(uw.TopLeftY, 0.0);
-        assert!((uw.Width - 2857.67).abs() < 1.0);
+    fn the_view_of_a_planes_alpha_reads_it_in_every_channel() {
+        let read = |mapping: u32| [0, 3, 6, 9].map(|at| mapping >> at & 7);
+        assert_eq!(read(D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING), [0, 1, 2, 3], "how a mapping is laid out");
+        assert_eq!(read(ALPHA_ALONE), [3; 4]);
+        assert_eq!(ALPHA_ALONE >> 12, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING >> 12, "the bit that marks one");
+    }
+
+    #[test]
+    fn light_is_the_titles_own_way_at_4k_and_asked_for_elsewhere() {
+        for (value, at_4k, at_1440p) in [
+            (None, true, false),
+            (Some("1"), true, true),
+            (Some(" on "), true, true),
+            (Some("0"), false, false),
+            (Some("off"), false, false),
+            (Some(""), true, false),
+        ] {
+            let asked = light_asked(value);
+            assert_eq!(light_at([3840, 2160], asked), at_4k, "{value:?}");
+            assert_eq!(light_at([2560, 1440], asked), at_1440p, "{value:?}");
+        }
+    }
+
+    const SIDE: usize = 16;
+    type Texels = [[u32; SIDE]; SIDE];
+
+    /// What `plane` (RGBA8) laid over `scene` leaves in a target of `format`
+    /// that held the scene (a cover: nothing), by the passes themselves on
+    /// the software device; white at `white` nits. `None` without one.
+    fn laid_over(laid: Laid, format: DXGI_FORMAT, plane: &Texels, scene: &Texels, flags: u32, white: f32) -> Option<Texels> {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4};
+        use windows::core::Interface;
+        // SAFETY: every object lives through the blocking fence wait; the
+        // textures are SIDE rows of SIDE texels, as are what they are filled from
+        // and read into.
+        unsafe {
+            let adapter = CreateDXGIFactory1::<IDXGIFactory4>().ok()?.EnumWarpAdapter::<IDXGIAdapter>().ok()?;
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).ok()?;
+            let device = device?;
+            let pass = Pass::new(&device).expect("the pass");
+            // (The software device's textures can lie in memory the test reads.)
+            let heap = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_CUSTOM,
+                CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+                MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+                ..Default::default()
+            };
+            let cover = format == DXGI_FORMAT_R8_UNORM;
+            let texture = |format, state, target: bool, from: Option<&Texels>| {
+                let desc = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    Width: SIDE as u64,
+                    Height: SIDE as u32,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    Format: format,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Flags: if target { D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET } else { D3D12_RESOURCE_FLAG_NONE },
+                    ..Default::default()
+                };
+                let mut made: Option<ID3D12Resource> = None;
+                device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut made).unwrap();
+                let made = made.unwrap();
+                made.Map(0, None, None).unwrap();
+                if let Some(from) = from {
+                    made.WriteToSubresource(0, None, from.as_ptr().cast(), 4 * SIDE as u32, 0).unwrap();
+                }
+                made
+            };
+            let read = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+            let under = texture(if cover { DXGI_FORMAT_R10G10B10A2_UNORM } else { format }, read, false, Some(scene));
+            let plane = texture(DXGI_FORMAT_R8G8B8A8_UNORM, read, false, Some(plane));
+            let back = texture(format, D3D12_RESOURCE_STATE_RENDER_TARGET, true, (!cover).then_some(scene));
+            let direct = D3D12_COMMAND_LIST_TYPE_DIRECT;
+            let queue: ID3D12CommandQueue =
+                device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: direct, ..Default::default() }).unwrap();
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(direct).unwrap();
+            let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, direct, &allocator, None).unwrap();
+            let targets: ID3D12DescriptorHeap = device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                    NumDescriptors: 1,
+                    ..Default::default()
+                })
+                .unwrap();
+            let target = targets.GetCPUDescriptorHandleForHeapStart();
+            device.CreateRenderTargetView(&back, None, target);
+            if cover {
+                list.ClearRenderTargetView(target, &[0.0; 4], None);
+            }
+            let constants = [white.to_bits(), flags];
+            let scene = (laid == Laid::InLight).then_some(&under);
+            let of = (!matches!(laid, Laid::Times | Laid::AndTimes)).then_some((&plane, DXGI_FORMAT_R8G8B8A8_UNORM));
+            assert!(draw(&pass, &device, &list, target, [SIDE as u32; 2], format, laid, of, scene, constants));
+            list.Close().unwrap();
+            let _turn = crate::softcard::turn();
+            queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+            queue.Signal(&fence, 1).unwrap();
+            fence.SetEventOnCompletion(1, Default::default()).unwrap();
+            let mut out: Texels = [[0; SIDE]; SIDE];
+            if cover {
+                let mut bytes = [[0u8; SIDE]; SIDE];
+                back.ReadFromSubresource(bytes.as_mut_ptr().cast(), SIDE as u32, 0, 0, None).unwrap();
+                out = bytes.map(|row| row.map(u32::from));
+            } else {
+                back.ReadFromSubresource(out.as_mut_ptr().cast(), 4 * SIDE as u32, 0, 0, None).unwrap();
+            }
+            Some(out)
+        }
+    }
+
+    /// An offset of one EV doubles the light and one of -1 halves it, up to
+    /// the brightest a display value can be, by the passes themselves.
+    #[test]
+    fn an_exposure_offset_multiplies_the_light() {
+        let scene: Texels = std::array::from_fn(|y| {
+            std::array::from_fn(|x| {
+                let v = (y * SIDE + x) as u32;
+                v | v << 8 | v << 16 | 255 << 24
+            })
+        });
+        for ev in [-2.0f32, -1.0, -0.25, 0.25, 1.0, 2.0] {
+            let gain = exposure_gain(ev);
+            let (laid, colour) = if gain < 1.0 { (Laid::Times, gain) } else { (Laid::AndTimes, gain - 1.0) };
+            assert!((0.0..=1.0).contains(&colour), "{ev}: a colour a target takes");
+            let Some(out) = laid_over(laid, DXGI_FORMAT_R8G8B8A8_UNORM, &[[0; SIDE]; SIDE], &scene, 0, colour) else { return };
+            for v in 0..256usize {
+                let texel = out[v / SIDE][v % SIDE];
+                let light = (v as f32 / 255.0).powf(2.2) * ev.exp2();
+                let wanted = light.min(1.0).powf(1.0 / 2.2) * 255.0;
+                for channel in [texel & 255, texel >> 8 & 255, texel >> 16 & 255] {
+                    assert!((channel as f32 - wanted).abs() <= 1.0, "{ev} EV: {v} became {channel}, not {wanted:.1}");
+                }
+            }
+        }
+    }
+
+    /// The interface's texels, one to a column (red, green, blue and alpha,
+    /// multiplied by the alpha), and the scene's light, one to a row.
+    const PLANE: [[u8; 4]; SIDE] = [
+        [0, 0, 0, 0],
+        [255, 255, 255, 255],
+        [0, 0, 0, 255],
+        [0, 0, 0, 128],
+        [0, 0, 0, 64],
+        [0, 0, 0, 1],
+        [1, 0, 0, 1],
+        [128, 128, 128, 128],
+        [255, 40, 0, 255],
+        [0, 60, 200, 230],
+        [20, 24, 30, 180],
+        [90, 30, 60, 100],
+        [40, 40, 40, 0],
+        [10, 10, 10, 191],
+        [200, 200, 200, 240],
+        [5, 0, 9, 20],
+    ];
+    const SCENE: [[f64; 3]; SIDE] = [
+        [0.0, 0.0, 0.0],
+        [0.01, 0.01, 0.01],
+        [0.2, 0.1, 0.05],
+        [1.0, 1.0, 1.0],
+        [4.0, 5.0, 9.0],
+        [20.0, 20.0, 20.0],
+        [50.0, 50.0, 50.0],
+        [100.0, 100.0, 100.0],
+        [100.0, 0.0, 0.0],
+        [30.0, 120.0, 10.0],
+        [200.0, 180.0, 160.0],
+        [400.0, 400.0, 400.0],
+        [0.0, 3.0, 300.0],
+        [1000.0, 1000.0, 1000.0],
+        [1499.0, 900.0, 200.0],
+        [10000.0, 10000.0, 10000.0],
+    ];
+    const WHITE: f32 = 465.0;
+
+    /// The nits of a code of the display's encoding (0 to 1).
+    fn nits(code: f64) -> f64 {
+        let p = code.powf(1.0 / 78.84375);
+        10000.0 * ((p - 0.8359375).max(0.0) / (18.8515625 - 18.6875 * p)).powf(1.0 / 0.1593017578125)
+    }
+
+    /// The three codes of a 10-bit texel.
+    fn codes(texel: u32) -> [f64; 3] {
+        [0, 10, 20].map(|at| f64::from(texel >> at & 1023))
+    }
+
+    /// How the title lays `ui` over the light `scene` itself: shader
+    /// 6cf64d35bc433830's colour and alpha, blended by one and one minus
+    /// that alpha, and encoded behind it. In codes, not rounded.
+    fn as_the_title(ui: [u8; 4], scene: [f64; 3]) -> [f64; 3] {
+        let of = ui.map(|c| f64::from(c) / 255.0);
+        let light = [of[0], of[1], of[2]].map(|c| c.powf(2.2));
+        let through = 1.0 - of[3].powf(0.65);
+        std::array::from_fn(|i| {
+            let row = crate::hdr::P709_TO_P2020[i];
+            let own = (row[0] * light[0] + row[1] * light[1] + row[2] * light[2]) * f64::from(WHITE);
+            crate::hdr::pq_encode(own + through * scene[i]) * 1023.0
+        })
+    }
+
+    fn planes() -> (Texels, Texels) {
+        let word = |light: [f64; 3]| {
+            let [r, g, b] = light.map(|l| (crate::hdr::pq_encode(l) * 1023.0).round() as u32);
+            r | g << 10 | b << 20 | 3 << 30
+        };
+        ([PLANE.map(u32::from_le_bytes); SIDE], SCENE.map(|light| [word(light); SIDE]))
+    }
+
+    #[test]
+    fn in_light_the_interface_is_laid_over_as_the_title_does_it() {
+        let (plane, scene) = planes();
+        let Some(seen) = laid_over(Laid::InLight, DXGI_FORMAT_R10G10B10A2_UNORM, &plane, &scene, 2, WHITE) else { return };
+        for (y, x) in (0..SIDE).flat_map(|y| (0..SIDE).map(move |x| (y, x))) {
+            let (ui, under) = (PLANE[x], codes(scene[y][x]));
+            if ui == [0; 4] {
+                assert_eq!(seen[y][x], scene[y][x], "nothing of the interface there");
+                continue;
+            }
+            let wanted = as_the_title(ui, under.map(|c| nits(c / 1023.0)));
+            for (seen, wanted) in codes(seen[y][x]).into_iter().zip(wanted) {
+                assert!((seen - wanted).abs() < 0.6, "{ui:?} over {:?}: {seen}, the title {wanted}", SCENE[y]);
+            }
+        }
+    }
+
+    #[test]
+    fn the_cover_takes_the_interface_and_the_scene_apart_by_their_codes() {
+        let (plane, scene) = planes();
+        let ten = DXGI_FORMAT_R10G10B10A2_UNORM;
+        let Some(cover) = laid_over(Laid::InLight, DXGI_FORMAT_R8_UNORM, &plane, &scene, 0, WHITE) else { return };
+        let shown = laid_over(Laid::InLight, ten, &plane, &scene, 2, WHITE).unwrap();
+        // How far a generated pixel is off where the scene under the black
+        // half-transparent panel has become a third brighter: by this cover,
+        // and by the panel's alpha.
+        let mut off = [0.0f64; 2];
+        for (y, x) in (0..SIDE).flat_map(|y| (0..SIDE).map(move |x| (y, x))) {
+            let (ui, of) = (PLANE[x], cover[y][x]);
+            match ui {
+                [0, 0, 0, 0] => assert_eq!(of, 0),
+                [.., 255] => assert_eq!(of, 255, "{ui:?}"),
+                _ => assert!(of > 0, "{ui:?}: told to be no interface"),
+            }
+            let (shown, under) = (codes(shown[y][x]), codes(scene[y][x]));
+            for (shown, under) in shown.into_iter().zip(under) {
+                let left = shown - (1.0 - f64::from(of) / 255.0) * under;
+                assert!(left > -1.0, "{ui:?} over {:?}: {left} left to the interface", SCENE[y]);
+            }
+            if ui == [0, 0, 0, 128] && (1.0..=400.0).contains(&SCENE[y][0]) && SCENE[y][1] >= 1.0 {
+                let light = SCENE[y].map(|l| l * 4.0 / 3.0);
+                let wanted = as_the_title(ui, light);
+                for (off, cover) in off.iter_mut().zip([f64::from(of) / 255.0, 128.0 / 255.0]) {
+                    for i in 0..3 {
+                        let later = crate::hdr::pq_encode(light[i]) * 1023.0;
+                        let made = shown[i] - (1.0 - cover) * under[i] + (1.0 - cover) * later;
+                        *off = off.max((made - wanted[i]).abs());
+                    }
+                }
+            }
+        }
+        assert!(off[0] < 6.0 && off[1] > 2.0 * off[0], "{off:?} codes");
+    }
+
+    #[test]
+    fn on_an_sdr_output_the_interface_is_blended_as_the_title_does_it() {
+        let (plane, _) = planes();
+        let grey = |y: usize| u32::from_le_bytes([17 * y as u8, 255 - 17 * y as u8, 128, 255]);
+        let scene: Texels = std::array::from_fn(|y| [grey(y); SIDE]);
+        let Some(seen) = laid_over(Laid::Blended, DXGI_FORMAT_R8G8B8A8_UNORM, &plane, &scene, 0, WHITE) else { return };
+        for (y, x) in (0..SIDE).flat_map(|y| (0..SIDE).map(move |x| (y, x))) {
+            let (ui, under, seen) = (PLANE[x], scene[y][x].to_le_bytes(), seen[y][x].to_le_bytes());
+            for i in 0..3 {
+                let wanted = f64::from(ui[i]) + (1.0 - f64::from(ui[3]) / 255.0) * f64::from(under[i]);
+                assert!((f64::from(seen[i]) - wanted.min(255.0)).abs() < 0.6, "{ui:?} over {under:?}: {seen:?}");
+            }
+        }
     }
 }

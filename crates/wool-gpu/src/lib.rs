@@ -16,24 +16,75 @@
 //! `present` (swap chain).
 
 mod submitzones;
+mod submitahead;
 pub mod framewaits;
-/// Long frames, one line each with what took them (`WOOL_HITCH_MS`).
-mod hitch;
+mod abtest;
 #[cfg(feature = "aftermath")]
 mod aftermath;
+mod again;
 mod allocators;
 mod askwhy;
 mod texheap;
+mod texslab;
+mod coldtargets;
 mod barriers;
+#[allow(dead_code)]
+mod bubbles;
+#[allow(dead_code)]
+pub(crate) mod bufahead;
 mod byteviews;
+mod cables;
+#[allow(dead_code)]
+pub(crate) mod card_pool;
+mod cardawake;
+#[allow(dead_code)]
+pub(crate) mod copyslab;
+mod cullfirst;
+mod culltrace;
+#[allow(dead_code)]
+pub(crate) mod directslab;
+#[allow(dead_code)]
+pub(crate) mod heapahead;
+#[allow(dead_code)]
+pub(crate) mod hudless;
+#[allow(dead_code)]
+pub mod nvapi;
+pub mod nvprofile;
+#[allow(dead_code)]
+pub(crate) mod pacing;
+#[allow(dead_code)]
+pub(crate) mod present_queue;
+#[allow(dead_code)]
+pub(crate) mod ramtrim;
+pub(crate) mod raw_shadows;
+#[allow(dead_code)]
+pub(crate) mod rrdecode;
+#[allow(dead_code)]
+pub(crate) mod rrhit;
+/// Beer RR: whether the title's reflections run at full render resolution.
+pub use rrhit::set_full_res_reflections;
+// Beer RR (`WOOL_RR_RAW_TITLE=beer`, off by default): driven by the draw path and
+// the DLSS evaluate. The surface guide layers and the hooks/full title modes are
+// not wired here, so parts of the module stay unused.
+#[allow(dead_code)]
+pub mod rrraw;
 mod pix;
 mod made;
 mod heaps;
+mod refill;
+pub mod reports;
 mod sparse;
 pub mod cardmem;
-pub mod sysinfo;
+#[allow(dead_code)]
+pub(crate) mod cache_space;
 mod hostmem;
+mod depthahead;
 mod poolheap;
+mod ownedslab;
+#[allow(dead_code)]
+pub(crate) mod pagetable;
+#[allow(dead_code)]
+pub(crate) mod tonemap;
 pub mod heapfeed;
 /// What ends the host's render passes, counted.
 #[cfg(feature = "diagnostics")]
@@ -42,27 +93,30 @@ pub mod pager;
 pub mod pieces;
 /// Streamed mip levels on the card, under handles (in the title's memory's place).
 pub mod mips;
+mod detile_gpu;
 mod bufobj;
 /// The title's freed view slots, held back from its pool while lists in flight can name them.
 pub mod slotfree;
 /// Diagnostics: what each host descriptor shows, and those that show a destroyed object.
 mod shows;
+/// Diagnostics: when each picture goes to the screen, the generated ones included.
+mod shown;
 /// Diagnostics: the slots a material's texture-index table names, by what each names.
 #[cfg(feature = "diagnostics")]
 pub mod tableslots;
 pub mod bvh;
 pub mod dlss;
 pub mod dlssfg;
-/// The programs of the title's depth of field, listed; nothing acts on them yet.
-pub mod dof;
-pub mod mfg;
-pub mod slfg;
+mod fgstill;
+pub mod framewarp;
+pub mod rr;
+pub(crate) mod mip_bias;
+pub mod max_rt;
 pub mod ffx;
 pub mod fsr;
+pub mod xess;
+pub mod xefg;
 mod fsrfg;
-mod mvfg;
-#[cfg(feature = "blackbox")]
-pub mod blackbox;
 pub mod capture;
 pub mod console;
 pub mod copyback;
@@ -72,49 +126,53 @@ mod constcheck;
 pub mod passrec;
 #[cfg(feature = "diagnostics")]
 mod copystat;
+/// The diagnostics build's counting allocator, for the binary to wrap its
+/// own in.
+#[cfg(feature = "diagnostics")]
+pub use copystat::Counting;
 pub mod descriptor;
 pub mod device;
 mod draw;
-mod perf_flags;
+mod drivercache;
 pub mod dxgi;
 pub mod fence;
 pub mod frame;
+pub mod hdr;
+pub mod hud_layout;
 mod finals;
 pub mod cardzones;
-mod bellcpu;
-mod copytimes;
-mod resettimes;
 mod fillclose;
 mod formatviews;
+mod hairtables;
 mod halves;
-pub mod hdr;
-pub(crate) mod hudless;
 mod host;
-pub mod nvapi;
 mod indirect;
 pub mod list;
 #[cfg(feature = "diagnostics")]
 mod loopreport;
 pub mod object;
 pub mod overlay;
-mod output_mode;
+mod perf_flags;
 pub mod pipeline;
 mod primitive;
 pub mod query;
 pub mod queue;
 mod queues;
 pub mod reflex;
+pub mod streamline;
 pub mod regions;
 mod residency;
 pub mod resource;
 pub mod root;
 pub mod rootsize;
+mod renderopt;
 mod rt;
+mod rtmiss;
 mod sampler;
 pub mod shader_cache;
+pub mod shader_links;
 pub mod shader_replace;
 pub mod sharpen;
-mod uniformblock;
 mod memory;
 mod shadow;
 mod safecopy;
@@ -125,29 +183,62 @@ mod nullviews;
 mod skinstat;
 pub mod signature;
 pub mod texevents;
+pub mod texture_policy;
 #[cfg(feature = "diagnostics")]
 mod pickwatch;
 #[cfg(feature = "diagnostics")]
 mod texlevels;
-mod tdr;
 mod texture;
 mod titleviews;
 pub mod planes;
+pub mod cutlog;
+mod kernelcalls;
+mod depthmem;
+mod tdr;
+mod tickhold;
 mod stall;
+#[cfg(test)]
+mod softcard;
+#[cfg(feature = "diagnostics")]
+pub use stall::ticks;
+pub use stall::title_ending;
 pub mod streamed;
-/// The on/off switches with a default of their own, and their startup lines.
-mod switches;
+pub mod sysinfo;
+#[allow(dead_code)]
+pub(crate) mod keptagain;
+#[allow(dead_code)]
+mod t4;
 pub mod tablefill;
+#[allow(dead_code)]
+pub(crate) mod uber_dump;
+#[allow(dead_code)]
+pub(crate) mod uber_guard;
+#[allow(dead_code)]
+pub(crate) mod uber_spec;
+#[allow(dead_code)]
+pub(crate) mod untile_sw4kb;
+#[allow(dead_code)]
+pub(crate) mod viking_drop;
 mod vmcalls;
+#[allow(dead_code)]
+pub(crate) mod w4;
 mod watch;
 pub mod wcheap;
 pub mod wcdemand;
 #[cfg(feature = "diagnostics")]
 mod writers;
 
-pub use host::{alt_enter, on_alt_enter, on_every_report, on_failure, on_frame_thread, on_report, set_borderless};
-pub use output_mode::{set_default_present_cap, set_present_size};
+pub use abtest::on_ab_turn;
+pub use draw::world_drawn_for;
+pub use fgstill::clocks_with as title_clocks_with;
+pub use host::{
+    DeviceAhead, alt_enter, ask_display_mode, closes_game_window, display_mode_status, make_device_ahead,
+    display_rate, mesh_shader_support, on_alt_enter, on_background_thread, set_borderless,
+    on_every_report, on_failure, on_frame_thread, on_report, on_window_gone, on_window_input, title_fence_waited,
+    require_gameplay_device, set_frame_threads, window_input,
+};
 pub use hostmem::title_wc_heap;
+pub use mip_bias::finer_levels;
 pub use titleviews::title_memory_view;
 /// For the runtime's changes of mapping (`wool-hle` xmem): `f`, a call
 /// that maps (`unmap` false) or takes away (true) a view of title memory,
@@ -215,4 +306,31 @@ pub use watch::{
     title_memory_view_again, title_memory_view_call, title_memory_view_cut, title_memory_view_short,
 };
 
-pub mod hud_layout;
+fn enabled_by_default(name: &str) -> bool {
+    !std::env::var(name).is_ok_and(|value| {
+        let value = value.trim();
+        value == "0" || value.eq_ignore_ascii_case("off")
+    })
+}
+
+/// A default-on runtime optimization: on unless `name` is `0`, `off`, `false`
+/// or `no`. Callers cache it at their call site.
+pub(crate) fn optimization(name: &str) -> bool {
+    std::env::var(name).map_or(true, |v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// Counts one more failure of a kind in `times`. Its number when it is one
+/// to say, the 1st, 2nd, 4th, 8th ...: a log then tells how often it
+/// happened with a few lines.
+pub(crate) fn nth_said(times: &std::sync::atomic::AtomicU64) -> Option<u64> {
+    let nth = times.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    nth.is_power_of_two().then_some(nth)
+}
+
+#[cfg(test)]
+#[test]
+fn a_failure_is_said_at_each_doubling_of_its_count() {
+    let times = std::sync::atomic::AtomicU64::new(0);
+    let said: Vec<u64> = (0..20).filter_map(|_| nth_said(&times)).collect();
+    assert_eq!(said, [1, 2, 4, 8, 16]);
+}

@@ -107,7 +107,7 @@ extern "system" fn analytics_info(_: This, out: *mut AnalyticsInfo) -> *mut Anal
         os: OS,
         hosting_os: OS,
         family: text("Xbox"),
-        form: text(wool_gpu::console::current().name()),
+        form: text(wool_gpu::console::current().seen().name()),
     };
     // SAFETY: the caller passes room for the struct.
     unsafe { out.write(info) };
@@ -162,7 +162,7 @@ mod device_type {
     /// What the title's code maps to each model's device type.
     pub(super) fn console_mode(console: Console) -> u32 {
         match console {
-            Console::SeriesX => 0x64,
+            Console::SeriesX | Console::Ps5Pro => 0x64,
             Console::SeriesS => 0x60,
         }
     }

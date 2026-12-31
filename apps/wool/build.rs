@@ -1,5 +1,6 @@
 //! Exports the two data symbols the D3D12 loader reads to pick the Agility
-//! SDK's runtime (`src/agility.rs`), and compiles the replacement shaders.
+//! SDK's runtime (`src/agility.rs`), puts the launcher's icon into the
+//! program, and compiles the replacement shaders.
 //!
 //! The replacement shaders (`shaders/replace/`, its `README.md`) are loaded
 //! by the layer from `target/shader-replace/`, compiled. They are compiled
@@ -7,21 +8,17 @@
 //! sources: each `<16 hex>.<stage>.hlsl` into `<16 hex>.<stage>.dxil` when
 //! that is missing or older than the source or than any include (`*.hlsli`,
 //! `*.h` under `shaders/`); and a `.views` or `.interface` file beside a
-//! source is copied beside the output. A file that fails, or is misnamed,
-//! fails the build.
+//! source is copied beside the output. The `.hlsl` files of
+//! `shaders/replace/raw` (the raw versions of shadow programs for DLSS Ray
+//! Reconstruction, `wool-gpu` `raw_shadows`) are compiled into `raw/` there
+//! the same way. A file that fails, or is misnamed, fails the build.
 //!
 //! The compiler is dxc: the one `DXC` names, else on a Windows host the
 //! newest of the Windows Kits, else `dxc` on the path. Flags: `-O3` (dxc's
-//! default, stated); `-enable-16bit-types` for a source that uses native 16-bit
-//! types only (real `float16_t`, #5475, which sets it for every
-//! source; here a source with `half` or `min16*` and no 16-bit type keeps
-//! their 32-bit meaning; a replacement that uses `float16_t` is refused on a
-//! device without native 16-bit shader operations, `wool-gpu` `shader_replace`); validation on, which also writes the container's hash
+//! default, stated), plus a separate -Od tiled-shadow variant for affected
+//! Blackwell drivers. Validation is on and also writes the container's hash
 //! (native D3D12 refuses a container without one outside developer mode);
-//! `-Qstrip_reflect` drops the reflection part, which no runtime reads;
-//! `-Qstrip_debug` defensively ensures no debug container section is emitted
-//! (without `-Zi`/`-Zs`, current SDK 10.0.26100 emits none, keeping `.dxil`
-//! outputs byte-for-byte identical).
+//! `-Qstrip_reflect` drops the reflection part, which no runtime reads.
 //!
 //! The script runs again when anything under `shaders/` changes, and when
 //! the output folder does: a compiled file taken out of it (to see a fault
@@ -31,25 +28,46 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::SystemTime;
+
+#[path = "build_support/shader_output.rs"]
+mod shader_output;
+#[path = "../wool-launcher/build_support/icon.rs"]
+mod icon;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=build_support/shader_output.rs");
+    println!("cargo:rerun-if-changed=../wool-launcher/build_support/icon.rs");
+    icon::embed("../wool-launcher/wool.ico");
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
-        // A `winmm.dll` proxy beside the program is loaded by `mods::load_all`,
-        // not while Windows starts the process: mods that read the host's
-        // name then see `WOOL_HOST_NAME` (`src/host_name.rs`).
-        println!("cargo:rustc-link-arg-bins=/DELAYLOAD:winmm.dll");
         // Windows reads `D3D12SDKVersion` when `d3d12.dll` is loaded: on
         // its first use, after `agility::choose` set it in `main`.
         println!("cargo:rustc-link-arg-bins=/DELAYLOAD:d3d12.dll");
+        // A `winmm.dll` proxy beside the program is loaded by `mods::load_first`,
+        // not while Windows starts the process.
+        println!("cargo:rustc-link-arg-bins=/DELAYLOAD:winmm.dll");
         println!("cargo:rustc-link-arg-bins=delayimp.lib");
     }
+    built_in_raw(&[]);
     replacements();
+    // (Without the sources there is nothing to compile; the program then says that it is not there.)
+    let title = title_far_light();
+    if !title.is_file() {
+        std::fs::write(&title, []).unwrap_or_else(|e| panic!("{}: {e}", title.display()));
+    }
+    build_id();
+}
+
+/// Embeds `WOOL_BUILD_ID` (else `<CARGO_PKG_VERSION>-dev`)
+/// as `BUILD_ID` in `main.rs`.
+fn build_id() {
+    println!("cargo:rerun-if-env-changed=WOOL_BUILD_ID");
+    let id = std::env::var("WOOL_BUILD_ID").ok().filter(|v| !v.is_empty());
+    let fallback = concat!(env!("CARGO_PKG_VERSION"), "-dev");
+    println!("cargo:rustc-env=WOOL_BUILD_ID={}", id.as_deref().unwrap_or(fallback));
 }
 
 /// A replacement's stage names and dxc's target profiles.
@@ -105,42 +123,12 @@ fn dxc() -> PathBuf {
 
 /// One file compiled; written beside the output and renamed, so a reader
 /// never sees half a file, and on failure the old output stays.
-fn compile(
-    dxc: &Path,
-    from: &Path,
-    to: &Path,
-    profile: &str,
-    heap_size: Option<u32>,
-    opt_flag: &str,
-    rt_counts: bool,
-    sixteen_bit: bool,
-) -> Result<(), String> {
+fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, opts: &[&str]) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
-    let mut command = Command::new(dxc);
-    command.args([
-        "-nologo",
-        "-T",
-        profile,
-        "-E",
-        "main",
-        "-HV",
-        "2021",
-        opt_flag,
-        "-Qstrip_reflect",
-        "-Qstrip_debug",
-    ]);
-    if sixteen_bit {
-        command.arg("-enable-16bit-types");
-    }
-    if let Some(size) = heap_size {
-        // No -validator-version pin: dxc 1.8 (the current Windows SDK) rejects
-        // 1.9, and the DXIL it emits is what every existing replacement uses.
-        command.arg(format!("-DWOOL_VIEW_HEAP_SIZE={size}u"));
-    }
-    if rt_counts {
-        command.arg("-DWOOL_RT_COUNTS=1");
-    }
-    let run = command
+    let run = Command::new(dxc)
+        .args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021"])
+        .args(opts)
+        .arg("-Qstrip_reflect")
         .arg(from)
         .arg("-Fo")
         .arg(&part)
@@ -152,61 +140,125 @@ fn compile(
     std::fs::rename(&part, to).map_err(|e| format!("{}: {e}", to.display()))
 }
 
-/// Whether a replacement's source uses native 16-bit types (`float16_t`,
-/// `uint16_t`, `int16_t`), which need `-enable-16bit-types`. Only those are
-/// compiled with it: with the flag `half` and `min16*` are 16-bit too, so a
-/// source that uses those but no 16-bit type keeps the meaning it had (32-bit),
-/// and its DXIL stays as before.
-fn uses_16bit_types(source: &str) -> bool {
-    ["float16_t", "uint16_t", "int16_t"].iter().any(|t| source.contains(t))
+/// The loader checks beside the executable and two directories above it.
+/// Only the usual `target/<triple>/<profile>` layout reaches the packager's
+/// shader folder that way. Stage the same files beside other Cargo builds, and
+/// the raw shadow programs (`raw`) in a folder `raw` there.
+fn stage_replacements(out: &Path, built: &[PathBuf], raw: &[PathBuf]) {
+    let cargo_out = PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"));
+    // <profile>/build/wool-<hash>/out
+    let Some(bin) = cargo_out.ancestors().nth(2)
+        .filter(|p| p.ends_with("build")).and_then(Path::parent) else {
+        println!("cargo:warning=Cannot locate the profile folder from {}", cargo_out.display());
+        return;
+    };
+    if bin.ancestors().nth(2) == out.parent() {
+        return;
+    }
+    let dir = bin.join("shader-replace");
+    println!("cargo:rerun-if-changed={}", dir.display());
+    let stage = |dir: &Path, files: &[PathBuf]| {
+        if !shader_output::stage(dir, files).unwrap_or_else(|e| panic!("{}: {e}", dir.display())) {
+            println!("cargo:warning=Leaving custom shader folder intact: {}", dir.display());
+            return false;
+        }
+        true
+    };
+    if stage(&dir, built) {
+        let sidecar = out.join("nvidia-od").join("191ecaed66eea3b1.compute.dxil");
+        if sidecar.is_file() {
+            stage(&dir.join("nvidia-od"), &[sidecar]);
+        }
+        if !raw.is_empty() {
+            let sub = dir.join("raw");
+            println!("cargo:rerun-if-changed={}", sub.display());
+            stage(&sub, raw);
+        }
+    }
 }
 
-fn parallel_jobs() -> usize {
-    if let Ok(val) = std::env::var("WOOL_DXC_JOBS")
-        && let Ok(n) = val.trim().parse::<usize>()
-    {
-        return n.clamp(1, 16);
+/// The program that builds up the light of the ray traced probes over the frames.
+const FAR_LIGHT: &str = "34fb51b8a0312e82.compute";
+
+/// Where it is compiled a second time, without the steady light far away, to be built into the
+/// executable (`main.rs` `TITLE_FAR_LIGHT`): what `WOOL_FAR_LIGHT_STEADY=0` runs. It is no file of
+/// the package.
+fn title_far_light() -> PathBuf {
+    PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR")).join("far_light_title.dxil")
+}
+
+/// A source, its output, the target profile and dxc's options.
+type Job<'a> = (&'a Path, PathBuf, &'static str, &'static [&'static str]);
+const O3: &[&str] = &["-O3"];
+
+// The output directory is locked across builds. Within a build every job
+// owns a distinct destination (and staging file). Limit parallel DXC memory
+// use even on large machines, and keep cargo -j1 serial.
+fn compile_pending(jobs: Vec<Job>, failed: &mut Vec<String>) {
+    if jobs.is_empty() {
+        return;
     }
-    std::thread::available_parallelism().map_or(2, |n| n.get().min(4))
+    let compiler = dxc();
+    let workers = std::env::var("NUM_JOBS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(1)
+        .clamp(1, 4)
+        .min(jobs.len());
+    let queue = std::sync::Mutex::new(jobs.into_iter());
+    let worker = || {
+        std::iter::from_fn(|| queue.lock().unwrap().next())
+            .filter_map(|(from, to, profile, opts)| compile(&compiler, from, &to, profile, opts).err())
+            .collect::<Vec<_>>()
+    };
+    std::thread::scope(|scope| {
+        let others: Vec<_> = (1..workers).map(|_| scope.spawn(worker)).collect();
+        failed.extend(worker());
+        for handle in others {
+            failed.extend(handle.join().unwrap());
+        }
+    });
+    failed.sort_unstable();
 }
 
 fn replacements() {
-    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+    // The tree this run builds, asked at run time: with one Cargo target folder for several
+    // checkouts, Cargo runs a script it compiled in another of them again, and `env!` would
+    // name that one (its shaders would be compiled, and embedded, in place of ours).
+    let package = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("Cargo sets CARGO_MANIFEST_DIR"));
+    let repo = package.ancestors().nth(2).unwrap();
     let shaders = repo.join("shaders");
     let sources = shaders.join("replace");
     let out = repo.join("target").join("shader-replace");
     println!("cargo:rerun-if-changed={}", shaders.display());
     println!("cargo:rerun-if-changed={}", out.display());
     println!("cargo:rerun-if-env-changed=DXC");
-    println!("cargo:rerun-if-env-changed=WOOL_DXC_JOBS");
     let Ok(entries) = std::fs::read_dir(&sources) else {
         return;
     };
     let mut files: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
     files.sort();
     std::fs::create_dir_all(&out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
+    // Debug, release and cross-target builds share this output, even with
+    // separate Cargo target directories. Serialize the freshness check and
+    // publication so another build cannot rename the same DXC staging file.
+    let guard = std::fs::File::options().create(true).truncate(false).read(true).write(true)
+        .open(repo.join("target").join("shader-replace.lock"))
+        .expect("open shader replacement build lock");
+    guard.lock().expect("lock shader replacement outputs");
     let mut include = None;
     newest_include(&shaders, &mut include);
-    // The build script is an input like an include: an output older than it is
-    // rebuilt, so a compile-flag update (`-enable-16bit-types`) does not keep
-    // stale DXIL (#5475).
-    include = include.max(modified(&Path::new(env!("CARGO_MANIFEST_DIR")).join("build.rs")));
-    // Release builds compile out the diagnostic RT position counters (u252 atomics);
-    // `--features diagnostics` enables `-DWOOL_RT_COUNTS=1`. The stamp is kept outside
-    // `target/shader-replace` so `shader_replace::read` never sees it as a shader file.
-    let rt_counts_enabled = std::env::var_os("CARGO_FEATURE_DIAGNOSTICS").is_some();
-    let rt_counts_stamp = repo.join("target").join(".shader-replace-rt-counts");
-    let rt_counts_tag = if rt_counts_enabled { "1" } else { "0" };
-    let rt_counts_changed = std::fs::read_to_string(&rt_counts_stamp).ok().as_deref() != Some(rt_counts_tag);
+    let raw_sources = raw_sources(&sources.join("raw"));
+    let mut jobs = Vec::new();
     let mut failed: Vec<String> = Vec::new();
-    let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, &'static str, bool, bool)> = Vec::new();
+    let mut built = Vec::new();
     for path in &files {
         let (Some(name), Some(kind)) =
             (path.file_stem().and_then(|s| s.to_str()), path.extension().and_then(|e| e.to_str()))
         else {
             continue;
         };
-        if !matches!(kind, "hlsl" | "views" | "interface") {
+        if !matches!(kind, "hlsl" | "views" | "interface" | "cbvs" | "srvs" | "tsrvs" | "tuavs") {
             continue;
         }
         let Some(profile) = profile(name) else {
@@ -214,8 +266,10 @@ fn replacements() {
             continue;
         };
         let from = modified(path);
+        let extension = if kind == "hlsl" { "dxil" } else { kind };
+        let to = out.join(format!("{name}.{extension}"));
+        built.push(to.clone());
         if kind != "hlsl" {
-            let to = out.join(format!("{name}.{kind}"));
             if modified(&to) < from
                 && let Err(e) = std::fs::copy(path, &to)
             {
@@ -223,74 +277,120 @@ fn replacements() {
             }
             continue;
         }
-        let source = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-        let uses_layout = source.lines().any(|line| line.trim() == "#include \"view_heap_layout.hlsli\"");
-        let uses_rt_counts = source.contains("WOOL_RT_COUNTS");
-        let sixteen_bit = uses_16bit_types(&source);
-        let needs_nvidia_od = name == "191ecaed66eea3b1.compute";
-        let variants: Vec<(PathBuf, Option<u32>, &str)> = [
-            (out.clone(), uses_layout.then_some(1_000_000), "-O3"),
-        ]
-        .into_iter()
-        .chain(uses_layout.then(|| (out.join("heap-2097152"), Some(2_097_152), "-O3")))
-        .chain(needs_nvidia_od.then(|| (out.join("nvidia-od"), uses_layout.then_some(1_000_000), "-Od")))
-        .chain((needs_nvidia_od && uses_layout).then(|| {
-            (out.join("nvidia-od").join("heap-2097152"), Some(2_097_152), "-Od")
-        }))
-        .collect();
-        for (dir, heap_size, opt_flag) in variants {
+        let fresh = |to: &Path| modified(to).is_some_and(|made| Some(made) >= from && Some(made) >= include);
+        if !fresh(&to) {
+            jobs.push((path.as_path(), to, profile, O3));
+        }
+        if name == "191ecaed66eea3b1.compute" {
+            let dir = out.join("nvidia-od");
             std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
-            let to = dir.join(format!("{name}.dxil"));
-            if !(uses_rt_counts && rt_counts_changed)
-                && modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include)
-            {
-                continue;
-            }
-            jobs.push((path.as_path(), to, profile, heap_size, opt_flag, uses_rt_counts && rt_counts_enabled, sixteen_bit));
-        }
-    }
-    if !jobs.is_empty() {
-        let compiler = dxc();
-        // Keep large compute shaders (e.g. >150 KiB such as 191ecaed66eea3b1)
-        // serialized so peak compiler RAM never stacks across parallel workers (#249).
-        const HEAVY_SHADER_BYTES: u64 = 150 * 1024;
-        let (serial_jobs, parallel_jobs_list): (Vec<_>, Vec<_>) = jobs
-            .into_iter()
-            .partition(|(from, _, _, _, _, _, _)| std::fs::metadata(from).is_ok_and(|m| m.len() > HEAVY_SHADER_BYTES));
-        for (from, to, profile, heap_size, opt_flag, rt_counts, sixteen_bit) in serial_jobs {
-            if let Err(e) = compile(&compiler, from, &to, profile, heap_size, opt_flag, rt_counts, sixteen_bit) {
-                failed.push(e);
+            println!("cargo:rerun-if-changed={}", dir.display());
+            let od = dir.join(format!("{name}.dxil"));
+            if !fresh(&od) {
+                jobs.push((path.as_path(), od, profile, &["-Od"]));
             }
         }
-        if !parallel_jobs_list.is_empty() {
-            let workers = parallel_jobs().min(parallel_jobs_list.len());
-            let next = AtomicUsize::new(0);
-            let compile_failed = Mutex::new(Vec::new());
-            std::thread::scope(|scope| {
-                for _ in 0..workers {
-                    scope.spawn(|| {
-                        loop {
-                            let index = next.fetch_add(1, Ordering::Relaxed);
-                            let Some(&(from, ref to, profile, heap_size, opt_flag, rt_counts, sixteen_bit)) =
-                                parallel_jobs_list.get(index)
-                            else {
-                                break;
-                            };
-                            if let Err(e) = compile(&compiler, from, to, profile, heap_size, opt_flag, rt_counts, sixteen_bit)
-                            {
-                                compile_failed.lock().unwrap().push((index, e));
-                            }
-                        }
-                    });
-                }
-            });
-            let mut compile_failed = compile_failed.into_inner().unwrap();
-            compile_failed.sort_by_key(|(index, _)| *index);
-            failed.extend(compile_failed.into_iter().map(|(_, e)| e));
+        if name == FAR_LIGHT {
+            let title = title_far_light();
+            if !fresh(&title) {
+                jobs.push((path.as_path(), title, profile, &["-O3", "-D", "FAR_LIGHT_STEADY=0"]));
+            }
         }
     }
+    // Wave 12B: the raw versions of the sun's and the lamps' shadow programs, which run in place of
+    // those above while DLSS Ray Reconstruction upscales (`wool-gpu` `raw_shadows`; adapted from
+    // NEAT v0.2.0, clemthohere/NEAT-Xbox-compatibility-layer, GPL-3.0-or-later): each
+    // `shaders/replace/raw/<16 hex>.compute.hlsl` into `raw/<16 hex>.compute.dxil` beside the
+    // others. Their includes are under `shaders/` (`include` above), so the same freshness holds.
+    let raw = raw_set(&raw_sources, &out.join("raw"), include, &mut jobs, &mut failed);
+    compile_pending(jobs, &mut failed);
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
-    if rt_counts_changed {
-        let _ = std::fs::write(&rt_counts_stamp, rt_counts_tag);
+    // A raw source removed or reverted never leaves its output in `raw/` (the folder above is
+    // left as it was).
+    prune(&out.join("raw"), &raw);
+    stage_replacements(&out, &built, &raw);
+    built_in_raw(&raw);
+}
+
+/// 0.5.1: the raw shadow programs built into the executable
+/// (`wool_gpu::shader_replace::set_built_in_raw`), so the release ZIP carries no
+/// `shader-replace/raw/`, which the 0.4.3 updater refuses.
+fn built_in_raw(raw: &[PathBuf]) {
+    let cargo_out = PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"));
+    let mut code = String::from("pub(crate) static RAW_SHADOW_PROGRAMS: &[(&str, &[u8])] = &[\n");
+    for path in raw {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+        println!("cargo:rerun-if-changed={}", path.display());
+        code.push_str(&format!("    ({name:?}, include_bytes!({:?})),\n", path.display().to_string()));
     }
+    code.push_str("];\n");
+    let dest = cargo_out.join("raw_shadow_programs.rs");
+    if std::fs::read_to_string(&dest).ok().as_deref() != Some(code.as_str()) {
+        std::fs::write(&dest, code).unwrap_or_else(|e| panic!("{}: {e}", dest.display()));
+    }
+}
+
+/// Compiled files in `dir` (not in its folders) that no source made: a source removed or reverted
+/// never leaves its output loaded. Used for `raw/` only.
+fn prune(dir: &Path, built: &[PathBuf]) {
+    let expected: std::collections::HashSet<&std::ffi::OsStr> = built.iter().filter_map(|p| p.file_name()).collect();
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let p = entry.path();
+        if p.is_file()
+            && p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| matches!(e, "dxil" | "views" | "interface" | "cbvs" | "srvs" | "tsrvs" | "tuavs"))
+            && p.file_name().is_some_and(|n| !expected.contains(n))
+        {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+}
+
+/// The `.hlsl` sources of the raw shadow programs (`shaders/replace/raw`, `dir`), sorted; none
+/// when the folder is not there.
+fn raw_sources(dir: &Path) -> Vec<PathBuf> {
+    println!("cargo:rerun-if-changed={}", dir.display());
+    let mut sources: Vec<PathBuf> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && p.extension().is_some_and(|e| e == "hlsl"))
+        .collect();
+    sources.sort();
+    sources
+}
+
+/// The raw shadow programs (`sources`, [`raw_sources`]): a job into `to` for each stale one, and
+/// the outputs they make. Only `<16 hex>.compute.hlsl` compiles there; the `.hlsli` beside them
+/// (NEAT's bodies and headers, kept apart from the replacements above) are included.
+fn raw_set<'a>(
+    sources: &'a [PathBuf],
+    to: &Path,
+    include: Option<SystemTime>,
+    jobs: &mut Vec<Job<'a>>,
+    failed: &mut Vec<String>,
+) -> Vec<PathBuf> {
+    if sources.is_empty() {
+        return Vec::new();
+    }
+    std::fs::create_dir_all(to).unwrap_or_else(|e| panic!("{}: {e}", to.display()));
+    println!("cargo:rerun-if-changed={}", to.display());
+    let mut made = Vec::new();
+    for path in sources {
+        let Some(name) = path.file_stem().and_then(|s| s.to_str()) else { continue };
+        if profile(name) != Some("cs_6_6") {
+            failed.push(format!("{}: not named <16 hex digits>.compute.hlsl", path.display()));
+            continue;
+        }
+        let out = to.join(format!("{name}.dxil"));
+        let from = modified(path);
+        let fresh = modified(&out).is_some_and(|made| Some(made) >= from && Some(made) >= include);
+        if !fresh {
+            jobs.push((path.as_path(), out.clone(), "cs_6_6", O3));
+        }
+        made.push(out);
+    }
+    made
 }

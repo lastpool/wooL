@@ -21,10 +21,12 @@ use std::sync::Mutex;
 
 use wool_game::settings::{SETTINGS, When};
 
-use crate::modules::gameinput::mouse::{self, AutoCenterMode, ControlsImport, Profile};
+use crate::console::Console;
 
 use super::extra::{self, STARTS, Store};
-use super::{LAYER_KEYS, Pick, State, look, menu, parse as parse_choice, save};
+use super::keys::{self as mouse, AutoCenterMode, ControlsImport};
+use super::layer::KEYS as LAYER_KEYS;
+use super::{Pick, State, look, menu, parse as parse_choice, save};
 
 /// The columns a note has in the classic panel's one line.
 const NOTE_COLUMNS: usize = 74;
@@ -44,8 +46,8 @@ const CONTROLS_SECTION: &str = "controls";
 
 /// Keys that are never exported and never imported besides the layer's own
 /// (`LAYER_KEYS`: folders): the memory budgets, which depend on the machine's
-/// card and memory.
-const EXCLUDED: &[&str] = &["stream_budget", "card_budget"];
+/// card and memory, the room for files on its disk, and HDR, which is the screen's.
+const EXCLUDED: &[&str] = &["stream_budget", "card_budget", "cache_size", "hdr", "hdr_peak_brightness", "hdr_black_level", "hdr_brightness", "hdr_paper_white"];
 
 /// Whether `key` is machine-specific: by name, or by looking like a folder,
 /// a path, a library or a device.
@@ -84,35 +86,37 @@ fn not_kept(key: &str) -> bool {
 /// What the F1 menu has now, as entries, every excluded key left out.
 pub(super) fn snapshot(s: &State) -> Vec<Entry> {
     let mut out = Vec::new();
-    for o in &s.opts {
+    // (One that waits for a later version stays in the file alone.)
+    for o in s.opts.iter().filter(|o| !o.def.later()) {
         let text = o.wanted.map_or("default", |i| o.def.choices[i].text);
         out.push(entry(SETTINGS_SECTION, o.def.key, text));
     }
     out.push(entry(MENU_SECTION, "text", look::text_name(s)));
     // The console only when it was chosen in the menu: else it follows the host.
     if menu::value(s, "console").is_some() {
-        out.push(entry(MENU_SECTION, "console", if menu::series_s(s) { "series-s" } else { "series-x" }));
+        out.push(entry(MENU_SECTION, "console", menu::console(s).key()));
     }
     for (i, start) in STARTS.iter().enumerate() {
         if start.store == Store::Menu && !not_kept(start.key) {
             out.push(entry(MENU_SECTION, start.key, start.values[extra::current(s, i)].0));
         }
     }
-    let profile = mouse::profile();
-    out.push(entry(CONTROLS_SECTION, "profile", profile.as_str()));
-    out.push(entry(CONTROLS_SECTION, "enabled", if mouse::live_enabled() { "1" } else { "0" }));
+    let switch = |on: bool| if on { "1" } else { "0" };
+    // Its keys say exactly what they say: 0.1.4's, without this line, are read as it meant them.
+    out.push(entry(CONTROLS_SECTION, KEYS_VERSION, "2"));
+    out.push(entry(CONTROLS_SECTION, "profile", mouse::profile().word()));
+    // (Nothing of a run with a controller alone.)
+    if mouse::active() {
+        out.push(entry(CONTROLS_SECTION, "enabled", switch(mouse::on())));
+    }
     out.push(entry(CONTROLS_SECTION, "sensitivity", format!("{:.2}", mouse::look_sensitivity())));
-    out.push(entry(CONTROLS_SECTION, "invert_y", if mouse::look_invert_y() { "1" } else { "0" }));
-    out.push(entry(CONTROLS_SECTION, "wheel_invert", if mouse::wheel_invert() { "1" } else { "0" }));
-    out.push(entry(CONTROLS_SECTION, "vehicle_auto_center", mouse::vehicle_auto_center_mode().ini_value()));
-    out.push(entry(CONTROLS_SECTION, "keyboard_driving", if mouse::keyboard_driving_wanted() { "1" } else { "0" }));
-    // A preset profile is its name; only a custom layout lists its keys.
-    if profile == Profile::Custom {
-        for m in mouse::CONTROLS {
-            if let Some(text) = mouse::binding_text(m.key) {
-                out.push(entry(CONTROLS_SECTION, m.key, text));
-            }
-        }
+    out.push(entry(CONTROLS_SECTION, "invert_y", switch(mouse::look_invert_y())));
+    out.push(entry(CONTROLS_SECTION, "wheel_invert", switch(mouse::wheel_invert())));
+    out.push(entry(CONTROLS_SECTION, "vehicle_auto_center", mouse::mode_word(mouse::vehicle_auto_center_mode())));
+    out.push(entry(CONTROLS_SECTION, "keyboard_driving", switch(mouse::keyboard_driving_wanted())));
+    out.push(entry(CONTROLS_SECTION, "auto_pad_layout", switch(mouse::follows_layout())));
+    for m in mouse::CONTROLS {
+        out.push(entry(CONTROLS_SECTION, m.key, mouse::binding_text(m.key)));
     }
     out.retain(|e| !excluded(&e.key));
     out
@@ -182,7 +186,7 @@ pub(super) fn parse(text: &str) -> Result<Vec<Line>, String> {
 #[derive(Debug, PartialEq)]
 pub(super) enum MenuSet {
     Text(&'static str),
-    Console { series_s: bool },
+    Console(Console),
 }
 
 /// What an import will do, checked: nothing here is applied yet.
@@ -230,9 +234,31 @@ fn last_line_wins(lines: &[Line]) -> Vec<&Line> {
     kept
 }
 
+/// The options 0.1.4 wrote into every export, chosen or not, whose default is
+/// another here: the value it had for each with nothing chosen.
+pub(super) const UNTOUCHED_0_1_4: &[(&str, &str)] =
+    &[("keyboard_driving", "0"), ("vehicle_auto_center", "1")];
+
+/// The line of the controls that tells this engine's keys from 0.1.4's.
+const KEYS_VERSION: &str = "version";
+
+/// Options of older versions that have nothing to set here: passed over without a word. (The
+/// engine gives the recording threads their priority itself.)
+const GONE: &[&str] = &["record_priority"];
+
+/// Whether `value` is 0.1.4's default of an option whose default is another here.
+fn untouched_0_1_4(key: &str, value: &str) -> bool {
+    UNTOUCHED_0_1_4.iter().any(|&(k, was)| k == key && was == value)
+}
+
 /// Checks every line of an import file against what the menu has.
 pub(super) fn plan(lines: &[Line]) -> Plan {
     let mut plan = Plan::default();
+    // 0.1.4 wrote the name of its key layout, and no version of its keys.
+    let says = |key: &str| lines.iter().any(|l| l.section == CONTROLS_SECTION && l.key == key);
+    let of_0_1_4 = says("profile") && !says(KEYS_VERSION);
+    let mut keys: Vec<(String, String)> = Vec::new();
+    let mut layout = None;
     for l in last_line_wins(lines) {
         if l.section == HEADER {
             continue;
@@ -246,9 +272,12 @@ pub(super) fn plan(lines: &[Line]) -> Plan {
             plan.skipped.push((name, "a path, never imported".to_owned()));
             continue;
         }
+        if l.section == MENU_SECTION && GONE.contains(&l.key.as_str()) {
+            continue;
+        }
         let bad = |plan: &mut Plan| not_a_value(plan, &name, &l.value);
         match l.section.as_str() {
-            SETTINGS_SECTION => match SETTINGS.iter().position(|d| d.key == l.key) {
+            SETTINGS_SECTION => match SETTINGS.iter().position(|d| d.key == l.key && !d.later()) {
                 None => plan.ignored.push(name),
                 Some(i) => match parse_choice(&SETTINGS[i], &l.value) {
                     Some(pick) => plan.settings.push((i, pick)),
@@ -260,10 +289,9 @@ pub(super) fn plan(lines: &[Line]) -> Plan {
                     Some(t) => plan.menu.push(MenuSet::Text(t)),
                     None => bad(&mut plan),
                 },
-                "console" => match l.value.to_ascii_lowercase().as_str() {
-                    "series-s" => plan.menu.push(MenuSet::Console { series_s: true }),
-                    "series-x" => plan.menu.push(MenuSet::Console { series_s: false }),
-                    _ => bad(&mut plan),
+                "console" => match Console::of_key(&l.value) {
+                    Some(c) => plan.menu.push(MenuSet::Console(c)),
+                    None => bad(&mut plan),
                 },
                 key => match STARTS.iter().position(|st| st.key == key && st.store == Store::Menu && !not_kept(key)) {
                     None => plan.ignored.push(name),
@@ -274,7 +302,8 @@ pub(super) fn plan(lines: &[Line]) -> Plan {
                 },
             },
             CONTROLS_SECTION => match l.key.as_str() {
-                "profile" => match Profile::parse(&l.value) {
+                KEYS_VERSION => {}
+                "profile" => match mouse::Profile::parse(&l.value) {
                     Some(p) => plan.controls.profile = Some(p),
                     None => bad(&mut plan),
                 },
@@ -282,18 +311,28 @@ pub(super) fn plan(lines: &[Line]) -> Plan {
                     Some(v) => plan.controls.enabled = Some(v),
                     None => bad(&mut plan),
                 },
-                "invert_y" => match flag(&l.value) {
-                    Some(v) => plan.controls.invert_y = Some(v),
-                    None => bad(&mut plan),
-                },
                 "wheel_invert" => match flag(&l.value) {
                     Some(v) => plan.controls.wheel_invert = Some(v),
+                    None => bad(&mut plan),
+                },
+                "auto_pad_layout" => match flag(&l.value) {
+                    Some(v) => layout = Some(v),
+                    None => bad(&mut plan),
+                },
+                "invert_y" => match flag(&l.value) {
+                    Some(v) => plan.controls.invert_y = Some(v),
                     None => bad(&mut plan),
                 },
                 "sensitivity" => match l.value.parse::<f32>().ok().filter(|v| (mouse::MIN_SENS..=mouse::MAX_SENS).contains(v)) {
                     Some(v) => plan.controls.sensitivity = Some(v),
                     None => bad(&mut plan),
                 },
+                "keyboard_driving" if of_0_1_4 && untouched_0_1_4(&l.key, &l.value) => {
+                    plan.controls.keyboard_driving = Some(mouse::keyboard_driving_default());
+                }
+                "vehicle_auto_center" if of_0_1_4 && untouched_0_1_4(&l.key, &l.value) => {
+                    plan.controls.vehicle_auto_center = AutoCenterMode::parse(extra::start_default("vehicle_auto_center"));
+                }
                 "keyboard_driving" => match flag(&l.value) {
                     Some(v) => plan.controls.keyboard_driving = Some(v),
                     None => bad(&mut plan),
@@ -302,16 +341,23 @@ pub(super) fn plan(lines: &[Line]) -> Plan {
                     Some(m) => plan.controls.vehicle_auto_center = Some(m),
                     None => bad(&mut plan),
                 },
-                key => match mouse::CONTROLS.iter().find(|m| m.key == key) {
-                    None => plan.ignored.push(name),
-                    Some(m) => match mouse::clean_binding(&l.value) {
-                        Some(text) => plan.controls.binds.push((m.key, text)),
-                        None => bad(&mut plan),
-                    },
+                key if wool_core::controls::control(key).is_none() => plan.ignored.push(name),
+                key => match mouse::clean_binding(&l.value) {
+                    Some(text) => keys.push((key.to_owned(), text)),
+                    None => bad(&mut plan),
                 },
             },
             _ => plan.ignored.push(name),
         }
+    }
+    // Keys written out count themselves; a fixed layout is its name alone.
+    if keys.is_empty() {
+        plan.controls.profile = plan.controls.profile.filter(|p| *p != mouse::Profile::Custom);
+    } else {
+        plan.controls.profile = None;
+        let (binds, follows) = wool_core::controls::shared_keys(&keys, of_0_1_4);
+        plan.controls.binds = binds;
+        plan.controls.layout = layout.or(of_0_1_4.then_some(follows));
     }
     plan
 }
@@ -339,16 +385,15 @@ impl Outcome {
 /// Whether a start option's change waits for the next start: not the display
 /// mode (set at once, as Alt+Enter does) and not the panels' (read at their
 /// next painting).
-fn start_needs_restart(key: &str) -> bool {
+pub(super) fn start_needs_restart(key: &str) -> bool {
     !matches!(key, "display_mode" | "perf_overlay") && !key.starts_with("panel_")
 }
 
-/// Whether the Controls values to import wait for the next start: keyboard
-/// driving is read once at the title's start (`running`: what the title runs
-/// with), and the vehicle camera's auto-center only without its hook.
-fn controls_need_restart(c: &ControlsImport, running_keyboard_driving: bool, auto_center_now: AutoCenterMode, hook_active: bool) -> bool {
-    c.keyboard_driving.is_some_and(|v| v != running_keyboard_driving)
-        || (!hook_active && c.vehicle_auto_center.is_some_and(|m| m != auto_center_now))
+/// Whether the Controls values to import wait for the next start: only the
+/// vehicle camera's auto-center, and only without its hook. (Keyboard driving
+/// is taken at once.)
+fn controls_need_restart(c: &ControlsImport, auto_center_now: AutoCenterMode, hook_active: bool) -> bool {
+    !hook_active && c.vehicle_auto_center.is_some_and(|m| m != auto_center_now)
 }
 
 /// Puts a checked plan into the menu: every value through the menu's own
@@ -371,13 +416,13 @@ pub(super) fn apply(s: &mut State, mut plan: Plan) -> Outcome {
     for set in std::mem::take(&mut plan.menu) {
         match set {
             MenuSet::Text(name) => menu::set_value(s, "text", (name != look::text_names()[0]).then_some(name)),
-            MenuSet::Console { series_s } => {
+            MenuSet::Console(to) => {
                 if menu::console_fixed() {
                     plan.skipped.push((format!("{MENU_SECTION}.console"), "fixed on the command line".to_owned()));
                     continue;
                 }
-                if menu::series_s(s) != series_s {
-                    menu::switch_console(s);
+                if menu::console(s) != to {
+                    menu::set_console(s, to);
                     restart = true;
                 }
             }
@@ -396,16 +441,11 @@ pub(super) fn apply(s: &mut State, mut plan: Plan) -> Outcome {
         }
         applied += 1;
     }
-    let mut controls = std::mem::take(&mut plan.controls);
-    if controls.enabled.is_some() && mouse::controls_mode() == mouse::ControlsMode::Pad {
-        controls.enabled = None;
-        plan.skipped.push((format!("{CONTROLS_SECTION}.enabled"), "fixed by WOOL_CONTROLS=pad".to_owned()));
-    }
+    let controls = std::mem::take(&mut plan.controls);
     let controls_count = controls.count();
     // Read before the import changes them: what runs now against what is asked.
     let controls_restart = controls_need_restart(
         &controls,
-        crate::vehicle::keyboard_driving(),
         mouse::vehicle_auto_center_mode(),
         crate::vehicle::auto_center_hook_active(),
     );
@@ -436,7 +476,7 @@ pub(super) fn import_file(s: &mut State, path: &Path) -> String {
             return Err("the file is too large to be a settings file".to_owned());
         }
         let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-        let lines = parse(&mouse::decode_controls(&bytes))?;
+        let lines = parse(&mouse::decode_text(&bytes))?;
         Ok(apply(s, plan(&lines)))
     })();
     match result {
@@ -708,7 +748,6 @@ mod tests {
             entry(SETTINGS_SECTION, "upscaler", "default"),
             entry(MENU_SECTION, "text", "large"),
             entry(MENU_SECTION, "advisor", "0"),
-            entry(CONTROLS_SECTION, "profile", "custom"),
             entry(CONTROLS_SECTION, "sensitivity", "1.50"),
             entry(CONTROLS_SECTION, "invert_y", "1"),
             entry(CONTROLS_SECTION, "vehicle_auto_center", "auto"),
@@ -734,22 +773,21 @@ mod tests {
         let (i, v) = plan.starts[0];
         assert_eq!((STARTS[i].key, STARTS[i].values[v].0), ("advisor", "0"));
         let c = &plan.controls;
-        assert_eq!(c.profile, Some(Profile::Custom));
         assert_eq!(c.sensitivity, Some(1.5));
         assert_eq!(c.invert_y, Some(true));
         assert_eq!(c.vehicle_auto_center, Some(AutoCenterMode::Auto));
         assert_eq!(
             c.binds,
-            [("move_up", "Up".to_owned()), ("enter_vehicle", "F, E".to_owned()), ("jump", "none".to_owned())]
+            [("move_up", "Up".to_owned()), ("jump", "none".to_owned()), ("enter_vehicle", "F, E".to_owned())]
         );
         assert_eq!(c.keyboard_driving, Some(true));
-        assert_eq!(plan.count(), 2 + 1 + 1 + 5 + 3);
+        assert_eq!(plan.count(), 2 + 1 + 1 + 4 + 3);
     }
 
     #[test]
     fn a_choice_of_every_option_round_trips() {
         // Each option's every value, as the export would write it.
-        for def in SETTINGS.iter() {
+        for def in SETTINGS.iter().filter(|d| !d.later() && !excluded(d.key)) {
             let mut texts = vec!["default"];
             texts.extend(def.choices.iter().map(|c| c.text));
             for (n, text) in texts.iter().enumerate() {
@@ -799,10 +837,10 @@ mod tests {
             assert!(excluded(key), "{key}");
         }
         for def in SETTINGS.iter() {
-            assert!(!excluded(def.key), "{} would never be exported", def.key);
+            assert_eq!(excluded(def.key), def.key.starts_with("hdr"), "{}", def.key);
         }
         for st in STARTS {
-            assert_eq!(excluded(st.key), matches!(st.key, "stream_budget" | "card_budget"), "{}", st.key);
+            assert_eq!(excluded(st.key), matches!(st.key, "stream_budget" | "card_budget" | "cache_size"), "{}", st.key);
         }
         for m in mouse::CONTROLS {
             assert!(!excluded(m.key), "{} would never be exported", m.key);
@@ -842,7 +880,7 @@ mod tests {
             file: super::super::file::File::parse(&super::super::file::default_text()),
             opts: SETTINGS
                 .iter()
-                .map(|def| super::super::Opt { def, wanted: None, running: None, queued: None, title: None, env: None })
+                .map(|def| super::super::Opt { def, wanted: None, saved: None, running: None, queued: None, title: None, env: None })
                 .collect(),
             menu: Default::default(),
             manager: None,
@@ -898,24 +936,124 @@ mod tests {
         assert!(!start_needs_restart("display_mode"));
         assert!(!start_needs_restart("panel_shown"));
         assert!(!start_needs_restart("perf_overlay"));
-        assert!(start_needs_restart("record_priority"));
+        assert!(start_needs_restart("no_tearing"));
         assert!(!start_needs_restart("panel_anything"));
         assert!(start_needs_restart("advisor"));
     }
 
     #[test]
-    fn keyboard_driving_and_the_auto_center_without_its_hook_ask_for_a_restart() {
-        let none = ControlsImport::default();
-        let drive = |on| ControlsImport { keyboard_driving: Some(on), ..Default::default() };
+    fn only_the_auto_center_without_its_hook_asks_for_a_restart() {
         let center = |m| ControlsImport { vehicle_auto_center: Some(m), ..Default::default() };
-        assert!(!controls_need_restart(&none, false, AutoCenterMode::Auto, false));
-        assert!(controls_need_restart(&drive(true), false, AutoCenterMode::Auto, true));
-        assert!(controls_need_restart(&drive(false), true, AutoCenterMode::Auto, true));
-        assert!(!controls_need_restart(&drive(true), true, AutoCenterMode::Auto, true), "as it runs");
+        assert!(!controls_need_restart(&ControlsImport::default(), AutoCenterMode::Auto, false));
+        let drive = ControlsImport { keyboard_driving: Some(true), ..Default::default() };
+        assert!(!controls_need_restart(&drive, AutoCenterMode::Auto, false));
         // The auto-center is live with its hook, a restart without it.
-        assert!(!controls_need_restart(&center(AutoCenterMode::Off), false, AutoCenterMode::Auto, true));
-        assert!(controls_need_restart(&center(AutoCenterMode::Off), false, AutoCenterMode::Auto, false));
-        assert!(!controls_need_restart(&center(AutoCenterMode::Auto), false, AutoCenterMode::Auto, false));
+        assert!(!controls_need_restart(&center(AutoCenterMode::Off), AutoCenterMode::Auto, true));
+        assert!(controls_need_restart(&center(AutoCenterMode::Off), AutoCenterMode::Auto, false));
+        assert!(!controls_need_restart(&center(AutoCenterMode::Auto), AutoCenterMode::Auto, false));
+    }
+
+    /// An older version's export: what this engine has no place for is passed
+    /// over, the rest is taken.
+    #[test]
+    fn an_older_export_is_still_read() {
+        let text = "[wool-settings]\nversion = 1\n[controls]\nprofile = custom\nenabled = 1\nwheel_invert = 0\nwalk = none\njump = Space\n";
+        let plan = plan(&parse(text).unwrap());
+        assert!(plan.skipped.is_empty(), "{:?}", plan.skipped);
+        assert!(plan.ignored.is_empty(), "{:?}", plan.ignored);
+        assert_eq!((plan.controls.enabled, plan.controls.wheel_invert), (Some(true), Some(false)));
+        // At its default there, so at its default here.
+        assert_eq!(plan.controls.binds, [("walk", "none".to_owned()), ("jump", "Space, X".to_owned())]);
+    }
+
+    /// A fixed layout of 0.1.4 is its name alone; its keys are the layout's.
+    #[test]
+    fn an_older_exports_layout_is_taken_by_its_name() {
+        let read = |lines: &str| plan(&parse(&format!("[wool-settings]\nversion = 1\n[controls]\n{lines}")).unwrap()).controls;
+        assert_eq!(read("profile = classic\nsensitivity = 2\n").profile, Some(mouse::Profile::Classic));
+        assert_eq!(read("profile = modern\n").profile, Some(mouse::Profile::Modern));
+        assert_eq!(read("profile = custom\n").profile, None);
+        // The player's own keys mean the buttons they were for there; stock ones follow the title.
+        assert_eq!(read("profile = custom\nsprint = L\n").layout, Some(false));
+        assert_eq!(read("profile = custom\nview = B\n").layout, Some(true));
+        // This engine says it itself.
+        assert_eq!(read("version = 2\nprofile = custom\nsprint = L\nauto_pad_layout = 1\n").layout, Some(true));
+        assert_eq!(plan(&parse("[wool-settings]\nversion = 1\n[controls]\nprofile = sideways\n").unwrap()).skipped.len(), 1);
+    }
+
+    /// 0.1.4 wrote every key of a layout of the player's own. None of its
+    /// defaults takes a mouse button or a fixed key away here.
+    #[test]
+    fn the_keys_of_an_older_export_keep_the_mouse() {
+        let binds = |keys: &str| {
+            let text = format!("[wool-settings]\nversion = 1\n[controls]\nprofile = custom\n{keys}");
+            let plan = plan(&parse(&text).unwrap());
+            assert!(plan.skipped.is_empty(), "{:?}", plan.skipped);
+            plan.controls.binds
+        };
+        let of = |binds: &[(&str, String)], key: &str| binds.iter().find(|b| b.0 == key).map(|b| b.1.clone()).unwrap();
+        // All as 0.1.4 wrote them, one key changed (`view`).
+        let all = "move_up = W\nmove_down = S\nmove_left = A\nmove_right = D\nsprint = Shift\njump = Space\nreload = R\n\
+                   enter_vehicle = F\ninteract = E\nweapon_wheel = Tab\ncover = Q\ncrouch = Ctrl\nlook_behind = C\nfocus = CapsLock\n\
+                   menu = Esc\nview = B\ndpad_up = Up\ndpad_down = Down\ndpad_left = Left\ndpad_right = Right\nshoot_key = X\n\
+                   aim_key = Z\nhandbrake = Space\nright_stick_mouse = Alt\nhorn = none\nheadlights = none\nflight_yaw_left = none\n\
+                   flight_yaw_right = none\nflight_pitch_down = none\nflight_pitch_up = none\nflight_gear = none\n";
+        let got = binds(all);
+        assert_eq!(got.len(), all.lines().count());
+        for m in mouse::CONTROLS.iter().filter(|m| all.contains(&format!("{} = ", m.key))) {
+            assert_eq!(of(&got, m.key), if m.key == "view" { "B" } else { m.default }, "{}", m.key);
+        }
+        // The player's own keys, beside the mouse's.
+        let got = binds("shoot_key = P\naim_key = none\nsprint = L\ninteract = G\ndpad_right = Right\nhorn = J\n");
+        assert_eq!(of(&got, "shoot_key"), "Mouse1, P");
+        assert_eq!(of(&got, "aim_key"), "Mouse2");
+        assert_eq!(of(&got, "sprint"), "L");
+        assert_eq!((of(&got, "interact"), of(&got, "dpad_right")), ("G".to_owned(), "Right".to_owned()));
+        assert_eq!(of(&got, "horn"), "J");
+        // A second key the player gave to something else is not on both.
+        let got = binds("reload = X\njump = Space\ncover = Mouse3\nlook_behind = C\n");
+        assert_eq!(of(&got, "reload"), "X");
+        assert_eq!(of(&got, "jump"), "Space");
+        assert_eq!(of(&got, "cover"), "Mouse3, Mouse5");
+        assert_eq!(of(&got, "look_behind"), "C");
+        // A control without a key in 0.1.4 does not take the player's own here.
+        for (keys, none, kept) in [
+            ("enter_vehicle = N\nhorn = none\nheadlights = none\n", "horn", ("headlights", "H")),
+            ("enter_vehicle = H\nhorn = none\nheadlights = none\n", "headlights", ("horn", "N")),
+            ("enter_vehicle = E\ninteract = F\nflight_yaw_right = none\nflight_yaw_left = none\n", "flight_yaw_right", ("flight_yaw_left", "Q")),
+            ("enter_vehicle = Q\nflight_yaw_right = none\nflight_yaw_left = none\n", "flight_yaw_left", ("flight_yaw_right", "E")),
+            ("walk = LShift\nflight_pitch_down = none\nflight_pitch_up = none\n", "flight_pitch_down", ("flight_pitch_up", "Ctrl")),
+        ] {
+            let got = binds(keys);
+            assert_eq!(of(&got, none), "none", "{keys}");
+            assert_eq!(of(&got, kept.0), kept.1, "{keys}");
+        }
+        // This engine's own export is taken as it is.
+        let own = "[wool-settings]\nversion = 1\n[controls]\nshoot_key = Mouse1, P\nhorn = none\njump = Space\n";
+        let own = plan(&parse(own).unwrap()).controls.binds;
+        assert_eq!(own, [("jump", "Space".to_owned()), ("shoot_key", "Mouse1, P".to_owned()), ("horn", "none".to_owned())]);
+    }
+
+    /// What 0.1.4 wrote without being asked is the default here; what the player
+    /// chose, and all of this engine's own export, is taken as it stands.
+    #[test]
+    fn an_older_exports_untouched_options_are_the_defaults_here() {
+        let read = |profile: &str, driving: &str, center: &str| {
+            let text = format!(
+                "[wool-settings]\nversion = 1\n[menu]\nrecord_priority = 1\n[controls]\n{profile}\
+                 keyboard_driving = {driving}\nvehicle_auto_center = {center}\n"
+            );
+            let plan = plan(&parse(&text).unwrap());
+            // (The recording threads' priority has no row here: nothing is said of it.)
+            assert!(plan.skipped.is_empty() && plan.ignored.is_empty() && plan.starts.is_empty(), "{:?} {:?}", plan.skipped, plan.ignored);
+            (plan.controls.keyboard_driving.unwrap(), plan.controls.vehicle_auto_center.unwrap())
+        };
+        let old = "profile = modern\n";
+        assert_eq!(read(old, "0", "1"), (true, AutoCenterMode::Auto));
+        assert_eq!(read(old, "1", "0"), (true, AutoCenterMode::Off));
+        assert_eq!(read(old, "1", "auto"), (true, AutoCenterMode::Auto));
+        assert_eq!(read("", "0", "1"), (false, AutoCenterMode::On));
+        assert_eq!(read("version = 2\nprofile = modern\n", "0", "1"), (false, AutoCenterMode::On));
     }
 
     #[test]

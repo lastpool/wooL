@@ -47,6 +47,8 @@ fn virtual_hud_said(value: Option<&str>) -> bool {
     value.is_some_and(|v| v.trim() == "1")
 }
 
+// (The radar's draws ask for it with the ultrawide sizes.)
+#[allow(dead_code)]
 pub(crate) fn active() -> bool {
     !virtual_hud()
         && wool_core::NATIVE_OUTPUT.get().is_some()
@@ -88,6 +90,8 @@ pub fn selected_virtual_size(output: (u32, u32)) -> Option<(u32, u32)> {
     )
 }
 
+// (The radar's draws ask for it with the ultrawide sizes.)
+#[allow(dead_code)]
 pub(crate) fn viewport(
     original: windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT,
     minimap: bool,

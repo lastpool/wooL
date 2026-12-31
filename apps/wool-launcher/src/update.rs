@@ -46,7 +46,10 @@ const USER_AGENT: &str = "wooL-launcher";
 
 /// Files of the player's at the root, and folders of theirs under it: an
 /// update never writes or removes anything there.
-const PROTECTED_FILES: [&str; 3] = ["controls.ini", "launcher.json", "game-dir.txt"];
+const PROTECTED_FILES: [&str; 4] = ["controls.ini", "bindings.ini", "launcher.json", "game-dir.txt"];
+/// The player's own beside the engine: the keyboard's and mouse's files, mods, and
+/// the ultrawide patches' options and what they write.
+const PROTECTED_IN_BIN: [&str; 4] = ["controls.ini", "bindings.ini", "mods", "ultrawide"];
 const PROTECTED_DIRS: [&str; 5] = ["cache", "logs", "reports", "mods", "data"];
 
 /// The launcher's file, at the root of the play folder (or, before 0.1.1,
@@ -264,6 +267,7 @@ pub fn protected(rel: &Path) -> bool {
     PROTECTED_DIRS.contains(&first.as_str())
         || first.starts_with("backup-")
         || (parts.len() == 1 && PROTECTED_FILES.contains(&first.as_str()))
+        || (first == BIN && parts.get(1).is_some_and(|p| PROTECTED_IN_BIN.contains(&p.as_str())))
 }
 
 /// A name in a zip as a relative path, if it stays inside the folder it is
@@ -876,10 +880,10 @@ mod tests {
 
     #[test]
     fn the_players_files_are_protected() {
-        for p in ["controls.ini", "Launcher.JSON", "game-dir.txt", "cache/pipelines/x.bin", "logs/a.log", "reports/r.txt", "mods/m.dll", "mods", "data/7952987A/menu_style.ini", "backup-0.1.0/bin/wool.exe", ""] {
+        for p in ["controls.ini", "Launcher.JSON", "game-dir.txt", "cache/pipelines/x.bin", "logs/a.log", "reports/r.txt", "mods/m.dll", "mods", "data/7952987A/menu_style.ini", "backup-0.1.0/bin/wool.exe", "", "bindings.ini", "bin/Bindings.ini", "bin/controls.ini", "bin/mods", "bin/mods/a.asi", "bin/ultrawide/uw-options.ini"] {
             assert!(protected(Path::new(p)), "{p}");
         }
-        for p in ["bin/wool.exe", "bin/wool-launcher.exe", "bin/controls.ini", "bin/dlss/nvngx_dlss.dll", "README.txt"] {
+        for p in ["bin/wool.exe", "bin/wool-launcher.exe", "bin/dlss/nvngx_dlss.dll", "README.txt", "bin/first-start/x.bin", "bin/modsx.dll"] {
             assert!(!protected(Path::new(p)), "{p}");
         }
     }

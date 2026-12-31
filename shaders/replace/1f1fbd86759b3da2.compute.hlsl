@@ -97,7 +97,7 @@
 // - every other offset (the tile list's, the masks', the view record's, the decal's, a vertex's:
 //   computed from a group, a view, a decal or an index the listing does not bound): the wrap test and
 //   min 2147483584 (`at`). A constant view's row: min 2147483584 alone, as the translation has it.
-// - the shift's index into t253 (min 2097151): the layer's root view, kept.
+// - the shift's index into t253 is at most 999999, below the 2097151 clamp.
 //
 // Kept everywhere: precise.
 //
@@ -112,8 +112,6 @@
 //
 // Names are from what the console code does with each value; what the title calls them is not known.
 
-#include "view_heap_layout.hlsli"
-
 cbuffer UserData : register(b0, space0) { uint4 ud[2]; };
 
 // The lists of host view slots view tables are read through (README "Descriptors").
@@ -123,7 +121,9 @@ ByteAddressBuffer table_lists : register(t252, space1);
 // the heap, except where the sum passes 2^32, as the translation does.
 ByteAddressBuffer view_shifts : register(t253, space1);
 
-static const uint TITLE_SLOTS_END = TITLE_LIMIT;  // the null slot that ends the title's slots
+static const uint NULL_SLOT = 999999u;        // the heap's null slot
+static const uint TITLE_SLOTS_END = 606782u;  // the null slot that ends the title's slots
+static const uint HEAP_VIEW_SLOT = 606783u;   // the raw view of the title's graphics heap
 static const uint MAX_BYTE = 2147483584u;     // the translation's bound on a raw byte offset
 
 // The view slot of the descriptor at byte `b` of a table (`table` its user-data dword).
@@ -134,7 +134,7 @@ uint heap_slot(uint b) { return min(b >> 5u, TITLE_SLOTS_END); }
 
 // A view of the heap: its slot and the bytes its raw view begins before the console's.
 struct View { uint slot; uint shift; };
-View view_of(uint slot) { View v; v.slot = slot; v.shift = view_shifts.Load(min(min(slot, 2097151u) << 2u, MAX_BYTE)); return v; }
+View view_of(uint slot) { View v; v.slot = slot; v.shift = view_shifts.Load(slot << 2u); return v; }
 uint shifted(View v, uint off) { uint b = off + v.shift; return b < v.shift ? off : b; }
 uint at(View v, uint off) { return min(shifted(v, off), MAX_BYTE); }
 // An offset the listing bounds below 2^32 - 12: no wrap test.
@@ -165,7 +165,7 @@ uint2 table_cbv2(uint e, uint row)
     return b.Load2(min((placed ? (e << 4u) : 0u) + (row << 4u), MAX_BYTE));
 }
 
-float mul_legacy(float a, float b) { precise float p = a * b; return (a == 0.0f || b == 0.0f) ? 0.0f : p; }
+float mul_legacy(float a, float b) { float p = a * b; return (a == 0.0f || b == 0.0f) ? 0.0f : p; }
 
 // The three vertex indices of triangle `tri` of the object whose index descriptor is `w0`.
 uint3 triangle_indices(uint w0, uint tri)
@@ -180,8 +180,8 @@ uint3 triangle_indices(uint w0, uint tri)
     // offsets), per group a base, and 16-bit indices.
     View s = view_of(heap_slot(w0 << 5u));
     ByteAddressBuffer b = srv_nu(s.slot);
-    uint e = b.Load(near(s, (((b.Load(near(s, 0u)) << 4u) & 0x1ffff0u) | 12u) + (tri << 2u)));
     uint2 h0 = b.Load2(near(s, 0u));
+    uint e = b.Load(near(s, (((h0.x << 4u) & 0x1ffff0u) | 12u) + (tri << 2u)));
     uint2 h1 = b.Load2(near(s, ((e >> 17u) & 0x7ff0u) + 12u));
     uint base = (((h0.x << 4u) & 0x1ffff0u) | 12u) + (h0.y << 2u) + ((((h1.x << 2u) & 0x10000u) | (h1.y & 0xffffu)) << 1u);
     uint3 off = base + uint3((e << 1u) & 0xfeu, (e >> 6u) & 0xfeu, (e >> 13u) & 0xfeu);
@@ -214,10 +214,10 @@ float3 vertex_position(Vertices v, uint i)
     if (fmt == 3u) return asfloat(b.Load3(at(v.view, off)));
     if (fmt != 2u) return float3(0.0f, 0.0f, 0.0f);
     uint2 r = b.Load2(at(v.view, off));
-    precise float x = mad(float(r.x >> 8u), v.qscale.x, v.qbase.x);
-    precise float y = mad(float((r.x & 0xffu) | ((r.y & 0xffffu) << 8u)), v.qscale.y, v.qbase.y); // v_perm_b32 0x0c060500
-    precise float z = mad(float(r.y >> 16u), v.qscale.z, v.qbase.z);
-    precise float3 p = float3(x, y, z);
+    float x = mad(float(r.x >> 8u), v.qscale.x, v.qbase.x);
+    float y = mad(float((r.x & 0xffu) | ((r.y & 0xffffu) << 8u)), v.qscale.y, v.qbase.y); // v_perm_b32 0x0c060500
+    float z = mad(float(r.y >> 16u), v.qscale.z, v.qbase.z);
+    float3 p = float3(x, y, z);
     if (v.qorder == 1u) p = float3(x, z, y);
     else if (v.qorder != 0u) p = float3(z, y, x);
     return p.zyx;
@@ -252,17 +252,14 @@ bool pixel_position(uint table0, uint table1, uint consts, uint px, uint py, out
     if (!(key != 0u && view != 0xffffffffu && mask_set < 64u)) return false;
 
     // 0x1d4-0x250.
-    uint w0 = 0u, w1 = 0u;
-    if (has_obj) {
-        w0 = ob.Load(near(objects, obj * 12u));
-        w1 = ob.Load(near(objects, obj * 12u + 4u));
-    }
+    uint2 descriptors = has_obj ? ob.Load2(near(objects, obj * 12u)) : 0u;
+    uint w0 = descriptors.x, w1 = descriptors.y;
     const float k24 = asfloat(0x33800001u);
-    precise float bz = float(vis.z & 0xffffffu);
-    precise float bw = float(vis.w & 0xffffffu);
-    precise float b1 = saturate(k24 * bw);                   // v6
-    precise float b0 = saturate(k24 * bz);                   // v8
-    precise float b2 = saturate(-bz * k24 + 1.0f) - b1;      // v7: v_mad_legacy_f32 clamp, then v_sub
+    float bz = float(vis.z & 0xffffffu);
+    float bw = float(vis.w & 0xffffffu);
+    float b1 = saturate(k24 * bw);                   // v6
+    float b0 = saturate(k24 * bz);                   // v8
+    float b2 = saturate(-bz * k24 + 1.0f) - b1;      // v7: v_mad_legacy_f32 clamp, then v_sub
     uint decal_part = (fields & c1.y) >> (firstbitlow(c1.y) & 31u);
 
     uint3 idx = triangle_indices(w0, vis.x & 0x7ffffu);
@@ -281,7 +278,7 @@ bool pixel_position(uint table0, uint table1, uint consts, uint px, uint py, out
 
     // 0xe9c-0xec0: the position at the pixel.
     float3 p0 = vertex_position(v, idx.x), p1 = vertex_position(v, idx.y), p2 = vertex_position(v, idx.z);
-    precise float3 p;
+    float3 p;
     [unroll] for (uint c = 0u; c < 3u; c++) p[c] = mad(p2[c], b2, mad(p1[c], b1, mul_legacy(p0[c], b0)));
     pos = p;
     part = uint4(mask_set, view, decal_part, 0u);
@@ -298,25 +295,32 @@ groupshared uint mask_words[4];
 // 0xec4-0xfb0: the sums of the 64 lanes' positions, as the console's reduction adds them: a pairwise
 // tree over the lanes in order (float addition commutes exactly, so each step's operand order does not
 // matter, only the grouping).
-float3 tree_sum()
+// The sum of the 64 slots' positions (an invalid slot holds +0), and in `valid` the slots' valid words
+// (0 or 1) as a mask of 64 bits, lane j at bit j & 31 of word j >> 5: one read of each slot for both.
+float3 tree_sum(out uint2 valid)
 {
-    precise float3 s8[8];
+    valid = uint2(0u, 0u);
+    float3 s8[8];
     [unroll] for (uint g = 0u; g < 8u; g++) {
-        precise float3 x[8];
-        [unroll] for (uint k = 0u; k < 8u; k++) x[k] = asfloat(lane_pos[8u * g + k].xyz);
+        float3 x[8];
+        [unroll] for (uint k = 0u; k < 8u; k++) {
+            uint4 r = lane_pos[8u * g + k];
+            x[k] = asfloat(r.xyz);
+            valid[g >> 2u] |= r.w << (((g & 3u) << 3u) | k);
+        }
         s8[g] = ((x[0] + x[1]) + (x[2] + x[3])) + ((x[4] + x[5]) + (x[6] + x[7]));
     }
-    precise float3 r = ((s8[0] + s8[1]) + (s8[2] + s8[3])) + ((s8[4] + s8[5]) + (s8[6] + s8[7]));
+    float3 r = ((s8[0] + s8[1]) + (s8[2] + s8[3])) + ((s8[4] + s8[5]) + (s8[6] + s8[7]));
     return r;
 }
 
 // 0xfcc-0xfe0: a valid lane's squared distance from the mean.
 float squared_distance(float3 p, float3 mean)
 {
-    precise float dy = p.y - mean.y;
-    precise float dx = p.x - mean.x;
-    precise float dz = p.z - mean.z;
-    precise float d2 = mad(dz, dz, mad(dx, dx, dy * dy));
+    float dy = p.y - mean.y;
+    float dx = p.x - mean.x;
+    float dz = p.z - mean.z;
+    float d2 = mad(dz, dz, mad(dx, dx, dy * dy));
     return d2;
 }
 
@@ -353,26 +357,24 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
     GroupMemoryBarrierWithGroupSync();
 
     if (inside) {
-        // 0xfb4, 0x1044: the valid lanes' count and the first of them.
-        uint count = 0u, first = 64u;
-        [loop] for (uint j = 0u; j < 64u; j++) {
-            uint w = lane_pos[j].w;
-            count += w;
-            if (w != 0u && first == 64u) first = j;
-        }
+        // 0xec4-0xfb0: the sums of the positions; 0xfb4, 0x1044: the valid lanes' count and the first of
+        // them (read only when there is one), from the same reads of the slots.
+        uint2 valid;
+        float3 sum = tree_sum(valid);
+        uint count = countbits(valid.x) + countbits(valid.y);
+        uint first = valid.x != 0u ? firstbitlow(valid.x) : 32u + firstbitlow(valid.y);
         // 0x108c-0x1098: the decals are tested when a lane is valid.
         if (count != 0u) {
-            // 0xec4-0xfc8: the mean position.
-            float3 sum = tree_sum();
-            precise float rc = 1.0f / float(count & 0xffu);   // v_cvt_f32_ubyte0, v_rcp_iflag_f32
-            precise float3 mean = sum * rc;
+            // 0xfc0-0xfc8: the mean position.
+            float rc = 1.0f / float(count & 0xffu);   // v_cvt_f32_ubyte0, v_rcp_iflag_f32
+            float3 mean = sum * rc;
             // 0xfcc-0x1038, 0x1058: the radius, the largest distance of a valid lane from the mean.
-            precise float far2 = asfloat(0xff800000u);
+            float far2 = asfloat(0xff800000u);
             [loop] for (uint k = 0u; k < 64u; k++) {
                 uint4 r = lane_pos[k];
                 if (r.w != 0u) far2 = max(far2, squared_distance(asfloat(r.xyz), mean));
             }
-            precise float radius = sqrt(far2);
+            float radius = sqrt(far2);
             // 0x1060-0x1068: the first valid lane's mask set, view and decal part.
             uint4 fp = lane_part[first];
             uint mask_set = fp.x, view = fp.y, decal_part = fp.z;
@@ -389,31 +391,31 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
             View decals = view_of(table_slot(table0, 544u));
             ByteAddressBuffer dc = srv(decals.slot);
             Texture2D<float4> boxes = tex(table_slot(table0, 1888u));
-            precise float3 cell = float3(asfloat(0x3a001002u) * extent.x,   // 1 / 2047
+            float3 cell = float3(asfloat(0x3a001002u) * extent.x,   // 1 / 2047
                                          asfloat(0x3a802008u) * extent.y,   // 1 / 1023
                                          asfloat(0x3a001002u) * extent.z);
-            precise float3 rel = mean - origin;
+            float3 rel = mean - origin;
             uint half_at = 0xc0u + 0x5cu * decal_part;
 
             // 0x1190-0x12cc: decals t and t + 64; a decal of the mask whose sphere (the half at
             // half_at times its scale, plus the tile's radius) holds its box's packed position sets
             // its bit.
+            uint bit = 1u << (t & 31u);   // t and t + 64 address the same bit in different words
             [loop] for (uint i = t;;) {
                 uint m = (i >> 5u) == 3u ? mask.w : (i >> 5u) == 2u ? mask.z : (i >> 5u) == 1u ? mask.y : mask.x; // 0x1198-0x11dc
-                uint bit = 1u << (i & 31u);
                 if ((m & bit) != 0u) {
                     uint r = (first_decal + i) * 420u;
                     int bx = int(asfloat(dc.Load(at(decals, r))));
                     uint half_word = dc.Load(at(decals, r + half_at));
-                    precise float scale = asfloat(dc.Load(at(decals, r + 12u)));
-                    precise float reach = mad(f16tof32(half_word), scale, radius);  // v_fma_mix_f32
-                    precise float reach2 = reach * reach;
+                    float scale = asfloat(dc.Load(at(decals, r + 12u)));
+                    float reach = mad(f16tof32(half_word), scale, radius);  // v_fma_mix_f32
+                    float reach2 = reach * reach;
                     uint box = asuint(boxes.Load(int3(bx, view, 0)).x);
-                    precise float dy = mad(float((box >> 11u) & 0x3ffu) + 0.5f, -cell.y, rel.y);
-                    precise float dx = mad(float(box >> 21u) + 0.5f, -cell.x, rel.x);
-                    precise float dz = mad(float(box & 0x7ffu) + 0.5f, -cell.z, rel.z);
-                    precise float d2 = mad(dz, dz, mad(dx, dx, dy * dy));
-                    precise bool hit = d2 <= reach2;   // 0x1284 v_cmp_le_f32: false for NaN
+                    float dy = mad(float((box >> 11u) & 0x3ffu) + 0.5f, -cell.y, rel.y);
+                    float dx = mad(float(box >> 21u) + 0.5f, -cell.x, rel.x);
+                    float dz = mad(float(box & 0x7ffu) + 0.5f, -cell.z, rel.z);
+                    float d2 = mad(dz, dz, mad(dx, dx, dy * dy));
+                    bool hit = d2 <= reach2;   // 0x1284 v_cmp_le_f32: false for NaN
                     if (hit) InterlockedOr(mask_words[i >> 5u], bit);
                 }
                 i += 64u;

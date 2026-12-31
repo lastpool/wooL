@@ -10,7 +10,7 @@ Version numbers are `MAJOR.MINOR.PATCH`: patch = fixes, minor = new features, ma
 
 | File | What it is |
 |---|---|
-| `wooL-X.Y.Z.zip` | The whole play folder, ready to run: `wool-launcher.exe`, `bin\wool.exe`, `bin\dlss\`, `bin\shader-replace\`, `bin\first-start\`, `controls.ini` and the license files |
+| `wooL-X.Y.Z.zip` | The whole play folder, ready to run: `wool-launcher.exe`, `bin\wool.exe`, `bin\dlss\`, `bin\shader-replace\`, `bin\first-start\` and the license files |
 | `wooL-X.Y.Z.zip.sha256` | The SHA-256 of the zip |
 
 **No game files are included.** You supply your own copy of the game.

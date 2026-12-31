@@ -1,4 +1,4 @@
-//! Windows' own pieces: the folder picker, opening a file or folder, the
+//! Windows' own pieces: the folder and file pickers, opening a file or folder, the
 //! window's round corners and icon, the local time.
 
 use std::path::{Path, PathBuf};
@@ -9,8 +9,9 @@ use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
 };
 use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
-    FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH, ShellExecuteW,
+    FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{HSTRING, PCWSTR, w};
@@ -75,12 +76,47 @@ pub fn pick_folder(owner: HWND, title: &str) -> Option<PathBuf> {
     }
 }
 
+/// Windows' file picker, over `owner`, for files like `pattern` (`*.zip;*.dll`),
+/// which it calls `kinds`; none when cancelled.
+pub fn pick_files(owner: HWND, title: &str, kinds: &str, pattern: &str) -> Vec<PathBuf> {
+    let (kinds, pattern) = (HSTRING::from(kinds), HSTRING::from(pattern));
+    let types = [COMDLG_FILTERSPEC { pszName: PCWSTR(kinds.as_ptr()), pszSpec: PCWSTR(pattern.as_ptr()) }];
+    // SAFETY: as in `pick_folder`; the filter's strings live through the call.
+    let picked = || unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let options = dialog.GetOptions().ok()?;
+        dialog.SetOptions(options | FOS_ALLOWMULTISELECT | FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM).ok()?;
+        dialog.SetFileTypes(&types).ok()?;
+        let _ = dialog.SetTitle(&HSTRING::from(title));
+        dialog.Show(Some(owner)).ok()?;
+        let items = dialog.GetResults().ok()?;
+        let mut files = Vec::new();
+        for i in 0..items.GetCount().ok()? {
+            let name = items.GetItemAt(i).ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+            files.extend(name.to_string().ok().map(PathBuf::from));
+            CoTaskMemFree(Some(name.0 as *const _));
+        }
+        Some(files)
+    };
+    picked().unwrap_or_default()
+}
+
 /// Opens a file or folder with its usual program.
 pub fn open(path: &Path) {
     let target = HSTRING::from(path.as_os_str());
     // SAFETY: the strings live through the call.
     unsafe {
         ShellExecuteW(None, w!("open"), &target, PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+    }
+}
+
+/// Shows a file in its folder.
+pub fn reveal(file: &Path) {
+    let args = HSTRING::from(format!("/select,\"{}\"", file.display()));
+    // SAFETY: the strings live through the call.
+    unsafe {
+        ShellExecuteW(None, w!("open"), w!("explorer.exe"), &args, PCWSTR::null(), SW_SHOWNORMAL);
     }
 }
 

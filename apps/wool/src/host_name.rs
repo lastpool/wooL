@@ -5,8 +5,9 @@
 //! `DllMain` they read their host's file name (`GetModuleFileNameW(NULL)`)
 //! and stay inactive in any other process. Windows takes that name from the
 //! loader's entry for the main module (`PEB.Ldr`, the entry whose base is
-//! `PEB.ImageBaseAddress`). While `mods::load_all` loads `winmm.dll` (a
-//! proxy beside `wool.exe`), MFG Unlocker and `mods\`, that entry's
+//! `PEB.ImageBaseAddress`). While `mods::load_first` loads `winmm.dll` (a
+//! proxy beside `wool.exe`) and the mods that come first, and again while
+//! `mods::LateMods::load` loads the others, that entry's
 //! `FullDllName` and `BaseDllName` carry the configured file name, in the
 //! same folder; afterwards they are put back, so `wool.exe`'s own later
 //! uses of its path (`std::env::current_exe`, a relaunch) see the real one.
@@ -82,7 +83,7 @@ impl Guard {
 /// Shows the main module as `WOOL_HOST_NAME` when that is set and usable.
 ///
 /// Call this before anything that can load a mod: a library loaded early (the
-/// NVIDIA API, queried by `run::menu_choices` and `advisor::check`, for one)
+/// NVIDIA API, queried by `menu_choices` and `advisor::check`, for one)
 /// can pull in a `winmm.dll` proxy beside `wool.exe` as its own dependency,
 /// and the proxy reads the host's name once, when it loads.
 pub fn apply() -> Guard {

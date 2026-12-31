@@ -1,4 +1,4 @@
-//! The settings menu's new look, as Darner's F1 menu draws it: the whole
+//! The settings menu's new look, as TrustNo1's F1 menu draws it: the whole
 //! picture in wooL's menu background (a gradient and palms), the tabs along the top, the rows of the tab
 //! on the left and what the row picked does on the right. The rows, their
 //! values and what changing them does are the menu's (`super::menu`); this
@@ -15,11 +15,13 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::Arc;
 
+use wool_core::card::Lack;
 use wool_game::settings::{Page, When};
 
-use crate::modules::gameinput::mouse;
+use crate::console::Console;
 
-use super::State;
+use super::{State, keys as mouse, max_rt_lacks, max_rt_runs, neural_lacks};
+use super::leave::Page as Leaving;
 use super::menu::{self, BACK, CONFIRM, DOWN, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, UP};
 
 /// Where the cursor is in the new look.
@@ -29,17 +31,19 @@ pub(super) struct Place {
     /// Per tab: the row picked (an index into the tab's rows).
     row: Vec<usize>,
     /// Asking whether to reset the tab's options to their defaults.
-    ask_reset: bool,
+    pub(super) ask_reset: bool,
     /// The reset asked is of every tab's options (the general tab's row), not the tab's.
     pub(super) reset_everything: bool,
-    /// Asking whether to quit the game.
+    /// Asking whether to quit the game, which is all the menu opened for (the
+    /// pause menu's Exit Game row): no closes it again.
     pub(super) ask_quit: bool,
-    /// The menu opened only to ask that (the pause menu's Exit Game row):
-    /// no closes it again.
-    pub(super) quit_only: bool,
-    /// Choosing a value of the row from its list (Enter opened it): the
-    /// value the cursor is on.
-    pub(super) choosing: Option<usize>,
+    /// The add-ons' page is shown (`super::addons`), not the settings: the
+    /// card its cursor is on.
+    pub(super) addons: Option<usize>,
+    /// The pictures on its cards, once they are read; let go when it closes.
+    pub(super) pictures: Option<Arc<super::pictures::Pictures>>,
+    /// How many times it was opened: pictures read for an earlier time are not taken.
+    pub(super) visit: u32,
     /// The last input came from a pad: its buttons are shown at the foot.
     pub(super) pad: bool,
 }
@@ -60,23 +64,18 @@ pub(super) enum Item {
     Export,
     /// Reads such a file, chosen in a dialog, and applies it.
     Import,
-    /// Starts the game again (two presses).
-    Restart,
-    /// Ends the game, asked first.
-    Quit,
     /// Sets every tab's options to their defaults, asked first.
     ResetAll,
-    /// Keyboard driving (takes effect after a restart).
+    /// Keyboard driving.
     KeyboardDriving,
     /// Mouse and keyboard on or off, at once.
     Mnk,
-    /// The controls profile (`mouse::Profile`).
+    /// The fixed key layouts, and the player's own.
     Profile,
     /// The key of `mouse::CONTROLS[i]`.
     Bind(usize),
-    /// Every control back to a layout, on a second press: Standard PC
-    /// (false) or Standard FPS (true).
-    Preset(bool),
+    /// Every control back to its default, on a second press.
+    Preset,
 }
 
 struct Section {
@@ -96,89 +95,74 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "look.tab.general",
         &[
-            // (Two sections: the list shows all of them, quit too, without scrolling.)
-            ("look.section.settings", &["language", "*text", "*export", "*import", "*reset_all"]),
-            // An option of the title's that is not graphics.
-            ("look.section.gameplay", &["damage_models_enabled"]),
-            ("look.section.game", &["*restart", "*quit"]),
+            ("look.section.settings", &["language", "+game_language", "+skip_intro", "*text", "*export", "*import", "*reset_all"]),
+            // Options of the title's that are not graphics.
+            ("look.section.gameplay", &["ai_timeslicing", "damage_models_enabled"]),
+            ("look.section.world", &["draw_scale", "crowd_density", "traffic_density", "varied_weather"]),
         ],
     ),
     (
         "look.tab.display",
         &[
             // (The console is the launcher's: it always passes `--console`.)
-            ("look.section.output", &["+display_mode", "resolution", "+stretch", "frame_rate"]),
+            ("look.section.output", &["+display_mode", "resolution", "+stretch", "+no_tearing", "frame_rate"]),
             ("look.section.image", &["gamma", "exposure", "motion_blur", "motion_blur_limit", "motion_blur_scale"]),
+            ("look.section.effects", &["aim_vignette"]),
+            ("look.section.hdr", &["hdr", "hdr_peak_brightness", "hdr_black_level", "hdr_brightness", "hdr_paper_white"]),
         ],
     ),
     (
         "look.tab.controls",
         &[
+            // (No row for 0.1.4's shooters' layout: the stock keys follow whichever
+            // layout the title has, theirs too.)
             ("look.section.mouse", &["*mnk", "+sensitivity", "+invert_y", "+wheel_invert"]),
-            ("look.section.camera", &["first_person", "+vehicle_auto_center"]),
+            ("look.section.camera", &["first_person", "first_person_fov", "+vehicle_auto_center"]),
             ("look.section.vehicle", &["*keyboard_driving"]),
-            ("look.section.pad", &["+controls", "+prompts", "+ds_triggers"]),
-            ("look.section.keys", &["*profile", "*binds", "*preset_pc", "*preset_fps"]),
+            ("look.section.pad", &["+controls", "+prompts", "+ds_triggers", "+ds_speaker"]),
+            ("look.section.keys", &["*profile", "*binds", "*preset_pc"]),
         ],
     ),
     (
         "look.tab.hud",
         &[
-            // The radar's rows act only on a native ultrawide output (`unused`).
-            ("look.section.radar", &["hud_placement", "hud_scale"]),
-            // (The advisor writes to the log only: no row.)
-            ("look.section.panels", &["+perf_overlay", "+panel_corner", "+panel_scale", "+panel_opacity", "+panel_color"]),
+            ("look.section.panels", &["+perf_overlay", "+panel_corner", "+panel_scale", "+panel_opacity", "+panel_color", "perf_alerts"]),
             ("look.section.panel_small", &["+panel_small_detail"]),
         ],
     ),
     (
         "look.tab.upscaling",
         &[
-            ("look.section.upscaler", &["upscaler", "scaling_mode", "upscaler_mode", "dlss_preset", "upscaler_sharpening"]),
+            ("look.section.upscaler", &["upscaler", "scaling_mode", "upscaler_mode", "dlss_preset", "upscaler_sharpening", "upscaler_sharpener"]),
+            ("look.section.neural", &["neural_rendering", "neural_rendering_scale"]),
+            ("look.section.ray_tracing", &["beer_rr"]),
             ("look.section.detail", &["taa", "+graphics_preset"]),
         ],
     ),
     (
         "look.tab.frames",
         &[
-            ("look.section.generation", &["frame_generation", "frame_generator", "+fg_backend"]),
+            ("look.section.generation", &["frame_generation", "frame_generator"]),
             ("look.section.latency", &["reflex"]),
-            ("look.section.compat", &["+mfg_unlocker"]),
-            ("look.section.advanced", &["+record_priority"]),
         ],
     ),
     (
         "look.tab.memory",
-        &[("look.section.memory", &["+stream_budget", "+card_budget", "texture_detail", "*heap", "nvapi_cvv"])],
+        &[("look.section.memory", &["+stream_budget", "+card_budget", "+cache_size", "texture_detail", "*heap", "nvapi_cvv"])],
     ),
-];
-
-/// Options kept and applied from the settings file as ever, but shown in no
-/// tab: no reader of theirs was found in the title (`desired_fps`,
-/// `graphics_quality_preset`, `texture_quality`, `sharpen_intensity`); the
-/// layer turns the title's async compute off and runs its own copy queues
-/// (`async_compute_enabled`, `transfer_queues_enabled`); and the sync
-/// interval counts only with a frame-rate cap of 0, which the cap does not
-/// offer.
-const HIDDEN: &[&str] = &[
-    "sync_interval",
-    "desired_fps",
-    "graphics_quality_preset",
-    "texture_quality",
-    "sharpen_intensity",
-    "async_compute_enabled",
-    "transfer_queues_enabled",
 ];
 
 /// The tab of the options not yet tested, and its sections by their keys.
 const UNTESTED_TAB: &str = "look.tab.experimental";
-const UNTESTED_SECTIONS: [&str; 4] = ["look.tab.quality", "look.tab.shadows", "look.tab.textures", "look.tab.water"];
+const UNTESTED_SECTIONS: [&str; 5] = ["look.tab.quality", "look.tab.shadows", "look.tab.textures", "look.tab.fog", "look.tab.water"];
 
 fn untested_tab(key: &str) -> usize {
     if key.contains("shadow") || key.starts_with("rt_") {
         1
-    } else if key.starts_with("water") || key.starts_with("volumetrics") {
+    } else if key.starts_with("volumetrics") {
         3
+    } else if key.starts_with("water") {
+        4
     } else if key.starts_with("tex_")
         || key.contains("lod")
         || key.contains("texture")
@@ -198,7 +182,7 @@ fn untested_tab(key: &str) -> usize {
 fn tabs(s: &State) -> Vec<Tab> {
     let find = |key: &str| s.opts.iter().position(|o| o.def.key == key);
     // A hidden option counts as placed: it goes in no tab.
-    let mut placed: Vec<bool> = s.opts.iter().map(|o| HIDDEN.contains(&o.def.key)).collect();
+    let mut placed: Vec<bool> = s.opts.iter().map(|o| !o.def.shown()).collect();
     let mut tabs: Vec<Tab> = LAYOUT
         .iter()
         .map(|(name, sections)| Tab {
@@ -212,23 +196,20 @@ fn tabs(s: &State) -> Vec<Tab> {
                         for &k in keys.iter() {
                             match k {
                                 "*binds" => items.extend((0..mouse::CONTROLS.len()).map(Item::Bind)),
-                                "*mnk" => items.push(Item::Mnk),
-                                "*profile" => items.push(Item::Profile),
-                                "*preset_pc" => items.push(Item::Preset(false)),
-                                "*preset_fps" => items.push(Item::Preset(true)),
+                                "*preset_pc" => items.push(Item::Preset),
                                 "*text" => items.push(Item::Text),
                                 "*heap" => items.push(Item::Heap),
-                                "*restart" => items.push(Item::Restart),
-                                "*quit" => items.push(Item::Quit),
                                 "*reset_all" => items.push(Item::ResetAll),
                                 "*export" => items.push(Item::Export),
                                 "*import" => items.push(Item::Import),
                                 "*keyboard_driving" => items.push(Item::KeyboardDriving),
+                                "*mnk" => items.push(Item::Mnk),
+                                "*profile" => items.push(Item::Profile),
                                 "*console" => items.push(Item::Console),
                                 _ => {
                                     if let Some(key) = k.strip_prefix('+') {
                                         items.extend(super::extra::start(key).map(Item::Start));
-                                    } else if let Some(o) = find(k).filter(|&o| !HIDDEN.contains(&s.opts[o].def.key)) {
+                                    } else if let Some(o) = find(k).filter(|&o| s.opts[o].def.shown()) {
                                         placed[o] = true;
                                         items.push(Item::Opt(o));
                                     }
@@ -273,69 +254,81 @@ fn t(key: &str) -> &str {
     wool_core::i18n::text(key)
 }
 
-/// The new look's share of a press: `act`, the actions pressed or repeating.
-/// How many values a row has and the index of the one it has, in the order
-/// the help lists them; none for a row whose value is not chosen here.
-fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
+/// What a row is, and with it which button changes it. (The reset is a button of its own.)
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Kind {
+    /// One of several values: left and right.
+    Values,
+    /// Off or on: confirm turns it over.
+    Switch,
+    /// Something to be done: confirm.
+    Action,
+}
+
+fn kind(s: &State, item: &Item) -> Kind {
     match *item {
-        Item::Opt(o) if s.opts[o].env.is_none() => Some((s.opts[o].def.choices.len() + 1, menu::index(s.opts[o].wanted))),
-        Item::Text => Some((TEXTS.len(), TEXTS.iter().position(|t| t.0 == text_size(s).0).unwrap_or(0))),
-        Item::Heap => {
-            let now = super::extra::asked().or(super::extra::heap().flatten());
-            Some((super::extra::HEAPS.len(), super::extra::HEAPS.iter().position(|&mb| Some(mb) == now).unwrap_or(0)))
-        }
-        Item::Start(i) if !super::extra::fixed(i) => Some((super::extra::STARTS[i].values.len(), super::extra::current(s, i))),
-        Item::Console if !menu::console_fixed() => Some((2, usize::from(menu::series_s(s)))),
-        Item::KeyboardDriving => Some((2, usize::from(mouse::keyboard_driving_wanted()))),
-        Item::Mnk if !mnk_fixed() => Some((2, usize::from(mouse::live_enabled()))),
-        Item::Profile => Some((mouse::Profile::ALL.len(), profile_index())),
-        _ => None,
+        Item::Bind(_) | Item::Preset | Item::Export | Item::Import | Item::ResetAll => Kind::Action,
+        Item::KeyboardDriving | Item::Mnk => Kind::Switch,
+        // It applies the preset, or gives back what was before it.
+        Item::Start(i) if super::extra::STARTS[i].key == "graphics_preset" => Kind::Action,
+        Item::Start(i) if super::extra::is_switch(i) => Kind::Switch,
+        // (Its default is no third state: it stands for off or for on.)
+        Item::Opt(o) if s.opts[o].is_off_on() => Kind::Switch,
+        Item::Opt(_) | Item::Start(_) | Item::Console | Item::Text | Item::Heap | Item::Profile => Kind::Values,
     }
 }
 
-/// The row given its value `to`, an index as [`values_of`] counts.
-fn set_to(s: &mut State, item: Item, to: usize) {
-    match item {
-        Item::Opt(o) => {
-            if menu::index(s.opts[o].wanted) != to {
-                menu::change(s, o, menu::pick(to));
-            }
+/// Whether a press on the row changes nothing and only says why.
+fn locked(s: &State, item: &Item) -> bool {
+    of_the_keyboard(item) && !mouse::active()
+        || match *item {
+            Item::Mnk => mouse::always_on(),
+            Item::Start(i) => super::extra::fixed(i),
+            Item::Console => menu::console_fixed(),
+            Item::Opt(o) => s.opts[o].env.is_some() || (s.opts[o].stands(s.opts[o].wanted) != Some(true) && pc_lacks(&s.opts[o]).is_some()),
+            _ => false,
         }
-        Item::Text => menu::set_value(s, "text", (to != 0).then_some(TEXTS[to].0)),
-        Item::Heap => {
-            let mb = super::extra::HEAPS[to];
-            let now = super::extra::asked().or(super::extra::heap().flatten());
-            if Some(mb) != now && !super::extra::set_heap(mb) {
-                s.menu.note = Some(t("look.heap.refused").to_owned());
-            }
-        }
-        Item::Start(i) => {
-            if super::extra::current(s, i) != to {
-                super::extra::set(s, i, to);
-            }
-        }
-        Item::Console => {
-            if (to == 1) != menu::series_s(s) {
-                menu::switch_console(s);
-            }
-        }
-        Item::KeyboardDriving => menu::set_keyboard_driving(s, to != 0),
-        Item::Mnk => {
-            if (to != 0) != mouse::live_enabled() {
-                menu::set_mnk(s, to != 0);
-            }
-        }
-        Item::Profile => {
-            if to != profile_index() {
-                menu::set_profile(s, mouse::Profile::ALL[to]);
-            }
-        }
-        Item::Restart | Item::Quit | Item::ResetAll | Item::Export | Item::Import | Item::Bind(_) | Item::Preset(_) => {}
+}
+
+/// Whether the reset button gives the row a default.
+fn has_default(item: &Item) -> bool {
+    match *item {
+        Item::Preset | Item::Export | Item::Import | Item::ResetAll | Item::Heap => false,
+        Item::Start(i) => super::extra::STARTS[i].key != "graphics_preset",
+        _ => true,
     }
 }
+
+/// The buttons at the foot: what each does on the row picked.
+fn foot(s: &State, item: Option<&Item>) -> Vec<(&'static str, char)> {
+    // Every key is the new one now.
+    if menu::rebinding(s).is_some() {
+        return Vec::new();
+    }
+    let item = item.filter(|item| !locked(s, item));
+    let mut buttons = vec![("look.foot.reset_tab", 'Y')];
+    if item.is_some_and(has_default) {
+        buttons.push(("look.foot.reset_default", 'X'));
+    }
+    buttons.push(("look.foot.switch_tab", 'T'));
+    buttons.extend(item.map(|item| match kind(s, item) {
+        Kind::Values => ("look.foot.change", ARROWS),
+        Kind::Switch => ("look.foot.change", 'A'),
+        Kind::Action => ("look.foot.select", 'A'),
+    }));
+    buttons.push(("look.foot.back", 'B'));
+    buttons
+}
+
+/// Left and right, among the letters of [`foot_button`].
+const ARROWS: char = '<';
 
 /// The new look's share of a press: `act`, the actions pressed or repeating.
 pub(super) fn act_on(s: &mut State, act: u32) {
+    if s.menu.look.addons.is_some() {
+        super::addons::act_on(s, act);
+        return;
+    }
     let tabs = tabs(s);
     let n = tabs.len();
     s.menu.look.row.resize(n, 0);
@@ -343,25 +336,18 @@ pub(super) fn act_on(s: &mut State, act: u32) {
     let tab = s.menu.look.tab;
     let list = rows(&tabs[tab]);
     let at = s.menu.look.row[tab].min(list.len().saturating_sub(1));
-    let armed = s.menu.note.as_deref() == Some(t("look.restart.again"));
     let preset_armed = s.menu.note.as_deref() == Some(t("look.preset.again"));
     s.menu.note = None;
     // Quit the game? Yes or no, nothing else.
     if s.menu.look.ask_quit {
         if act & CONFIRM != 0 {
-            let from_pause_menu = s.menu.look.quit_only;
-            s.menu.look.ask_quit = false;
             menu::close(s);
             println!("settings       menu: quitting the game");
             // The title's own way out (its saves and settings written as at any quit).
-            let why = if from_pause_menu { "quit from the pause menu" } else { "quit from the menu" };
-            crate::modules::lifecycle::end_title(why, Box::new(|| {}));
+            crate::modules::lifecycle::end_title("quit from the pause menu", Box::new(|| {}));
         } else if act & BACK != 0 {
-            s.menu.look.ask_quit = false;
-            if s.menu.look.quit_only {
-                // Opened from the pause menu's Exit Game row: back to it.
-                menu::close(s);
-            }
+            // Back to the pause menu it opened from.
+            menu::close(s);
         }
         return;
     }
@@ -369,11 +355,20 @@ pub(super) fn act_on(s: &mut State, act: u32) {
     if s.menu.look.ask_reset {
         if act & CONFIRM != 0 {
             let items: Vec<Item> = if s.menu.look.reset_everything { tabs.iter().flat_map(rows).collect() } else { list };
+            let everything = s.menu.look.reset_everything;
+            // The keys of a tab that has them, with the mouse options kept beside them.
+            if !everything && mouse::active() && items.iter().any(|i| matches!(i, Item::Bind(_))) {
+                menu::reset_control_rows(s);
+            }
             for item in items {
-                if let Item::Opt(o) = item
-                    && s.opts[o].env.is_none()
-                {
-                    menu::change(s, o, None);
+                match item {
+                    Item::Opt(o) if s.opts[o].env.is_none() => menu::change(s, o, None),
+                    // Every tab's settings: the title's alone, as its words say.
+                    _ if everything => {}
+                    Item::Start(i) => super::extra::reset(s, i),
+                    Item::Text => menu::set_value(s, "text", None),
+                    Item::Console if !menu::console_fixed() && menu::console(s) != Console::ALL[0] => menu::set_console(s, Console::ALL[0]),
+                    _ => {}
                 }
             }
             s.menu.look.ask_reset = false;
@@ -381,24 +376,6 @@ pub(super) fn act_on(s: &mut State, act: u32) {
         } else if act & BACK != 0 {
             s.menu.look.ask_reset = false;
             s.menu.look.reset_everything = false;
-        }
-        return;
-    }
-    // Choosing from the row's list: up and down move, Enter takes, back leaves.
-    if let Some(k) = s.menu.look.choosing {
-        let Some((n, _)) = list.get(at).and_then(|i| values_of(s, i)) else {
-            s.menu.look.choosing = None;
-            return;
-        };
-        if act & UP != 0 {
-            s.menu.look.choosing = Some((k + n - 1) % n);
-        } else if act & DOWN != 0 {
-            s.menu.look.choosing = Some((k + 1) % n);
-        } else if act & CONFIRM != 0 {
-            s.menu.look.choosing = None;
-            set_to(s, list[at], k);
-        } else if act & BACK != 0 {
-            s.menu.look.choosing = None;
         }
         return;
     }
@@ -413,14 +390,20 @@ pub(super) fn act_on(s: &mut State, act: u32) {
     } else if act & RESET_ALL != 0 {
         s.menu.look.ask_reset = true;
         s.menu.look.reset_everything = false;
-    } else if act & CONFIRM != 0
-        && let Some((n, now)) = list.get(at).and_then(|i| values_of(s, i))
-        && n > 2
-    {
-        s.menu.look.choosing = Some(now);
     } else if act & (LEFT | RIGHT | CONFIRM | RESET) != 0 {
+        let Some(item) = list.get(at) else { return };
+        if of_the_keyboard(item) && !mouse::active() {
+            s.menu.note = Some(t("look.unused.controls").to_owned());
+            return;
+        }
+        // The buttons that are not this row's do nothing to it.
+        let kind = kind(s, item);
+        let act = act & (RESET | if kind == Kind::Values { LEFT | RIGHT } else { CONFIRM });
+        if act == 0 {
+            return;
+        }
         let back = act & LEFT != 0;
-        match list.get(at) {
+        match Some(item) {
             Some(Item::Export) => {
                 if act & CONFIRM != 0 {
                     s.menu.note = Some(super::share::export(s));
@@ -431,41 +414,10 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                     s.menu.note = Some(super::share::start_import(s));
                 }
             }
-            Some(Item::Restart) => {
-                if act & CONFIRM != 0 {
-                    if !armed {
-                        s.menu.note = Some(t("look.restart.again").to_owned());
-                    } else if !super::extra::restart() {
-                        s.menu.note = Some(t("look.restart.failed").to_owned());
-                    }
-                }
-            }
-            Some(Item::Quit) => {
-                if act & CONFIRM != 0 {
-                    s.menu.look.ask_quit = true;
-                }
-            }
             Some(Item::ResetAll) => {
                 if act & CONFIRM != 0 {
                     s.menu.look.ask_reset = true;
                     s.menu.look.reset_everything = true;
-                }
-            }
-            Some(Item::Mnk) if mnk_fixed() => {
-                s.menu.note = Some(wool_core::i18n::format("look.start.fixed_by", &[&"WOOL_CONTROLS=pad"]));
-            }
-            Some(Item::Mnk) => {
-                let to = act & RESET != 0 || !mouse::live_enabled();
-                if to != mouse::live_enabled() {
-                    menu::set_mnk(s, to);
-                }
-            }
-            Some(Item::Profile) => {
-                let n = mouse::Profile::ALL.len();
-                let now = profile_index();
-                let to = if act & RESET != 0 { 0 } else if back { (now + n - 1) % n } else { (now + 1) % n };
-                if to != now {
-                    menu::set_profile(s, mouse::Profile::ALL[to]);
                 }
             }
             Some(&Item::Bind(i)) => {
@@ -475,10 +427,10 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                     menu::start_rebind(s, i);
                 }
             }
-            Some(&Item::Preset(fps)) => {
+            Some(Item::Preset) => {
                 if act & CONFIRM != 0 {
                     if preset_armed {
-                        menu::apply_preset(s, fps);
+                        menu::reset_controls(s);
                     } else {
                         s.menu.note = Some(t("look.preset.again").to_owned());
                     }
@@ -493,10 +445,10 @@ pub(super) fn act_on(s: &mut State, act: u32) {
             Some(Item::Heap) => {
                 if act & RESET == 0 {
                     let now = super::extra::asked().or(super::extra::heap().flatten());
+                    // Around at both ends, as every row's values go.
                     let to = match now {
-                        Some(1024) if !back => 2048,
-                        Some(2048) if back => 1024,
-                        Some(mb @ (1024 | 2048)) => mb,
+                        Some(1024) => 2048,
+                        Some(2048) => 1024,
                         _ => if back { 2048 } else { 1024 },
                     };
                     if Some(to) != now && !super::extra::set_heap(to) {
@@ -507,9 +459,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
             Some(&Item::Start(i)) if super::extra::STARTS[i].key == "graphics_preset" => {
                 if act & CONFIRM != 0 {
                     super::extra::toggle_performance_preset(s);
-                } else if act & RIGHT != 0 {
-                    super::extra::apply_performance_preset(s);
-                } else if act & (RESET | LEFT) != 0 {
+                } else {
                     super::extra::restore_performance_preset(s);
                 }
             }
@@ -532,31 +482,62 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                 s.menu.note = Some(t("look.console.cli").to_owned());
             }
             Some(Item::Console) => {
-                if act & RESET == 0 || menu::series_s(s) {
-                    menu::switch_console(s);
+                let n = Console::ALL.len();
+                let now = console_index(menu::console(s));
+                let to = if act & RESET != 0 { 0 } else if back { (now + n - 1) % n } else { (now + 1) % n };
+                if to != now {
+                    menu::set_console(s, Console::ALL[to]);
                 }
             }
             Some(Item::KeyboardDriving) => {
                 let now = usize::from(mouse::keyboard_driving_wanted());
-                let to = if act & RESET != 0 { 0 } else { 1 - now };
+                let to = if act & RESET != 0 { usize::from(mouse::keyboard_driving_default()) } else { 1 - now };
                 if to != now {
                     menu::set_keyboard_driving(s, to != 0);
+                }
+            }
+            Some(Item::Mnk) if mouse::always_on() => s.menu.note = Some(t("look.mnk.alone").to_owned()),
+            Some(Item::Mnk) => {
+                let to = act & RESET != 0 || !mouse::on();
+                if to != mouse::on() {
+                    menu::set_mnk(s, to);
+                }
+            }
+            Some(Item::Profile) => {
+                // Custom is what changing a key makes it, not a choice.
+                let to = match mouse::profile() {
+                    _ if act & RESET != 0 => mouse::Profile::Modern,
+                    mouse::Profile::Modern => mouse::Profile::Classic,
+                    mouse::Profile::Classic => mouse::Profile::Modern,
+                    mouse::Profile::Custom => if back { mouse::Profile::Classic } else { mouse::Profile::Modern },
+                };
+                if to != mouse::profile() {
+                    menu::set_profile(s, to);
                 }
             }
             Some(&Item::Opt(o)) => match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
                 Some(var) => s.menu.note = Some(wool_core::i18n::format("menu.note.fixed_by_env", &[&var])),
                 None if act & RESET != 0 => menu::change(s, o, None),
                 None => {
-                    let count = s.opts[o].def.choices.len() + 1;
-                    let now = menu::index(s.opts[o].wanted);
-                    let next = if back { (now + count - 1) % count } else { (now + 1) % count };
-                    menu::change(s, o, menu::pick(next));
+                    let to = if kind == Kind::Switch {
+                        s.opts[o].turned_over()
+                    } else {
+                        let count = s.opts[o].def.choices.len() + 1;
+                        let now = menu::index(s.opts[o].wanted);
+                        menu::pick(if back { (now + count - 1) % count } else { (now + 1) % count })
+                    };
+                    // It cannot be turned on where the PC lacks something for it.
+                    let turned_on = to.is_some_and(|i| s.opts[o].def.choices[i].value == 1.0);
+                    match turned_on.then(|| pc_lacks(&s.opts[o])).flatten() {
+                        Some(lack) => s.menu.note = Some(t(lack).to_owned()),
+                        None => menu::change(s, o, to),
+                    }
                 }
             },
             None => {}
         }
     } else if act & BACK != 0 {
-        menu::close(s);
+        menu::leave(s);
     }
 }
 
@@ -565,6 +546,8 @@ pub(super) fn act_on(s: &mut State, act: u32) {
 enum Control {
     /// Off or on, as a switch.
     Switch(bool),
+    /// A switch at the title's own value, which it has not said yet.
+    Unsaid,
     /// One of a list: the value and both arrows.
     Choice,
 }
@@ -588,13 +571,11 @@ struct View {
     picked: usize,
     help_title: String,
     help_text: String,
-    options: Vec<(String, bool)>,
-    /// The option the cursor is on while a value is chosen from the list.
-    pub(super) choosing: Option<usize>,
     notes: Vec<String>,
     foot_note: Option<String>,
     pad: bool,
-    ask_reset: bool,
+    /// A question or what is being done, over all of it.
+    card: Option<Card>,
     /// The text's own scale (letters and button prompts, not the layout).
     text: f32,
     words: Words,
@@ -654,6 +635,9 @@ fn system(chinese: bool) -> Option<System> {
 
 /// Whether the menu shows the System section, whose figures change by the second.
 pub(super) fn shows_system(s: &State) -> bool {
+    if s.menu.look.addons.is_some() {
+        return false;
+    }
     let tabs = tabs(s);
     tabs.get(s.menu.look.tab.min(tabs.len().saturating_sub(1))).is_some_and(|t| t.name == "look.tab.memory")
 }
@@ -661,24 +645,59 @@ pub(super) fn shows_system(s: &State) -> bool {
 /// The look's own words in the language shown.
 #[derive(Clone)]
 struct Words {
-    buttons: [(String, char); 5],
-    reset_title: String,
-    reset_text: String,
-    yes: String,
-    no: String,
+    /// The buttons at the foot and what they do on the row picked.
+    buttons: Vec<(String, char)>,
+    /// Those of a page whose answers a cursor goes between.
+    answers: [(String, char); 2],
 }
 
-fn upper(text: &str, chinese: bool) -> String {
+/// A page over the whole picture: a question, or what is being done.
+#[derive(Clone)]
+struct Card {
+    title: String,
+    /// Its paragraphs, a line each; an empty one leaves a line free.
+    text: String,
+    /// Yes and no; none where nothing is asked.
+    answers: Option<(String, String)>,
+    /// Both answers under the text with the cursor on one of them (yes?), where a press must not
+    /// be taken for a yes.
+    cursor: Option<bool>,
+}
+
+/// So many of the options that wait have a line of their own, and so many are named.
+const LISTED: usize = 4;
+const NAMED: usize = 8;
+
+/// The words of the question whether to start the game again: the options that wait, by name.
+fn restart_text(names: &[String], chinese: bool) -> String {
+    let named = if names.len() <= LISTED {
+        names.join("\n")
+    } else {
+        let some = names[..names.len().min(NAMED)].join(if chinese { "\u{3001}" } else { ", " });
+        match names.len().saturating_sub(NAMED) {
+            0 => some,
+            more => wool_core::i18n::format("look.restart.more", &[&some, &more.to_string()]),
+        }
+    };
+    format!("{}\n\n{named}\n\n{}", t("look.restart.text"), t("look.restart.progress"))
+}
+
+pub(super) fn upper(text: &str, chinese: bool) -> String {
     if chinese { text.to_owned() } else { text.to_uppercase() }
 }
 
-/// The sizes of the new look's text: kept value, message key, scale (as Darner's).
+/// The sizes of the new look's text: kept value, message key, scale (as TrustNo1's).
 const TEXTS: [(&str, &str, f32); 4] =
     [("small", "look.text.small", 1.0), ("medium", "look.text.medium", 1.12), ("large", "look.text.large", 1.25), ("xlarge", "look.text.xlarge", 1.4)];
 
 fn text_size(s: &State) -> (&'static str, &'static str, f32) {
     let kept = menu::value(s, "text");
     TEXTS.iter().copied().find(|t| Some(t.0) == kept.as_deref()).unwrap_or(TEXTS[0])
+}
+
+/// The scale of the text size chosen.
+pub(super) fn text_scale(s: &State) -> f32 {
+    text_size(s).2
 }
 
 /// The text size kept in the menu's file, by its name (`small` when none).
@@ -698,28 +717,34 @@ fn heap_name(mb: Option<u32>) -> String {
     }
 }
 
-/// The names of `mouse::Profile::ALL`, in its order.
-const PROFILE_NAMES: [&str; 3] = ["look.profile.modern", "look.profile.classic", "look.profile.custom"];
-
-fn profile_index() -> usize {
-    mouse::Profile::ALL.iter().position(|&p| p == mouse::profile()).unwrap_or(0)
-}
-
-/// Whether `WOOL_CONTROLS=pad` keeps mouse and keyboard off.
-fn mnk_fixed() -> bool {
-    mouse::controls_mode() == mouse::ControlsMode::Pad
+/// A row of the keyboard and mouse: it does nothing where a controller plays alone.
+fn of_the_keyboard(item: &Item) -> bool {
+    match item {
+        Item::Bind(_) | Item::Preset | Item::KeyboardDriving | Item::Mnk | Item::Profile => true,
+        Item::Start(i) => super::extra::of_the_keyboard(*i),
+        _ => false,
+    }
 }
 
 /// The key of `mouse::CONTROLS[i]` as shown.
 fn binding(i: usize) -> String {
-    let shown = mouse::format_binding(mouse::CONTROLS[i].key);
-    if shown == "(unbound)" { t("look.bind.none").to_owned() } else { shown }
+    let shown = mouse::binding_text(mouse::CONTROLS[i].key);
+    if shown == "none" { t("look.bind.none").to_owned() } else { shown }
 }
 
 /// The console choice as shown: the launcher's names (Light is the
 /// smaller memory, High the larger).
-fn console_name(series_s: bool) -> &'static str {
-    wool_core::i18n::text(if series_s { "look.console.light" } else { "look.console.high" })
+fn console_name(console: Console) -> &'static str {
+    wool_core::i18n::text(match console {
+        Console::SeriesX => "look.console.high",
+        Console::SeriesS => "look.console.light",
+        Console::Ps5Pro => "look.console.pro",
+    })
+}
+
+/// A console's place in the menu's list.
+fn console_index(console: Console) -> usize {
+    Console::ALL.iter().position(|&c| c == console).unwrap_or(0)
 }
 
 fn view(s: &State) -> View {
@@ -728,7 +753,7 @@ fn view(s: &State) -> View {
     let tab = s.menu.look.tab.min(tabs.len() - 1);
     let list = rows(&tabs[tab]);
     let at = s.menu.look.row.get(tab).copied().unwrap_or(0).min(list.len().saturating_sub(1));
-    let console_words = [console_name(false).to_owned(), console_name(true).to_owned()];
+    let console_words = Console::ALL.map(|c| console_name(c).to_owned());
     let mut lines = Vec::new();
     let mut picked = 0;
     let mut n = 0;
@@ -741,25 +766,6 @@ fn view(s: &State) -> View {
             }
             n += 1;
             lines.push(match *item {
-                Item::Mnk => {
-                    let on = mouse::live_enabled();
-                    Line::Row {
-                        label: t("look.mnk.label").to_owned(),
-                        value: t(if on { "menu.choice.on" } else { "menu.choice.off" }).to_owned(),
-                        values: vec![t("menu.choice.off").to_owned(), t("menu.choice.on").to_owned()],
-                        control: Control::Switch(on),
-                        dim: mnk_fixed(),
-                        pending: false,
-                    }
-                }
-                Item::Profile => Line::Row {
-                    label: t("look.profile.label").to_owned(),
-                    value: t(PROFILE_NAMES[profile_index()]).to_owned(),
-                    values: PROFILE_NAMES.iter().map(|k| t(k).to_owned()).collect(),
-                    control: Control::Choice,
-                    dim: false,
-                    pending: false,
-                },
                 Item::Bind(i) => {
                     let value = if menu::rebinding(s) == Some(i) { t("look.bind.listening").to_owned() } else { binding(i) };
                     Line::Row {
@@ -767,16 +773,16 @@ fn view(s: &State) -> View {
                         values: vec![value.clone()],
                         value,
                         control: Control::Choice,
-                        dim: false,
+                        dim: !mouse::active(),
                         pending: false,
                     }
                 }
-                Item::Preset(fps) => Line::Row {
-                    label: t(if fps { "look.preset.fps.label" } else { "look.preset.pc.label" }).to_owned(),
+                Item::Preset => Line::Row {
+                    label: t("look.preset.pc.label").to_owned(),
                     value: t("look.preset.value").to_owned(),
                     values: vec![t("look.preset.value").to_owned()],
                     control: Control::Choice,
-                    dim: false,
+                    dim: !mouse::active(),
                     pending: false,
                 },
                 Item::Export => Line::Row {
@@ -795,14 +801,6 @@ fn view(s: &State) -> View {
                     dim: false,
                     pending: false,
                 },
-                Item::Quit => Line::Row {
-                    label: t("look.quit.label").to_owned(),
-                    value: t("look.quit.value").to_owned(),
-                    values: vec![t("look.quit.value").to_owned()],
-                    control: Control::Choice,
-                    dim: false,
-                    pending: false,
-                },
                 Item::ResetAll => Line::Row {
                     label: t("look.reset_all.label").to_owned(),
                     value: t("look.reset_all.value").to_owned(),
@@ -811,25 +809,42 @@ fn view(s: &State) -> View {
                     dim: false,
                     pending: false,
                 },
-                Item::Restart => Line::Row {
-                    label: t("look.restart.label").to_owned(),
-                    value: t("look.restart.value").to_owned(),
-                    values: vec![t("look.restart.value").to_owned()],
-                    control: Control::Choice,
-                    dim: false,
-                    pending: false,
-                },
                 Item::KeyboardDriving => {
                     let on = mouse::keyboard_driving_wanted();
-                    let pending = on != crate::vehicle::keyboard_driving();
-                    pending_any |= pending;
                     Line::Row {
                         label: t("controls.keyboard_driving.label").to_owned(),
                         value: t(if on { "menu.choice.on" } else { "menu.choice.off" }).to_owned(),
                         values: vec![t("menu.choice.off").to_owned(), t("menu.choice.on").to_owned()],
                         control: Control::Switch(on),
-                        dim: false,
-                        pending,
+                        dim: !mouse::active(),
+                        pending: false,
+                    }
+                }
+                Item::Mnk => {
+                    let on = mouse::on();
+                    Line::Row {
+                        label: t("look.mnk.label").to_owned(),
+                        value: t(if on { "menu.choice.on" } else { "menu.choice.off" }).to_owned(),
+                        values: vec![t("menu.choice.off").to_owned(), t("menu.choice.on").to_owned()],
+                        control: Control::Switch(on),
+                        dim: locked(s, item),
+                        pending: false,
+                    }
+                }
+                Item::Profile => {
+                    let name = |p: mouse::Profile| t(&format!("look.profile.{}", p.word())).to_owned();
+                    let now = mouse::profile();
+                    let mut values = vec![name(mouse::Profile::Modern), name(mouse::Profile::Classic)];
+                    if now == mouse::Profile::Custom {
+                        values.push(name(now));
+                    }
+                    Line::Row {
+                        label: t("look.profile.label").to_owned(),
+                        value: name(now),
+                        values,
+                        control: Control::Choice,
+                        dim: !mouse::active(),
+                        pending: false,
                     }
                 }
                 Item::Text => Line::Row {
@@ -842,7 +857,7 @@ fn view(s: &State) -> View {
                 },
                 Item::Heap => {
                     let read = super::extra::heap();
-                    let pending = super::extra::asked().is_some_and(|a| Some(Some(a)) != read);
+                    let pending = super::extra::heap_waits().is_some();
                     pending_any |= pending;
                     let shown = super::extra::asked().map(Some).or(read);
                     Line::Row {
@@ -857,26 +872,28 @@ fn view(s: &State) -> View {
                 Item::Start(i) => {
                     let o = &super::extra::STARTS[i];
                     let at = super::extra::current(s, i);
-                    let fixed = super::extra::fixed(i);
                     let values: Vec<String> = o.values.iter().map(|v| super::extra::name(v.1).to_owned()).collect();
-                    let off_on = o.values.len() == 2 && o.values.iter().all(|v| v.1.starts_with("menu.choice.o"));
+                    let pending = super::extra::waits(s, i).is_some();
+                    pending_any |= pending;
+                    let kind = kind(s, item);
                     Line::Row {
                         label: t(&format!("look.start.{}.label", o.key)).to_owned(),
                         value: values[at].clone(),
-                        control: if off_on { Control::Switch(o.values[at].0 == "1") } else { Control::Choice },
-                        values,
-                        dim: fixed,
-                        pending: false,
+                        control: if kind == Kind::Switch { Control::Switch(o.values[at].0 == "1") } else { Control::Choice },
+                        // (Something to be done has no arrows: its name says what.)
+                        values: if kind == Kind::Action { vec![values[at].clone()] } else { values },
+                        dim: locked(s, item),
+                        pending,
                     }
                 }
                 Item::Console => {
-                    let chosen = menu::series_s(s);
-                    let running = crate::console::current() == crate::console::Console::SeriesS;
+                    let chosen = menu::console(s);
+                    let running = crate::console::current();
                     let pending = !menu::console_fixed() && chosen != running;
                     pending_any |= pending;
                     Line::Row {
                         label: t("look.console.label").to_owned(),
-                        value: console_words[usize::from(chosen)].clone(),
+                        value: console_words[console_index(chosen)].clone(),
                         values: console_words.to_vec(),
                         control: Control::Choice,
                         dim: menu::console_fixed(),
@@ -896,18 +913,18 @@ fn view(s: &State) -> View {
                             pending: false,
                         },
                         None => {
-                            let values: Vec<String> = std::iter::once(opt.display_text(None))
-                                .chain((0..opt.def.choices.len()).map(|i| opt.display_text(Some(i))))
-                                .collect();
-                            let texts: Vec<&str> = opt.def.choices.iter().map(|c| c.text).collect();
-                            let control = match opt.wanted {
-                                Some(i) if texts == ["off", "on"] => Control::Switch(i == 1),
-                                _ => Control::Choice,
+                            let switch = kind(s, item) == Kind::Switch;
+                            let control = match opt.stands(opt.wanted) {
+                                _ if !switch => Control::Choice,
+                                Some(on) => Control::Switch(on),
+                                None => Control::Unsaid,
                             };
-                            let pending = opt.wanted != opt.running && matches!(opt.when(s.live), When::Start(_));
-                            pending_any |= pending;
-                            let values: Vec<String> = values.into_iter().enumerate().map(|(j, v)| with_size(s, opt, j.checked_sub(1), v)).collect();
-                            let value = with_size(s, opt, opt.wanted, opt.display_text(opt.wanted));
+                            let restart = opt.waits_for_a_start(s.live);
+                            pending_any |= restart;
+                            let pending = restart || opt.waits();
+                            let shown = |pick: super::Pick| with_size(s, opt, pick, opt.display_text(pick));
+                            let value = shown(opt.wanted);
+                            let values = if switch { vec![value.clone()] } else { (0..=opt.def.choices.len()).map(|j| shown(menu::pick(j))).collect() };
                             Line::Row { label, value, values, control, dim: unused(s, opt), pending }
                         }
                     }
@@ -915,79 +932,45 @@ fn view(s: &State) -> View {
             });
         }
     }
-    let (help_title, help_text, options, notes) = match list.get(at) {
-        Some(Item::Mnk) => {
-            let on = mouse::live_enabled();
-            let notes = if mnk_fixed() {
-                vec![wool_core::i18n::format("look.start.fixed_by", &[&"WOOL_CONTROLS=pad"])]
-            } else {
-                Vec::new()
-            };
-            (
-                t("look.mnk.label").to_owned(),
-                t("look.mnk.about").to_owned(),
-                vec![(t("menu.choice.off").to_owned(), !on), (t("menu.choice.on").to_owned(), on)],
-                notes,
-            )
-        }
-        Some(Item::Profile) => (
-            t("look.profile.label").to_owned(),
-            t("look.profile.about").to_owned(),
-            PROFILE_NAMES.iter().enumerate().map(|(j, k)| (t(k).to_owned(), j == profile_index())).collect(),
-            Vec::new(),
-        ),
+    let (help_title, help_text, mut notes) = match list.get(at) {
         Some(&Item::Bind(i)) => {
             let meta = mouse::CONTROLS[i];
-            let default = if meta.default_text == "none" { t("look.bind.none").to_owned() } else { meta.default_text.to_owned() };
+            let default = if meta.default == "none" { t("look.bind.none") } else { meta.default }.to_owned();
             (
                 menu::bind_label(i).to_owned(),
                 menu::bind_about(i).to_owned(),
-                Vec::new(),
                 vec![
                     format!("\t{}", wool_core::i18n::format("look.bind.default", &[&default])),
                     format!("\t{}", t("look.bind.how")),
                 ],
             )
         }
-        Some(&Item::Preset(fps)) => (
-            t(if fps { "look.preset.fps.label" } else { "look.preset.pc.label" }).to_owned(),
-            t(if fps { "look.preset.fps.about" } else { "look.preset.pc.about" }).to_owned(),
-            Vec::new(),
+        Some(Item::Preset) => (
+            t("look.preset.pc.label").to_owned(),
+            t("look.preset.pc.about").to_owned(),
             vec![format!("\t{}", t("look.preset.twice"))],
         ),
         Some(Item::Export) => (
             t("look.share.export.label").to_owned(),
             wool_core::i18n::format("look.share.export.about", &[&super::share::FILE_NAME]),
-            Vec::new(),
             vec![t("look.share.effect").to_owned()],
         ),
         Some(Item::Import) => (
             t("look.share.import.label").to_owned(),
             t("look.share.import.about").to_owned(),
-            Vec::new(),
             vec![t("look.share.effect").to_owned()],
         ),
-        Some(Item::Quit) => (t("look.quit.label").to_owned(), t("look.quit.about").to_owned(), Vec::new(), Vec::new()),
-        Some(Item::ResetAll) => (t("look.reset_all.label").to_owned(), t("look.reset_all.about").to_owned(), Vec::new(), Vec::new()),
-        Some(Item::Restart) => (
-            t("look.restart.label").to_owned(),
-            t("look.restart.about").to_owned(),
-            Vec::new(),
-            Vec::new(),
-        ),
+        Some(Item::ResetAll) => (t("look.reset_all.label").to_owned(), t("look.reset_all.about").to_owned(), Vec::new()),
         Some(Item::KeyboardDriving) => (
             t("controls.keyboard_driving.label").to_owned(),
             t("controls.about.keyboard_driving").to_owned(),
-            vec![
-                (t("menu.choice.off").to_owned(), !mouse::keyboard_driving_wanted()),
-                (t("menu.choice.on").to_owned(), mouse::keyboard_driving_wanted()),
-            ],
             Vec::new(),
         ),
+        Some(Item::Mnk) => (t("look.mnk.label").to_owned(), t("look.mnk.about").to_owned(), Vec::new()),
+        Some(Item::Profile) => (t("look.profile.label").to_owned(), t("look.profile.about").to_owned(), Vec::new()),
         Some(Item::Text) => (
             t("look.text.label").to_owned(),
             t("look.text.about").to_owned(),
-            TEXTS.iter().map(|x| (t(x.1).to_owned(), x.0 == text_size(s).0)).collect(),
             Vec::new(),
         ),
         Some(Item::Heap) => {
@@ -1002,13 +985,11 @@ fn view(s: &State) -> View {
             (
                 t("look.heap.label").to_owned(),
                 t("look.heap.about").to_owned(),
-                super::extra::HEAPS.iter().map(|&mb| (heap_name(Some(mb)), read == Some(Some(mb)))).collect(),
                 notes,
             )
         }
         Some(&Item::Start(i)) => {
             let o = &super::extra::STARTS[i];
-            let at = super::extra::current(s, i);
             // What takes effect at once needs no word of the next start.
             let now = matches!(o.key, "display_mode" | "graphics_preset" | "sensitivity" | "invert_y" | "wheel_invert" | "perf_overlay")
                 || o.key.starts_with("panel_")
@@ -1018,19 +999,21 @@ fn view(s: &State) -> View {
             } else {
                 vec![t("look.console.next").to_owned()]
             };
+            // What it is until then, so that a change seen here is not taken for one in play.
+            if let Some(was) = super::extra::waits(s, i) {
+                notes.push(wool_core::i18n::format("menu.status.this_run", &[&super::extra::name(o.values[was].1)]));
+            }
             if super::extra::fixed(i) {
                 notes.push(wool_core::i18n::format("look.start.fixed_by", &[&o.first.unwrap_or("")]));
             }
             (
                 t(&format!("look.start.{}.label", o.key)).to_owned(),
                 t(&format!("look.start.{}.about", o.key)).to_owned(),
-                o.values.iter().enumerate().map(|(j, v)| (super::extra::name(v.1).to_owned(), j == at)).collect(),
                 notes,
             )
         }
         Some(Item::Console) => {
-            let chosen = menu::series_s(s);
-            let running = crate::console::current() == crate::console::Console::SeriesS;
+            let running = crate::console::current();
             let mut notes = vec![t("look.console.next").to_owned()];
             if menu::console_fixed() {
                 notes.push(t("look.console.cli").to_owned());
@@ -1039,41 +1022,27 @@ fn view(s: &State) -> View {
             (
                 t("look.console.label").to_owned(),
                 t("look.console.about").to_owned(),
-                vec![(console_words[0].clone(), !chosen), (console_words[1].clone(), chosen)],
                 notes,
             )
         }
         Some(&Item::Opt(o)) => {
             let opt = &s.opts[o];
-            // The default named for whose it is: the game's or the layer's.
-            let layer = opt.def.target.layer_default().is_some();
-            let whose = t(if layer { "look.default.layer_name" } else { "look.default.title_name" });
-            // "Default (wooL): DLSS ...", the value known after a colon.
-            let detail = if layer {
-                let shown = opt.display_text(None);
-                let short = wool_core::i18n::text("menu.value.default");
-                shown
-                    .strip_prefix(short)
-                    .map(str::trim)
-                    .and_then(|d| d.strip_prefix('('))
-                    .and_then(|d| d.strip_suffix(')'))
-                    .map(str::to_owned)
-            } else {
-                opt.title_value()
-            };
-            let default_text = match detail {
-                Some(d) if !d.is_empty() => format!("{whose}: {d}"),
-                _ => whose.to_owned(),
-            };
-            let mut options = vec![(with_size(s, opt, None, default_text), opt.wanted.is_none())];
-            options.extend((0..opt.def.choices.len()).map(|i| (with_size(s, opt, Some(i), opt.display_text(Some(i))), opt.wanted == Some(i))));
             let mut notes = Vec::new();
             // Why a dimmed row does nothing now.
             let why = match opt.def.key {
                 "taa" => Some("look.unused.taa"),
+                super::FOG_FULL => Some("look.unused.fog"),
+                "dlss_preset" if max_rt_runs() => Some("look.unused.max_rt_model"),
                 "dlss_preset" => Some("look.unused.dlss_preset"),
-                "hud_placement" | "hud_scale" => Some("look.unused.radar"),
+                "upscaler_sharpener" if other_than_dlss(s) => Some("look.unused.dlss_preset"),
+                "upscaler_sharpener" => Some("look.unused.sharpening_off"),
+                "beer_rr" => Some(max_rt_lacks().map_or("look.max_rt.not_dlss", Lack::key)),
+                "neural_rendering" | "neural_rendering_scale" if neural_lacks().is_some() => neural_lacks().map(|lack| lack.key()),
+                "neural_rendering_scale" if !neural_asked(s) => Some("look.neural.off"),
+                "neural_rendering" | "neural_rendering_scale" => Some("look.neural.no_upscaler"),
+                "reflection_quality" => Some("look.unused.max_rt_level"),
                 "reflex" => Some("look.unused.reflex"),
+                key if is_hdr_level(key) => Some("look.unused.hdr"),
                 _ => None,
             };
             if let Some(key) = why.filter(|_| unused(s, opt)) {
@@ -1096,6 +1065,8 @@ fn view(s: &State) -> View {
                     } else {
                         super::ours_status(opt.def.target)
                     };
+                    // (Not what the row says already.)
+                    let running = if notes.contains(&running) { String::new() } else { running };
                     // A line after a tab: plain help under the pink note, in white.
                     notes.push(format!("{}\t{running}", super::file::when_localized(when)));
                 }
@@ -1103,23 +1074,45 @@ fn view(s: &State) -> View {
             if s.manager.is_none() && opt.def.target.in_block() {
                 notes.push(t("menu.status.no_hooks").to_owned());
             }
-            (menu::setting_label(opt.def).to_owned(), menu::setting_about(opt.def).to_owned(), options, notes)
+            (menu::setting_label(opt.def).to_owned(), menu::setting_about(opt.def).to_owned(), notes)
         }
-        None => (String::new(), String::new(), Vec::new(), Vec::new()),
+        None => (String::new(), String::new(), Vec::new()),
     };
+    // Why these do nothing in this run.
+    if list.get(at).is_some_and(of_the_keyboard) && !mouse::active() {
+        notes.insert(0, t("look.unused.controls").to_owned());
+    } else if list.get(at) == Some(&Item::Mnk) && mouse::always_on() {
+        notes.insert(0, t("look.mnk.alone").to_owned());
+    }
     let foot_note = match &s.menu.note {
         Some(note) => Some(note.clone()),
         None if pending_any => Some(t("look.pending_restart").to_owned()),
         None => None,
     };
-    // The card's words: quitting, resetting every tab, or resetting this one.
-    let asked = if s.menu.look.ask_quit {
-        ("look.quit.title", "look.quit.text")
-    } else if s.menu.look.reset_everything {
-        ("look.reset_all.title", "look.reset_all.text")
-    } else {
-        ("look.reset.title", "look.reset.text")
-    };
+    // The card's words, and whether it asks.
+    let place = &s.menu.look;
+    let card = match &s.menu.leaving {
+        Some(Leaving::Applying(a)) => Some(("look.applying.title", if a.slow { "look.applying.slow" } else { "look.applying.text" }, false)),
+        Some(Leaving::Ask) => Some(("look.save.title", "look.save.text", true)),
+        Some(Leaving::Restart { .. }) => Some(("look.restart.title", "look.restart.text", true)),
+        Some(Leaving::Restarting(_)) => Some(("look.restarting.title", "look.restarting.text", false)),
+        None if place.ask_quit => Some(("look.quit.title", "look.quit.text", true)),
+        None if place.ask_reset && place.reset_everything => Some(("look.reset_all.title", "look.reset_all.text", true)),
+        None if place.ask_reset => Some(("look.reset.title", "look.reset.text", true)),
+        None => None,
+    }
+    .map(|(title, text, asks)| Card {
+        title: upper(t(title), chinese),
+        text: match &s.menu.leaving {
+            Some(Leaving::Restart { .. }) => {
+                let names: Vec<String> = super::restart::waiting(s).into_iter().map(|w| w.label).collect();
+                restart_text(&names, chinese)
+            }
+            _ => t(text).to_owned(),
+        },
+        answers: asks.then(|| (upper(t("look.reset.yes"), chinese), upper(t("look.reset.no"), chinese))),
+        cursor: if let Some(Leaving::Restart { yes }) = s.menu.leaving { Some(yes) } else { None },
+    });
     View {
         chinese,
         title: t("look.title").to_owned(),
@@ -1129,27 +1122,15 @@ fn view(s: &State) -> View {
         picked,
         help_title: upper(&help_title, chinese),
         help_text,
-        options,
-        choosing: s.menu.look.choosing,
         notes,
         foot_note,
         pad: s.menu.look.pad,
-        // The quit question is drawn as the reset one, with its own words.
-        ask_reset: s.menu.look.ask_reset || s.menu.look.ask_quit,
+        card,
         text: text_size(s).2,
         system: if tabs[tab].name == "look.tab.memory" { system(chinese) } else { None },
         words: Words {
-            buttons: [
-                (upper(t("look.foot.reset_tab"), chinese), 'Y'),
-                (upper(t("look.foot.reset_default"), chinese), 'X'),
-                (upper(t("look.foot.switch_tab"), chinese), 'T'),
-                (upper(t("look.foot.select"), chinese), 'A'),
-                (upper(t("look.foot.back"), chinese), 'B'),
-            ],
-            reset_title: upper(t(asked.0), chinese),
-            reset_text: t(asked.1).to_owned(),
-            yes: upper(t("look.reset.yes"), chinese),
-            no: upper(t("look.reset.no"), chinese),
+            buttons: foot(s, list.get(at)).into_iter().map(|(word, key)| (upper(t(word), chinese), key)).collect(),
+            answers: [("look.foot.select", 'A'), ("look.foot.back", 'B')].map(|(word, key)| (upper(t(word), chinese), key)),
         },
     }
 }
@@ -1180,24 +1161,79 @@ fn upscaler_on(s: &State) -> bool {
     opt_of(s, "upscaler").and_then(value_of).is_none_or(|v| v != 0.0)
 }
 
+/// The levels of an HDR picture, nothing without one.
+fn is_hdr_level(key: &str) -> bool {
+    key.starts_with("hdr_")
+}
+
+/// Whether an upscaler other than DLSS is chosen.
+fn other_than_dlss(s: &State) -> bool {
+    opt_of(s, "upscaler").and_then(value_of).is_some_and(|v| v != 1.0)
+}
+
+/// What the PC lacks for an option that not every one can turn on: the message key of the reason.
+fn pc_lacks(opt: &super::Opt) -> Option<&'static str> {
+    match opt.def.target {
+        wool_game::settings::Target::BeerRr => max_rt_lacks().map(Lack::key),
+        wool_game::settings::Target::NeuralRendering => neural_lacks().map(|lack| lack.key()),
+        _ => None,
+    }
+}
+
+/// Whether neural rendering is turned on (off is its default).
+fn neural_asked(s: &State) -> bool {
+    opt_of(s, "neural_rendering").and_then(value_of) == Some(1.0)
+}
+
 /// Whether the option does nothing as the others stand.
 fn unused(s: &State, opt: &super::Opt) -> bool {
     match opt.def.key {
         // Under DLSS or FSR the title runs its FidelityFX path, not its TAA.
-        "scaling_mode" | "taa" => upscaler_on(s),
+        "scaling_mode" | "taa" | super::FOG_FULL => upscaler_on(s),
         "upscaler_mode" => !upscaler_on(s),
         // DLSS's model, with another upscaler chosen.
-        "dlss_preset" => opt_of(s, "upscaler").and_then(value_of).is_some_and(|v| v != 1.0),
-        // The radar's rows act on a native ultrawide output only.
-        "hud_placement" | "hud_scale" => wool_core::NATIVE_OUTPUT.get().is_none(),
+        "dlss_preset" => max_rt_runs() || other_than_dlss(s),
+        // The kind of a sharpening that is DLSS's alone, and that is not turned off.
+        "upscaler_sharpener" => other_than_dlss(s) || opt_of(s, "upscaler_sharpening").and_then(value_of) == Some(0.0),
+        "beer_rr" => max_rt_lacks().is_some() || other_than_dlss(s),
+        // It works on the picture of an upscaler of the layer's.
+        "neural_rendering" => neural_lacks().is_some() || !upscaler_on(s),
+        "neural_rendering_scale" => neural_lacks().is_some() || !upscaler_on(s) || !neural_asked(s),
+        // Held while Max Ray Tracing runs (`raw_reflections_held`).
+        "reflection_quality" => max_rt_runs(),
         "reflex" => wool_gpu::reflex::unavailable(),
+        key if is_hdr_level(key) => !wool_gpu::hdr::hdr_active(),
         _ => false,
     }
 }
 
+/// The most frames generated to one of the title's in this run, by the generator chosen; `None`
+/// where there is none (its status says why) or where Intel's, which it does not speak for, is
+/// asked for. Asked anew each time: it can rise while the title runs.
+fn most_generated(s: &State) -> Option<u32> {
+    #[cfg(test)]
+    if let Some(most) = tests::MOST_TRIAL.get() {
+        return Some(most);
+    }
+    let intel = wool_gpu::xefg::presents() || opt_of(s, "frame_generator").and_then(value_of) == Some(super::XESS_FG);
+    if intel { None } else { wool_gpu::dlssfg::offered().ok().map(|(_, most)| most) }
+}
+
 /// The render size of a value of the render scale or of the upscaler's mode,
-/// after its name: "2/3 · 1280 × 720".
+/// after its name: "2/3 · 1280 × 720"; the frame rate of `auto`; the rate that
+/// comes of one of frame generation's past the most of this run.
 fn with_size(s: &State, opt: &super::Opt, pick: Option<usize>, text: String) -> String {
+    // The cap `auto` comes to on the display the window is on.
+    if opt.def.key == "frame_rate" && pick.is_some_and(|i| opt.def.choices[i].value == wool_game::settings::AUTO_RATE) {
+        return format!("{text} · {}", super::rate::auto());
+    }
+    if opt.def.target == wool_game::settings::Target::FrameGeneration {
+        let asked = pick.map_or(0.0, |i| opt.def.choices[i].value);
+        return match most_generated(s) {
+            Some(most) if asked > f64::from(most) => wool_core::i18n::format("look.fg.this_run", &[&text, &(most + 1)]),
+            _ => text,
+        };
+    }
     let (w, h) = output_size(s);
     let size = match opt.def.key {
         "scaling_mode" => {
@@ -1216,8 +1252,9 @@ fn with_size(s: &State, opt: &super::Opt, pick: Option<usize>, text: String) -> 
                 Some((_, v)) => *v,
                 None => pick.map_or(0.5, |i| opt.def.choices[i].value),
             };
-            let side = |x: u32| (((x as f64 * r) / 16.0).round() as u32 * 16).max(16);
-            Some((side(w), side(h)))
+            // The engine's own count of it: its tiles, and the most the title can light.
+            let upscaler = opt_of(s, "upscaler").and_then(value_of).map(|v| v as u32);
+            Some(wool_gpu::dlss::size_for(crate::console::current(), upscaler, r, (w, h)))
         }
         _ => None,
     };
@@ -1230,6 +1267,9 @@ fn with_size(s: &State, opt: &super::Opt, pick: Option<usize>, text: String) -> 
 /// Shows the menu as it stands in the new look, from the next present on.
 /// False if it cannot be (the caller closes the menu).
 pub(super) fn show(s: &State) -> bool {
+    if s.menu.look.addons.is_some() {
+        return super::addons::show(s);
+    }
     if s.opts.is_empty() {
         return false;
     }
@@ -1244,7 +1284,7 @@ pub(super) fn show(s: &State) -> bool {
 
 // ---------------------------------------------------------------- painting
 
-type Rgb = (u8, u8, u8);
+pub(super) type Rgb = (u8, u8, u8);
 
 /// The menu picture's gradient, each of red, green and blue as
 /// `a + b x + c y + d x y + e x² + f y²` over the output (x, y from 0 to 1).
@@ -1314,6 +1354,18 @@ fn card() -> Option<&'static [u8]> {
         .as_deref()
 }
 
+/// The middle of a question's first title line, in the layout.
+const CARD_TOP: f32 = 448.0;
+/// The answers under the text begin this far past its last line's place, and at the lowest here.
+const ANSWERS_AFTER: f32 = 12.0;
+const ANSWERS_LOWEST: f32 = 925.0;
+
+/// Where a question with its answers under the text begins: higher up by what it is too long.
+fn card_top(title_lines: usize, rows: usize) -> f32 {
+    let below = (title_lines.max(1) - 1) as f32 * 86.0 + 53.0 + 45.0 + rows as f32 * 39.0 + ANSWERS_AFTER;
+    CARD_TOP.min(ANSWERS_LOWEST - below)
+}
+
 /// Covers the whole output `px` (`w` x `h`, BGRA) with [`card`], scaled to
 /// fill it and centred, between its pixels' centres. False if it is not there.
 fn paint_card(px: &mut [u8], w: u32, h: u32) -> bool {
@@ -1342,16 +1394,18 @@ fn paint_card(px: &mut [u8], w: u32, h: u32) -> bool {
     }
     true
 }
-const WHITE: Rgb = (0xFF, 0xFF, 0xFF);
-const IVORY: Rgb = (0xFB, 0xF3, 0xED);
-const LILAC: Rgb = (0xD5, 0xA2, 0xD4);
-const INK: Rgb = (0x24, 0x00, 0x38);
-const PINK: Rgb = (0xFD, 0x74, 0xAF);
-const DIM: Rgb = (0xB8, 0x9C, 0xC0);
+pub(super) const WHITE: Rgb = (0xFF, 0xFF, 0xFF);
+pub(super) const IVORY: Rgb = (0xFB, 0xF3, 0xED);
+pub(super) const LILAC: Rgb = (0xD5, 0xA2, 0xD4);
+pub(super) const INK: Rgb = (0x24, 0x00, 0x38);
+pub(super) const PINK: Rgb = (0xFD, 0x74, 0xAF);
+pub(super) const DIM: Rgb = (0xB8, 0x9C, 0xC0);
 
-const TITLE_FACE: &str = "Bahnschrift SemiBold Condensed";
-const HEAD_FACE: &str = "Bahnschrift SemiBold Condensed";
-const BODY_FACE: &str = "Verdana";
+pub(super) const TITLE_FACE: &str = "Bahnschrift SemiBold Condensed";
+pub(super) const HEAD_FACE: &str = "Bahnschrift SemiBold Condensed";
+pub(super) const BODY_FACE: &str = "Verdana";
+/// Running text on the add-ons' page (`super::addons`), its letters a little apart.
+pub(super) const TEXT_FACE: &str = "Segoe UI";
 const CHINESE_FACE: &str = "Microsoft YaHei UI";
 
 #[repr(C)]
@@ -1414,6 +1468,7 @@ unsafe extern "system" {
     ) -> *mut c_void;
     fn SetBkMode(hdc: *mut c_void, mode: i32) -> i32;
     fn SetTextColor(hdc: *mut c_void, color: u32) -> u32;
+    fn SetTextCharacterExtra(hdc: *mut c_void, extra: i32) -> i32;
     fn TextOutW(hdc: *mut c_void, x: i32, y: i32, text: *const u16, count: i32) -> i32;
     fn GetTextExtentPoint32W(hdc: *mut c_void, text: *const u16, count: i32, size: *mut GdiSize) -> i32;
     fn GdiFlush() -> i32;
@@ -1423,12 +1478,12 @@ const TRANSPARENT: i32 = 1;
 const ANTIALIASED_QUALITY: u32 = 4;
 const DEFAULT_CHARSET: u32 = 1;
 
-type Font = (&'static str, u32, i32);
+pub(super) type Font = (&'static str, u32, i32);
 
 /// A DIB section to paint on: shapes into its pixels, text with GDI as it
 /// comes (GDI leaves the alpha byte of the pixels it touched at 0, which
 /// [`Canvas::finish`] makes solid).
-struct Canvas {
+pub(super) struct Canvas {
     dc: *mut c_void,
     bitmap: *mut c_void,
     old: *mut c_void,
@@ -1440,7 +1495,7 @@ struct Canvas {
 }
 
 impl Canvas {
-    fn new(w: u32, h: u32, chinese: bool) -> Option<Canvas> {
+    pub(super) fn new(w: u32, h: u32, chinese: bool) -> Option<Canvas> {
         let info = BitmapInfo {
             header: BitmapInfoHeader {
                 size: size_of::<BitmapInfoHeader>() as u32,
@@ -1493,38 +1548,45 @@ impl Canvas {
         })
     }
 
-    fn width(&mut self, text: &str, font: Font) -> f32 {
+    pub(super) fn width(&mut self, text: &str, font: Font) -> f32 {
         let f = self.font(font);
         let wide: Vec<u16> = text.encode_utf16().collect();
         let mut size = GdiSize { cx: 0, cy: 0 };
         // SAFETY: our DC and font; the text and size are ours.
         unsafe {
             SelectObject(self.dc, f);
+            SetTextCharacterExtra(self.dc, apart(font));
             GetTextExtentPoint32W(self.dc, wide.as_ptr(), wide.len() as i32, &mut size);
         }
         size.cx as f32
     }
 
     /// Text at `x` with its middle at `mid`.
-    fn text(&mut self, x: f32, mid: f32, text: &str, font: Font, (r, g, b): Rgb) {
+    pub(super) fn text(&mut self, x: f32, mid: f32, text: &str, font: Font, (r, g, b): Rgb) {
         let f = self.font(font);
         let wide: Vec<u16> = text.encode_utf16().collect();
-        let top = mid - font.1 as f32 * if font.0 == BODY_FACE { 0.70 } else { 0.62 };
+        let above = match font.0 {
+            BODY_FACE => 0.70,
+            TEXT_FACE => 0.73,
+            _ => 0.62,
+        };
+        let top = mid - font.1 as f32 * above;
         // SAFETY: our DC and font; the text is ours.
         unsafe {
             SelectObject(self.dc, f);
+            SetTextCharacterExtra(self.dc, apart(font));
             SetTextColor(self.dc, u32::from(r) | u32::from(g) << 8 | u32::from(b) << 16);
             TextOutW(self.dc, x.round() as i32, top.round() as i32, wide.as_ptr(), wide.len() as i32);
         }
     }
 
-    fn text_right(&mut self, right: f32, mid: f32, text: &str, font: Font, rgb: Rgb) {
+    pub(super) fn text_right(&mut self, right: f32, mid: f32, text: &str, font: Font, rgb: Rgb) {
         let w = self.width(text, font);
         self.text(right - w, mid, text, font, rgb);
     }
 
     /// `text` cut with "…" to fit `room`.
-    fn fitted(&mut self, text: &str, font: Font, room: f32) -> String {
+    pub(super) fn fitted(&mut self, text: &str, font: Font, room: f32) -> String {
         if self.width(text, font) <= room {
             return text.to_owned();
         }
@@ -1539,7 +1601,7 @@ impl Canvas {
     }
 
     /// `text` broken into lines no wider than `room`.
-    fn wrap(&mut self, text: &str, font: Font, room: f32) -> Vec<String> {
+    pub(super) fn wrap(&mut self, text: &str, font: Font, room: f32) -> Vec<String> {
         let mut lines = Vec::new();
         let mut line = String::new();
         let cjk = text.chars().any(|c| wool_core::i18n::char_width(c) > 1);
@@ -1577,7 +1639,7 @@ impl Canvas {
         }
     }
 
-    fn rect(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, rgb: Rgb, a: f32, solid: bool) {
+    pub(super) fn rect(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, rgb: Rgb, a: f32, solid: bool) {
         let (w, h) = (self.w, self.h);
         let px = self.px();
         for y in (y0.floor() as i32).max(0)..(y1.ceil() as i32).min(h) {
@@ -1589,7 +1651,7 @@ impl Canvas {
         }
     }
 
-    fn gradient(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, left: Rgb, right: Rgb) {
+    pub(super) fn gradient(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, left: Rgb, right: Rgb) {
         let (w, h) = (self.w, self.h);
         let px = self.px();
         let span = (x1 - x0).max(1.0);
@@ -1604,11 +1666,123 @@ impl Canvas {
         }
     }
 
-    fn outline(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, t: f32, rgb: Rgb, a: f32) {
+    pub(super) fn outline(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, t: f32, rgb: Rgb, a: f32) {
         self.rect(x0, y0, x1, y0 + t, rgb, a, true);
         self.rect(x0, y1 - t, x1, y1, rgb, a, true);
         self.rect(x0, y0 + t, x0 + t, y1 - t, rgb, a, true);
         self.rect(x1 - t, y0 + t, x1, y1 - t, rgb, a, true);
+    }
+
+    /// The whole canvas in `rgb`, with `tint` over it as strong as `across` has it at each place
+    /// from the left and `down` from the top, together.
+    pub(super) fn backdrop(&mut self, rgb: Rgb, tint: Rgb, across: impl Fn(f32) -> f32, down: impl Fn(f32) -> f32) {
+        let columns: Vec<f32> = (0..self.w).map(|x| across(x as f32 + 0.5)).collect();
+        let rows: Vec<f32> = (0..self.h).map(|y| down(y as f32 + 0.5)).collect();
+        let long = self.w as usize * 4;
+        let (from, to) = ([rgb.2, rgb.1, rgb.0].map(f32::from), [tint.2, tint.1, tint.0].map(f32::from));
+        share_out(self.px(), long, hands(columns.len() * rows.len()), |y, row| {
+            for (p, across) in row.as_chunks_mut::<4>().0.iter_mut().zip(&columns) {
+                let a = (rows[y] * across).clamp(0.0, 1.0);
+                let [b, g, r] = [0, 1, 2].map(|k| (from[k] + (to[k] - from[k]) * a + 0.5) as u8);
+                *p = [b, g, r, 255];
+            }
+        });
+    }
+
+    /// `picture` over the box, filling it: scaled as one and cut at its longer side, about its
+    /// middle. Each pixel is blended from those around its place, or from all it covers where the
+    /// picture is made smaller, and is as solid as `across` has it at its place from the canvas's
+    /// left and `down` from its top, together. A large one is shared out among threads.
+    pub(super) fn picture(
+        &mut self,
+        (x0, y0, x1, y1): (f32, f32, f32, f32),
+        picture: &super::pictures::Picture,
+        across: impl Fn(f32) -> f32,
+        down: impl Fn(f32) -> f32,
+    ) {
+        let (left, top) = (x0.round() as i32, y0.round() as i32);
+        let (wide, high) = ((x1.round() as i32 - left).max(0), (y1.round() as i32 - top).max(0));
+        let (pw, ph) = (picture.width, picture.height);
+        if wide == 0 || high == 0 || pw == 0 || ph == 0 || picture.pixels.len() < pw * ph {
+            return;
+        }
+        let step = (pw as f32 / wide as f32).min(ph as f32 / high as f32);
+        // Made larger: a cubic (Catmull-Rom), which keeps edges sharper than a straight blend.
+        let reach = if step < 1.0 { 2.0 } else { step };
+        let share = |d: f32| {
+            if step >= 1.0 {
+                (1.0 - d / reach).max(1e-4)
+            } else if d < 1.0 {
+                1.0 + d * d * (1.5 * d - 2.5)
+            } else {
+                2.0 + d * (d * (2.5 - 0.5 * d) - 4.0)
+            }
+        };
+        // The first of `to` places from `at` on that are on the canvas, `size` long, and to be
+        // seen at all; and for each from there to the last such: how solid it is, the first of the
+        // `from` it takes, and their shares.
+        let places = |at: i32, to: i32, size: i32, from: usize, solid: &dyn Fn(f32) -> f32| {
+            let start = (from as f32 - to as f32 * step) / 2.0;
+            let mut seen: Vec<(f32, usize, Vec<f32>)> = Vec::new();
+            let mut first_seen = 0;
+            for i in (-at).max(0)..to.min(size - at) {
+                let cover = solid((at + i) as f32 + 0.5).clamp(0.0, 1.0);
+                if seen.is_empty() {
+                    if cover <= 0.0 {
+                        continue;
+                    }
+                    first_seen = (at + i) as usize;
+                }
+                let mid = start + (i as f32 + 0.5) * step - 0.5;
+                let last = ((mid + reach).floor().max(0.0) as usize).min(from - 1);
+                let first = ((mid - reach).ceil().max(0.0) as usize).min(last);
+                let mut parts: Vec<f32> = (first..=last).map(|j| share((j as f32 - mid).abs())).collect();
+                let sum: f32 = parts.iter().sum();
+                parts.iter_mut().for_each(|p| *p /= sum);
+                seen.push((cover, first, parts));
+            }
+            while seen.last().is_some_and(|s| s.0 <= 0.0) {
+                seen.pop();
+            }
+            (first_seen, seen)
+        };
+        let (left, columns) = places(left, wide, self.w, pw, &across);
+        let (top, rows) = places(top, high, self.h, ph, &down);
+        let (Some(first), Some(last)) = (rows.first(), rows.last()) else { return };
+        if columns.is_empty() {
+            return;
+        }
+        let (from, to) = (first.1, last.1 + last.2.len());
+        let (across, w) = (columns.len() * 3, self.w as usize * 4);
+        let hands = hands(columns.len() * rows.len());
+        // The rows it takes, each made as wide as is seen; then these blended downwards.
+        let mut narrow = vec![0.0f32; (to - from) * across];
+        share_out(&mut narrow, across, hands, |y, out| {
+            let row = &picture.pixels[(from + y) * pw..][..pw];
+            for (o, (_, first, parts)) in out.as_chunks_mut::<3>().0.iter_mut().zip(&columns) {
+                for (p, c) in parts.iter().zip(&row[*first..]) {
+                    for k in 0..3 {
+                        o[k] += p * f32::from(c[k]);
+                    }
+                }
+            }
+        });
+        let px = &mut self.px()[top * w..][..rows.len() * w];
+        share_out(px, w, hands, |y, out| {
+            let (solid, first, parts) = &rows[y];
+            let mut sum = vec![0.0f32; across];
+            for (n, p) in parts.iter().enumerate() {
+                for (s, v) in sum.iter_mut().zip(&narrow[(first - from + n) * across..][..across]) {
+                    *s += p * v;
+                }
+            }
+            let out = out[left * 4..].as_chunks_mut::<4>().0;
+            for ((o, s), (cover, ..)) in out.iter_mut().zip(sum.as_chunks::<3>().0).zip(&columns) {
+                let a = solid * cover;
+                let over = |old: u8, new: f32| (f32::from(old) + (new.clamp(0.0, 255.0) - f32::from(old)) * a + 0.5) as u8;
+                *o = [over(o[0], s[2]), over(o[1], s[1]), over(o[2], s[0]), 255];
+            }
+        });
     }
 
     /// A shape by its signed distance (negative inside) over its box, smoothed at the edge.
@@ -1625,7 +1799,7 @@ impl Canvas {
         }
     }
 
-    fn capsule(&mut self, x: f32, y: f32, w: f32, h: f32, rgb: Rgb) {
+    pub(super) fn capsule(&mut self, x: f32, y: f32, w: f32, h: f32, rgb: Rgb) {
         let r = h / 2.0;
         let (ax, bx, cy) = (x + r, x + w - r, y + r);
         self.shape((x, y, x + w, y + h), rgb, 1.0, true, |px, py| {
@@ -1678,7 +1852,7 @@ impl Canvas {
         });
     }
 
-    fn line(&mut self, (ax, ay): (f32, f32), (bx, by): (f32, f32), t: f32, rgb: Rgb) {
+    pub(super) fn line(&mut self, (ax, ay): (f32, f32), (bx, by): (f32, f32), t: f32, rgb: Rgb) {
         let (dx, dy) = (bx - ax, by - ay);
         let len2 = (dx * dx + dy * dy).max(1e-6);
         let r = t / 2.0;
@@ -1698,7 +1872,7 @@ impl Canvas {
     }
 
     /// The picture as RGBA: GDI's letters (alpha left at 0) made solid.
-    fn finish(mut self) -> Vec<[u8; 4]> {
+    pub(super) fn finish(mut self) -> Vec<[u8; 4]> {
         self.px().chunks_exact(4).map(|p| [p[2], p[1], p[0], if p[3] == 0 { 255 } else { p[3] }]).collect()
     }
 }
@@ -1717,6 +1891,36 @@ impl Drop for Canvas {
     }
 }
 
+/// How many threads to paint `area` pixels with.
+fn hands(area: usize) -> usize {
+    if area < 0x4_0000 { 1 } else { std::thread::available_parallelism().map_or(1, |n| n.get()).min(8) }
+}
+
+/// The pixels between a font's letters beyond its own.
+fn apart(font: Font) -> i32 {
+    if font.0 == TEXT_FACE { (font.1 as f32 * 0.019).round() as i32 } else { 0 }
+}
+
+/// `work` on each row of `data`, `long` items a row, with the row's number: the rows shared out
+/// among `hands` threads in runs, this one alone if there is one.
+fn share_out<T: Send>(data: &mut [T], long: usize, hands: usize, work: impl Fn(usize, &mut [T]) + Sync) {
+    let rows = data.len() / long.max(1);
+    let run = rows.div_ceil(hands.max(1)).max(1);
+    let (work, do_run) = (&work, |first: usize, part: &mut [T], work: &(dyn Fn(usize, &mut [T]) + Sync)| {
+        for (y, row) in part.chunks_exact_mut(long).enumerate() {
+            work(first + y, row);
+        }
+    });
+    if hands <= 1 {
+        return do_run(0, data, work);
+    }
+    std::thread::scope(|scope| {
+        for (n, part) in data.chunks_mut(run * long).enumerate() {
+            scope.spawn(move || do_run(n * run, part, work));
+        }
+    });
+}
+
 fn mix(a: u8, b: u8, t: f32) -> u8 {
     (f32::from(a) + (f32::from(b) - f32::from(a)) * t).round().clamp(0.0, 255.0) as u8
 }
@@ -1728,25 +1932,29 @@ fn mix_rgb(a: Rgb, b: Rgb, t: f32) -> Rgb {
 /// The reference's measures scaled into the picture: `k` reference pixels to one, and the
 /// 16:9 area's corner.
 #[derive(Clone, Copy)]
-struct Geo {
+pub(super) struct Geo {
     k: f32,
     ox: f32,
     oy: f32,
     /// The text's own scale ([`TEXTS`]).
-    text: f32,
+    pub(super) text: f32,
 }
 
 impl Geo {
-    fn x(&self, v: f32) -> f32 {
+    pub(super) fn of(w: u32, h: u32, text: f32) -> Geo {
+        let k = (w as f32 / 1920.0).min(h as f32 / 1080.0);
+        Geo { k, ox: (w as f32 - 1920.0 * k) / 2.0, oy: (h as f32 - 1080.0 * k) / 2.0, text }
+    }
+    pub(super) fn x(&self, v: f32) -> f32 {
         self.ox + v * self.k
     }
-    fn y(&self, v: f32) -> f32 {
+    pub(super) fn y(&self, v: f32) -> f32 {
         self.oy + v * self.k
     }
-    fn s(&self, v: f32) -> f32 {
+    pub(super) fn s(&self, v: f32) -> f32 {
         v * self.k
     }
-    fn px(&self, v: f32) -> u32 {
+    pub(super) fn px(&self, v: f32) -> u32 {
         (v * self.k * self.text).round().max(8.0) as u32
     }
 }
@@ -1765,29 +1973,27 @@ fn draw_control(
     dim: bool,
     font: Font,
     label_end: f32,
-    yes_no: (&str, &str),
 ) {
     let ink = if picked { INK } else if dim { DIM } else { WHITE };
     let chevron_h = geo.s(17.0);
+    let end = geo.x(855.0);
+    let shown = c.fitted(value, font, (end - label_end - geo.s(40.0)).max(geo.s(200.0)));
+    c.text_right(end, mid, &shown, font, ink);
     match control {
-        Control::Switch(on) => {
-            // The word, then the switch at the right.
+        Control::Switch(_) | Control::Unsaid => {
+            // The word, which says it where it is the default, then the switch at the right.
+            let on = control == Control::Switch(true);
             let (x, wd, ht) = (geo.x(875.0), geo.s(61.0), geo.s(28.0));
             let track = if on { PINK } else if picked { (0xB9, 0xA6, 0xBE) } else { (0x8F, 0x7B, 0x96) };
             c.capsule(x, mid - ht / 2.0, wd, ht, track);
             let r = ht / 2.0 - geo.s(3.0);
-            let cx = if on { x + wd - ht / 2.0 } else { x + ht / 2.0 };
+            let cx = if control == Control::Unsaid { x + wd / 2.0 } else if on { x + wd - ht / 2.0 } else { x + ht / 2.0 };
             c.disc(cx, mid, r, IVORY);
-            c.text_right(geo.x(855.0), mid, if on { yes_no.0 } else { yes_no.1 }, font, ink);
         }
         Control::Choice => {
             // The value, then both arrows at the right.
             let left = geo.x(arrow_right - 36.0);
             let right = geo.x(arrow_right);
-            let end = geo.x(855.0);
-            let room = (end - label_end - geo.s(40.0)).max(geo.s(200.0));
-            let shown = c.fitted(value, font, room);
-            c.text_right(end, mid, &shown, font, ink);
             if values.len() > 1 {
                 c.chevron(left, mid, chevron_h, false, ink);
                 c.chevron(right, mid, chevron_h, true, ink);
@@ -1798,7 +2004,7 @@ fn draw_control(
 
 /// A button's word and its key at the foot, ending at `right`. Where it begins.
 #[allow(clippy::too_many_arguments)]
-fn foot_button(c: &mut Canvas, geo: Geo, right: f32, mid: f32, word: &str, key: char, pad: bool, px: u32) -> f32 {
+pub(super) fn foot_button(c: &mut Canvas, geo: Geo, right: f32, mid: f32, word: &str, key: char, pad: bool, px: u32) -> f32 {
     let r = geo.s(17.0) * geo.text;
     let gap = geo.s(14.0) * geo.text;
     let key_font = (HEAD_FACE, geo.px(19.0), 400);
@@ -1811,6 +2017,12 @@ fn foot_button(c: &mut Canvas, geo: Geo, right: f32, mid: f32, word: &str, key: 
     };
     let key_w = if key == 'T' {
         boxed(c, if pad { "LB / RB" } else { "Q / E" })
+    } else if key == ARROWS {
+        let (key_w, high) = (geo.s(56.0) * geo.text, geo.s(15.0) * geo.text);
+        c.outline(right - key_w, mid - r, right, mid + r, geo.s(2.0).max(1.0), WHITE, 1.0);
+        c.chevron(right - key_w * 0.7, mid, high, false, WHITE);
+        c.chevron(right - key_w * 0.3, mid, high, true, WHITE);
+        key_w
     } else if pad {
         let cx = right - r;
         c.ring(cx, mid, r - geo.s(1.0), geo.s(2.2), WHITE);
@@ -1837,51 +2049,52 @@ fn foot_button(c: &mut Canvas, geo: Geo, right: f32, mid: f32, word: &str, key: 
     x
 }
 
+/// The background, solid: the gradient of wooL's menu picture over the
+/// whole output, and its palms at the bottom right corner, at the layout's
+/// scale.
+pub(super) fn ground(c: &mut Canvas, w: u32, h: u32) {
+    let k = (w as f32 / 1920.0).min(h as f32 / 1080.0);
+    let (fw, fh) = ((w.max(2) - 1) as f32, (h.max(2) - 1) as f32);
+    let (bx, by) = (w as f32 - 1920.0 * k, h as f32 - 1080.0 * k);
+    let px = c.px();
+    for y in 0..h as usize {
+        let fy = y as f32 / fh;
+        let my = (y as f32 + 0.5 - by) / k - PALMS_AT.1 - 0.5;
+        for x in 0..w as usize {
+            let mut col = back(x as f32 / fw, fy);
+            if my > -1.0 {
+                let cover = palms((x as f32 + 0.5 - bx) / k - PALMS_AT.0 - 0.5, my);
+                if cover > 0.0 {
+                    col = col.map(|c| c * (1.0 - cover));
+                    for (c, p) in col.iter_mut().zip(PALM) {
+                        *c += p * cover;
+                    }
+                }
+            }
+            let [r, g, b] = col.map(|c| c.round().clamp(0.0, 255.0) as u8);
+            let i = (y * w as usize + x) * 4;
+            px[i..i + 4].copy_from_slice(&[b, g, r, 255]);
+        }
+    }
+}
+
 /// The picture of `v` for an output `w` x `h`.
 fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     if w < 64 || h < 36 {
         return None;
     }
     let mut c = Canvas::new(w, h, v.chinese)?;
-    let k = (w as f32 / 1920.0).min(h as f32 / 1080.0);
-    let geo = Geo { k, ox: (w as f32 - 1920.0 * k) / 2.0, oy: (h as f32 - 1080.0 * k) / 2.0, text: v.text };
-    // The background, solid: the gradient of wooL's menu picture over the
-    // whole output, and its palms at the bottom right corner, at the layout's
-    // scale.
-    {
-        let (fw, fh) = ((w.max(2) - 1) as f32, (h.max(2) - 1) as f32);
-        let (bx, by) = (w as f32 - 1920.0 * k, h as f32 - 1080.0 * k);
-        let px = c.px();
-        for y in 0..h as usize {
-            let fy = y as f32 / fh;
-            let my = (y as f32 + 0.5 - by) / k - PALMS_AT.1 - 0.5;
-            for x in 0..w as usize {
-                let mut col = back(x as f32 / fw, fy);
-                if my > -1.0 {
-                    let cover = palms((x as f32 + 0.5 - bx) / k - PALMS_AT.0 - 0.5, my);
-                    if cover > 0.0 {
-                        col = col.map(|c| c * (1.0 - cover));
-                        for (c, p) in col.iter_mut().zip(PALM) {
-                            *c += p * cover;
-                        }
-                    }
-                }
-                let [r, g, b] = col.map(|c| c.round().clamp(0.0, 255.0) as u8);
-                let i = (y * w as usize + x) * 4;
-                px[i..i + 4].copy_from_slice(&[b, g, r, 255]);
-            }
-        }
-    }
+    let geo = Geo::of(w, h, v.text);
+    ground(&mut c, w, h);
     let line_t = geo.s(1.5).max(1.0);
     let tab_font = (TITLE_FACE, geo.px(27.0), 400);
     let heading_font = (HEAD_FACE, geo.px(35.0), 400);
     let label_font = (BODY_FACE, geo.px(24.0), 400);
     let help_font = (BODY_FACE, geo.px(25.0), 400);
-    let help_strong = (BODY_FACE, geo.px(25.0), 600);
 
     // The title and the tabs.
     c.text(geo.x(33.0), geo.y(45.0), &v.title, (TITLE_FACE, geo.px(37.0), 400), WHITE);
-    // As Darner's tab bar: a narrow strip over the list's width, each tab a light see-through
+    // As TrustNo1's tab bar: a narrow strip over the list's width, each tab a light see-through
     // block as wide as its name, slanted at both sides, the tab shown white with dark letters.
     // What does not fit is hidden, faded out where it begins; the strip slides so the tab shown
     // is in sight. The keys that turn the tabs at both ends.
@@ -1993,7 +2206,6 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     scroll = scroll.clamp(0.0, (content_end - bottom).max(0.0));
     let (lx0, lx1): (f32, f32) = (33.0, 970.0);
     let arrow_right = 925.0;
-    let yes_no = (t("menu.choice.on"), t("menu.choice.off"));
     let mut counter = (0, 0);
     for (i, (l, &(y0, y1))) in v.lines.iter().zip(&ys).enumerate() {
         if matches!(l, Line::Row { .. }) {
@@ -2027,7 +2239,7 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
                 let label = c.fitted(label, label_font, geo.s(520.0));
                 c.text(geo.x(lx0 + 16.0), mid, &label, label_font, ink);
                 let label_end = geo.x(lx0 + 16.0) + c.width(&label, label_font);
-                draw_control(&mut c, geo, *control, value, values, mid, arrow_right, picked, *dim, label_font, label_end, yes_no);
+                draw_control(&mut c, geo, *control, value, values, mid, arrow_right, picked, *dim, label_font, label_end);
             }
         }
     }
@@ -2107,22 +2319,6 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         c.text(geo.x(hx0), geo.y(hy), &l, help_font, WHITE);
         hy += step;
     }
-    // The values are listed only while one is being chosen from them (Enter): the
-    // list is the picker, with the cursor on it.
-    if v.choosing.is_some() && v.options.len() > 1 {
-        hy += 18.0;
-        for (n, (o, current)) in v.options.iter().enumerate() {
-            if hy > 960.0 {
-                break;
-            }
-            if v.choosing == Some(n) {
-                c.rect(geo.x(hx0), geo.y(hy - 19.0), geo.x(hx1), geo.y(hy + 19.0), WHITE, 0.25, true);
-                c.rect(geo.x(hx0), geo.y(hy - 19.0), geo.x(hx0 + 6.0), geo.y(hy + 19.0), PINK, 0.9, true);
-            }
-            c.text(geo.x(hx0 + 26.0), geo.y(hy), o, if *current { help_strong } else { help_font }, if *current { IVORY } else { WHITE });
-            hy += 38.0;
-        }
-    }
     if !v.notes.is_empty() {
         hy += 18.0;
         for note in &v.notes {
@@ -2156,41 +2352,80 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         c.text(geo.x(33.0), mid, &note, f, PINK);
     }
 
-    // Reset the tab? Over all of it.
-    if v.ask_reset {
+    // A question, over all of it.
+    if let Some(card) = &v.card {
         if !paint_card(c.px(), w, h) {
             c.rect(0.0, 0.0, w as f32, h as f32, (0x72, 0x3A, 0x60), 1.0, true);
         }
         let big = (HEAD_FACE, geo.px(80.0), 400);
-        let mut yy = 448.0;
-        for l in c.wrap(&v.words.reset_title, big, geo.s(900.0)) {
+        let title = c.wrap(&card.title, big, geo.s(900.0));
+        let mut yy = CARD_TOP;
+        if card.cursor.is_some() {
+            let rows = card.text.split('\n').map(|p| if p.is_empty() { 1 } else { c.wrap(p, help_font, geo.s(620.0)).len() }).sum();
+            yy = card_top(title.len(), rows);
+        }
+        for l in title {
             c.text(geo.x(480.0), geo.y(yy), &l, big, WHITE);
             yy += 86.0;
         }
         let ly = yy - 86.0 + 53.0;
         c.gradient(geo.x(480.0), geo.y(ly), geo.x(1130.0), geo.y(ly) + geo.s(2.0).max(1.0), PINK, mix_rgb(PINK, (0x72, 0x3A, 0x60), 0.8));
         let mut ty = ly + 45.0;
-        for l in c.wrap(&v.words.reset_text, help_font, geo.s(620.0)) {
-            c.text(geo.x(480.0), geo.y(ty), &l, help_font, WHITE);
-            ty += 39.0;
+        for paragraph in card.text.split('\n') {
+            if paragraph.is_empty() {
+                ty += 39.0;
+                continue;
+            }
+            for l in c.wrap(paragraph, help_font, geo.s(620.0)) {
+                c.text(geo.x(480.0), geo.y(ty), &l, help_font, WHITE);
+                ty += 39.0;
+            }
         }
-        let mut right = geo.x(1884.0);
-        right = foot_button(&mut c, geo, right, foot_mid, &v.words.no, 'B', v.pad, foot_px);
-        right -= geo.s(36.0);
-        foot_button(&mut c, geo, right, foot_mid, &v.words.yes, 'A', v.pad, foot_px);
+        if let (Some((yes, no)), Some(on_yes)) = (&card.answers, card.cursor) {
+            // As the tabs: the one the cursor is on white with dark letters.
+            let f = (HEAD_FACE, geo.px(34.0), 400);
+            let (y0, high, slant) = (geo.y(ty + ANSWERS_AFTER), geo.s(56.0), geo.s(9.0));
+            let mut x0 = geo.x(480.0) + slant;
+            for (word, picked) in [(yes, on_yes), (no, !on_yes)] {
+                let tw = c.width(word, f);
+                let x1 = x0 + (tw + geo.s(56.0)).max(geo.s(170.0));
+                c.shape((x0 - slant, y0, x1 + slant, y0 + high), WHITE, if picked { 1.0 } else { 0.16 }, !picked, |px, py| {
+                    let off = slant * ((py - y0) / high - 0.5);
+                    (x0 - off - px).max(px - (x1 - off)).max(y0 - py).max(py - (y0 + high))
+                });
+                c.text((x0 + x1 - tw) / 2.0, y0 + high / 2.0, word, f, if picked { INK } else { WHITE });
+                x0 = x1 + geo.s(16.0);
+            }
+            let mut right = geo.x(1884.0);
+            for (word, key) in v.words.answers.iter().rev() {
+                right = foot_button(&mut c, geo, right, foot_mid, word, *key, v.pad, foot_px) - geo.s(36.0);
+            }
+        } else if let Some((yes, no)) = &card.answers {
+            let mut right = geo.x(1884.0);
+            right = foot_button(&mut c, geo, right, foot_mid, no, 'B', v.pad, foot_px);
+            right -= geo.s(36.0);
+            foot_button(&mut c, geo, right, foot_mid, yes, 'A', v.pad, foot_px);
+        }
     }
     Some((w, h, c.finish()))
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::{MAX_RT_TRIAL, NEURAL_TRIAL};
     use super::*;
+
+    thread_local! {
+        /// For a test's thread: the most frames generated to one of the title's.
+        pub(super) static MOST_TRIAL: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    }
 
     #[test]
     fn untested_tabs() {
         assert_eq!(untested_tab("shadow_soft_shadows"), 1);
         assert_eq!(untested_tab("rt_local_shadows"), 1);
-        assert_eq!(untested_tab("water_quality"), 3);
+        assert_eq!(untested_tab("volumetrics_raymarch_quality"), 3);
+        assert_eq!(untested_tab("water_simulation_quality"), 4);
         assert_eq!(untested_tab("tex_lod_scale_hd"), 2);
         assert_eq!(untested_tab("lighting_quality"), 0);
     }
@@ -2206,8 +2441,8 @@ mod tests {
     /// words.
     #[test]
     fn the_layout_names_what_there_is() {
-        use wool_game::settings::SETTINGS;
-        for key in HIDDEN {
+        use wool_game::settings::{HIDDEN, LATER, SETTINGS};
+        for key in HIDDEN.iter().chain(LATER) {
             assert!(SETTINGS.iter().any(|s| s.key == *key), "hidden {key} is no option");
         }
         for (tab, sections) in LAYOUT {
@@ -2215,7 +2450,7 @@ mod tests {
             for (title, keys) in sections.iter() {
                 assert!(wool_core::i18n::lookup(title).is_some(), "{title}");
                 for key in keys.iter() {
-                    assert!(!HIDDEN.contains(key), "{key} is hidden and laid out");
+                    assert!(!HIDDEN.contains(key) && !LATER.contains(key), "{key} is hidden and laid out");
                     if let Some(start) = key.strip_prefix('+') {
                         assert!(super::super::extra::start(start).is_some(), "{key}");
                     } else if !key.starts_with('*') {
@@ -2224,7 +2459,30 @@ mod tests {
                 }
             }
         }
-        for key in ["look.unused.taa", "look.unused.dlss_preset", "look.unused.radar", "look.unused.reflex", "menu.choice.games_own"] {
+        for key in [
+            "look.unused.taa",
+            "look.unused.dlss_preset",
+            "look.unused.sharpening_off",
+            "look.unused.max_rt_model",
+            "look.unused.max_rt_level",
+            "look.max_rt.not_dlss",
+            "look.unused.radar",
+            "look.unused.controls",
+            "look.unused.reflex",
+            "menu.choice.games_own",
+            "look.save.title",
+            "look.save.text",
+            "look.applying.title",
+            "look.applying.text",
+            "look.applying.slow",
+            "look.restart.title",
+            "look.restart.text",
+            "look.restart.more",
+            "look.restart.progress",
+            "look.restart.no_launcher",
+            "look.restarting.title",
+            "look.restarting.text",
+        ] {
             assert!(wool_core::i18n::lookup(key).is_some(), "{key}");
         }
     }
@@ -2243,7 +2501,7 @@ mod tests {
         );
     }
 
-    fn sample(ask_reset: bool) -> View {
+    fn sample(ask: bool) -> View {
         let row = |label: &str, control| Line::Row {
             label: label.into(),
             value: "b".into(),
@@ -2261,22 +2519,627 @@ mod tests {
             picked: 1,
             help_title: "T".into(),
             help_text: "some help text that wraps".into(),
-            options: vec![("a".into(), true), ("b".into(), false)],
-            choosing: None,
             notes: vec!["note\tplain".into()],
             foot_note: Some("pending".into()),
             pad: false,
-            ask_reset,
+            card: ask.then(|| Card {
+                title: "RESET?".into(),
+                text: "text\n\nmore".into(),
+                answers: Some(("YES".into(), "NO".into())),
+                cursor: None,
+            }),
             text: 1.0,
             system: None,
             words: Words {
-                buttons: [('Y', "RESET ALL"), ('X', "RESET"), ('T', "TAB"), ('A', "SELECT"), ('B', "BACK")].map(|(k, w)| (w.to_owned(), k)),
-                reset_title: "RESET?".into(),
-                reset_text: "text".into(),
-                yes: "YES".into(),
-                no: "NO".into(),
+                buttons: [('Y', "RESET ALL"), ('X', "RESET"), ('T', "TAB"), (ARROWS, "CHANGE"), ('A', "SELECT"), ('B', "BACK")].map(|(k, w)| (w.to_owned(), k)).to_vec(),
+                answers: [("SELECT".to_owned(), 'A'), ("BACK".to_owned(), 'B')],
             },
         }
+    }
+
+    /// Right goes to a row's next value and from the last to the first, left back; confirm does
+    /// nothing to it.
+    #[test]
+    fn the_arrows_step_through_the_values_and_around() {
+        let mut m = super::super::leave::tests::Scratch::new("steps");
+        let o = m.at("exposure");
+        let tabs = tabs(&m.s);
+        let (tab, row) = tabs
+            .iter()
+            .enumerate()
+            .find_map(|(i, t)| rows(t).iter().position(|r| *r == Item::Opt(o)).map(|r| (i, r)))
+            .expect("its row");
+        m.s.menu.look.tab = tab;
+        m.s.menu.look.row = vec![0; tabs.len()];
+        m.s.menu.look.row[tab] = row;
+        let n = m.s.opts[o].def.choices.len();
+        assert!(n > 2);
+        for next in (0..n).map(Some).chain([None, Some(0)]) {
+            m.press(RIGHT);
+            assert_eq!(m.s.opts[o].wanted, next);
+            m.press(CONFIRM);
+            assert_eq!(m.s.opts[o].wanted, next, "confirm is not for a value");
+        }
+        m.press(LEFT);
+        m.press(LEFT);
+        assert_eq!(m.s.opts[o].wanted, Some(n - 1));
+        m.press(RIGHT);
+        assert_eq!(m.s.opts[o].wanted, None);
+        assert_eq!(m.s.menu.look.row[tab], row);
+        m.press(LEFT);
+        m.press(RESET);
+        assert_eq!(m.s.opts[o].wanted, None);
+    }
+
+    /// Confirm turns a switch over, from what its default stands for too; the arrows leave it, and
+    /// the reset gives the default back.
+    #[test]
+    fn confirm_turns_a_switch_over_and_the_arrows_leave_it() {
+        let mut m = super::super::leave::tests::Scratch::new("switches");
+        // (On by default, off by default, and the title's own, which it may not have said yet.)
+        for (key, title, first) in [("aim_vignette", None, 0), ("hdr", None, 1), ("motion_blur", Some(1.0), 0), ("motion_blur", Some(0.0), 1), ("motion_blur", None, 1)] {
+            let o = at_row(&mut m, key);
+            m.s.opts[o].title = title;
+            for arrow in [LEFT, RIGHT] {
+                m.press(arrow);
+                assert_eq!(m.s.opts[o].wanted, None, "{key}");
+            }
+            // At its default it is drawn as a switch too, with the word that is there for it.
+            let drawn = |m: &super::super::leave::tests::Scratch| {
+                let v = view(&m.s);
+                let Line::Row { control, value, .. } = &v.lines[v.picked] else { panic!("a row") };
+                (*control, value.clone())
+            };
+            let default = m.s.opts[o].stands(None);
+            assert_eq!(default.map(usize::from), if (key, title) == ("motion_blur", None) { None } else { Some(1 - first) });
+            assert_eq!(drawn(&m), (default.map_or(Control::Unsaid, Control::Switch), m.s.opts[o].display_text(None)), "{key}");
+            for next in [first, 1 - first, first] {
+                m.press(CONFIRM);
+                // Back again it is the default it was.
+                let wanted = if default == Some(next == 1) { None } else { Some(next) };
+                assert_eq!((m.s.opts[o].wanted, drawn(&m).0), (wanted, Control::Switch(next == 1)), "{key} {title:?}");
+                m.press(LEFT);
+                m.press(RIGHT);
+                assert_eq!(m.s.opts[o].wanted, wanted, "{key} {title:?}");
+            }
+            m.press(RESET);
+            assert_eq!(m.s.opts[o].wanted, None, "{key}");
+        }
+    }
+
+    /// The word of a switch at its default is seen: it is not painted like the same one chosen.
+    #[test]
+    fn a_switch_at_its_default_says_so() {
+        let mut m = super::super::leave::tests::Scratch::new("switch-words");
+        let o = at_row(&mut m, "hdr");
+        let chosen = |m: &mut super::super::leave::tests::Scratch, pick| {
+            m.s.opts[o].wanted = pick;
+            m.s.opts[o].saved = pick;
+            m.s.opts[o].running = pick;
+            let mut v = view(&m.s);
+            v.notes.clear();
+            paint(&v, 1280, 720).expect("painted").2
+        };
+        let (default, off, on) = (chosen(&mut m, None), chosen(&mut m, Some(0)), chosen(&mut m, Some(1)));
+        assert!(default != off && off != on);
+    }
+
+    /// Every row of every tab: it is drawn as what it is, the foot names the buttons that do
+    /// something to it, and the others change nothing.
+    #[test]
+    fn every_row_answers_to_the_buttons_at_its_foot() {
+        MAX_RT_TRIAL.set((Some(None), false));
+        let mut m = super::super::leave::tests::Scratch::new("every-row");
+        let all = tabs(&m.s);
+        for (tab, list) in all.iter().map(rows).enumerate() {
+            m.s.menu.look.tab = tab;
+            for (at, item) in list.iter().enumerate() {
+                m.s.menu.look.row = vec![0; all.len()];
+                m.s.menu.look.row[tab] = at;
+                let v = view(&m.s);
+                let Line::Row { control, values, .. } = &v.lines[v.picked] else { panic!("a row: {item:?}") };
+                let keys: Vec<char> = v.words.buttons.iter().map(|b| b.1).collect();
+                let kind = kind(&m.s, item);
+                if locked(&m.s, item) {
+                    assert_eq!(keys, ['Y', 'T', 'B'], "{item:?}");
+                    continue;
+                }
+                assert_eq!(keys.contains(&ARROWS), kind == Kind::Values, "{item:?}");
+                assert_eq!(keys.contains(&'A'), kind != Kind::Values, "{item:?}");
+                assert_eq!(keys.contains(&'X'), has_default(item), "{item:?}");
+                match kind {
+                    Kind::Values => assert!(*control == Control::Choice && values.len() > 1, "{item:?}"),
+                    Kind::Action => assert!(*control == Control::Choice && values.len() == 1, "{item:?}"),
+                    Kind::Switch => assert!(*control != Control::Choice, "{item:?}"),
+                }
+                let label = |m: &super::super::leave::tests::Scratch| {
+                    let v = view(&m.s);
+                    let Line::Row { value, control, .. } = &v.lines[v.picked] else { panic!("a row") };
+                    (value.clone(), *control)
+                };
+                let before = label(&m);
+                // (The panels on the screen are every test's: another may change them meanwhile.)
+                if matches!(*item, Item::Start(i) if super::super::extra::STARTS[i].key == "perf_overlay") {
+                    continue;
+                }
+                for press in if kind == Kind::Values { &[CONFIRM][..] } else { &[LEFT, RIGHT] } {
+                    m.press(*press);
+                    assert!(label(&m) == before && m.s.menu.note.is_none() && menu::rebinding(&m.s).is_none(), "{item:?}");
+                    assert!(!m.s.menu.look.ask_reset && m.s.menu.leaving.is_none(), "{item:?}");
+                }
+            }
+        }
+    }
+
+    /// The sizes beside the render sizes are those the engine renders, native too.
+    #[test]
+    fn the_row_shows_the_size_that_is_rendered() {
+        let mut m = super::super::leave::tests::Scratch::new("render-size");
+        let (mode, output, upscaler) = (m.at("upscaler_mode"), m.at("resolution"), m.at("upscaler"));
+        let pick = |m: &super::super::leave::tests::Scratch, o: usize, text: &str| m.s.opts[o].def.choices.iter().position(|c| c.text == text);
+        let native = pick(&m, mode, "native").expect("native");
+        for (which, size, shown) in [
+            ("dlss", "1920x1080", "1920 × 1080"),
+            ("fsr", "1920x1080", "1920 × 1072"),
+            ("dlss", "5120x1440", "4096 × 1152"),
+            ("fsr", "5120x1440", "4096 × 1152"),
+            ("dlss", "3840x2160", "3840 × 2160"),
+        ] {
+            m.s.opts[upscaler].wanted = Some(pick(&m, upscaler, which).expect("the upscaler"));
+            m.s.opts[output].wanted = Some(pick(&m, output, size).expect("the output"));
+            let opt = &m.s.opts[mode];
+            assert_eq!(with_size(&m.s, opt, Some(native), "native".into()), format!("native · {shown}"), "{which} at {size}");
+        }
+    }
+
+    /// A rate past what the run can make says which comes of it, before it is picked and as
+    /// the row's value; the most is asked for each time, for it can rise in play.
+    #[test]
+    fn a_rate_past_the_most_of_the_run_says_what_comes_of_it() {
+        let mut m = super::super::leave::tests::Scratch::new("most-generated");
+        let o = at_row(&mut m, "frame_generation");
+        let row = |m: &super::super::leave::tests::Scratch| {
+            let v = view(&m.s);
+            let Line::Row { value, values, .. } = &v.lines[v.picked] else { panic!("a row") };
+            (value.clone(), values.clone())
+        };
+        let choices = m.s.opts[o].def.choices;
+        let texts = |m: &super::super::leave::tests::Scratch| (0..choices.len()).map(|i| m.s.opts[o].display_text(Some(i))).collect::<Vec<_>>();
+        for most in 1..=3 {
+            MOST_TRIAL.set(Some(most));
+            let (_, values) = row(&m);
+            for (i, text) in texts(&m).into_iter().enumerate() {
+                let said = if choices[i].value > f64::from(most) {
+                    wool_core::i18n::format("look.fg.this_run", &[&text, &(most + 1)])
+                } else {
+                    text
+                };
+                assert_eq!(values.iter().filter(|v| **v == said).count(), 1, "{most}: {said} in {values:?}");
+            }
+        }
+        MOST_TRIAL.set(Some(1));
+        choose(&mut m, "frame_generation", "4x");
+        let four = m.s.opts[o].display_text(m.s.opts[o].wanted);
+        assert_eq!(row(&m).0, wool_core::i18n::format("look.fg.this_run", &[&four, &2]));
+        MOST_TRIAL.set(Some(3));
+        assert_eq!(row(&m).0, four);
+    }
+
+    /// Runs this test's rest in a process of its own, whose `controls.ini` is a
+    /// scratch one of `text`: the file is opened once a process. Its path in there.
+    fn in_a_child(test: &str, text: Option<&str>, env: &[(&str, &str)]) -> Option<std::path::PathBuf> {
+        if let Some(path) = std::env::var_os("WOOL_TEST_CONTROLS_CHILD") {
+            return Some(path.into());
+        }
+        let path = std::env::temp_dir().join(format!("wool-controls-{test}-{}.ini", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        if let Some(text) = text {
+            std::fs::write(&path, text).unwrap();
+        }
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("settings::look::tests::{test}")])
+            .env_remove("WOOL_MNK")
+            .env_remove("WOOL_CONTROLS")
+            .env_remove("WOOL_MNK_BINDINGS")
+            .env("WOOL_TEST_CONTROLS_CHILD", &path)
+            .env("WOOL_CONTROLS_INI", &path)
+            .envs(env.iter().copied())
+            .status()
+            .unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(status.success(), "{test}, in its own process");
+        None
+    }
+
+    /// The Controls tab open, and the place in it of the row `is`.
+    fn controls_tab(m: &mut super::super::leave::tests::Scratch) -> Vec<Item> {
+        let tabs = tabs(&m.s);
+        let tab = tabs.iter().position(|t| rows(t).iter().any(|r| matches!(r, Item::Bind(_)))).expect("the Controls tab");
+        m.s.menu.look.tab = tab;
+        m.s.menu.look.row = vec![0; tabs.len()];
+        rows(&tabs[tab])
+    }
+
+    /// With a controller alone the 50 rows of the keyboard and mouse are dimmed,
+    /// say why, and do nothing. The camera at the wheel is a controller's too.
+    #[test]
+    fn the_keyboards_rows_are_dimmed_with_a_controller_alone() {
+        let Some(file) = in_a_child("the_keyboards_rows_are_dimmed_with_a_controller_alone", None, &[("WOOL_CONTROLS", "pad")]) else { return };
+        // The choice came from the menu's own file, so its row is not fixed.
+        super::super::extra::set_by_menu("WOOL_CONTROLS");
+        let mut m = super::super::leave::tests::Scratch::new("pad-alone");
+        let list = controls_tab(&mut m);
+        let tab = m.s.menu.look.tab;
+        let dimmed: Vec<bool> = view(&m.s).lines.iter().filter_map(|l| if let Line::Row { dim, .. } = l { Some(*dim) } else { None }).collect();
+        assert_eq!(dimmed.len(), list.len());
+        // Every key, and beside them the switch, the layout, the reset, keyboard driving and three options.
+        assert_eq!(dimmed.iter().filter(|d| **d).count(), mouse::CONTROLS.len() + 7);
+        assert_eq!(mouse::CONTROLS.len(), 43);
+        let why = t("look.unused.controls");
+        for (i, item) in list.iter().enumerate() {
+            m.s.menu.look.row[tab] = i;
+            m.s.menu.note = None;
+            assert_eq!(dimmed[i], of_the_keyboard(item), "{item:?}");
+            assert_eq!(view(&m.s).notes.iter().any(|n| n == why), dimmed[i], "{item:?}");
+            if dimmed[i] {
+                m.press(CONFIRM);
+                assert_eq!(m.s.menu.note.as_deref(), Some(why), "{item:?}");
+                assert!(menu::rebinding(&m.s).is_none());
+            }
+        }
+        assert!(!file.exists(), "no file is made for a controller alone");
+        let camera = Item::Start(super::super::extra::start("vehicle_auto_center").unwrap());
+        m.s.menu.look.row[tab] = list.iter().position(|i| *i == camera).unwrap();
+        for (press, now) in [(LEFT, "0"), (RIGHT, "auto"), (RIGHT, "1"), (RESET, "auto")] {
+            m.press(press);
+            assert_eq!(mouse::mode_word(mouse::vehicle_auto_center_mode()), now);
+            assert_eq!(m.s.menu.note, None);
+        }
+        // Its tab's reset takes it too, and touches no key.
+        m.press(LEFT);
+        m.press(RESET_ALL);
+        m.press(CONFIRM);
+        assert_eq!(mouse::mode_word(mouse::vehicle_auto_center_mode()), "auto");
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(wool_core::controls::CONTROLS.iter().all(|c| wool_core::controls::keys_text(&text, c.key).as_deref() == Some(c.default)), "{text}");
+    }
+
+    /// Keyboard and mouse chosen to play alone: their switch is on whatever the file says, and says why.
+    #[test]
+    fn the_switch_is_fixed_where_they_play_alone() {
+        let Some(_) = in_a_child("the_switch_is_fixed_where_they_play_alone", Some("enabled = 0\n"), &[("WOOL_CONTROLS", "mnk")]) else { return };
+        let mut m = super::super::leave::tests::Scratch::new("mnk-alone");
+        let list = controls_tab(&mut m);
+        let tab = m.s.menu.look.tab;
+        m.s.menu.look.row[tab] = list.iter().position(|i| *i == Item::Mnk).unwrap();
+        let v = view(&m.s);
+        assert!(matches!(&v.lines[v.picked], Line::Row { dim: true, control: Control::Switch(true), .. }));
+        assert_eq!(v.notes.first().map(String::as_str), Some(t("look.mnk.alone")));
+        m.press(CONFIRM);
+        assert!(mouse::on() && m.s.menu.note.as_deref() == Some(t("look.mnk.alone")));
+    }
+
+    /// The Controls tab over a file of the player's own from 0.1.4: a new key and one taken
+    /// away through the menu's own way, a row's reset, and the tab's, which leaves
+    /// what has no row in the tab and the player's comments.
+    #[test]
+    fn the_controls_tab_changes_and_resets_its_own_rows_alone() {
+        const MINE: &str = "# my keys\nsprint_mode = hold\nnative_actions = 0\nvehicle_aim = Num7\nlook_up = P\nprompts = xbox\n\
+                            confirm = Num5\nsprint = Z # run\nhorn = J\nview = none\ninvert_y = 1\nwheel_invert = 1\nsensitivity = 2\n\
+                            vehicle_auto_center = 0\n";
+        let Some(file) = in_a_child("the_controls_tab_changes_and_resets_its_own_rows_alone", Some(MINE), &[]) else { return };
+        let mut m = super::super::leave::tests::Scratch::new("controls-reset");
+        let list = controls_tab(&mut m);
+        let tab = m.s.menu.look.tab;
+        let line = |key: &str| {
+            let text = std::fs::read_to_string(&file).unwrap();
+            let of = |l: &str| l.split(['#', ';']).next().unwrap().split_once('=').map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned()));
+            text.lines().filter_map(of).find(|(k, _)| k == key).map(|(_, v)| v)
+        };
+        let row = |is: &dyn Fn(&Item) -> bool| list.iter().position(is).unwrap();
+        let bind = |key: &str| row(&|r: &Item| matches!(r, Item::Bind(i) if mouse::CONTROLS[*i].key == key));
+        let give = |m: &mut super::super::leave::tests::Scratch, key: &str, vk: u8| {
+            m.s.menu.look.row[tab] = bind(key);
+            m.press(CONFIRM);
+            assert!(menu::rebinding(&m.s).is_some(), "{key} listens");
+            menu::poll(&mut m.s, 0, true, &[vk]);
+            menu::poll(&mut m.s, 0, false, &[]);
+            menu::poll(&mut m.s, 0, false, &[]);
+        };
+        assert_eq!((mouse::profile(), mouse::look_invert_y(), mouse::wheel_invert()), (mouse::Profile::Custom, true, true));
+        assert!((mouse::look_sensitivity() - 2.0).abs() < 0.001);
+        give(&mut m, "shoot_key", b'O');
+        assert_eq!(line("shoot_key").as_deref(), Some("Mouse1, O"));
+        give(&mut m, "shoot_key", 0x2E);
+        assert_eq!(line("shoot_key"), None, "its default is no line");
+        // The mouse the other way round: a button given is the only one the row has.
+        give(&mut m, "shoot_key", 2);
+        give(&mut m, "aim_key", 1);
+        assert_eq!((line("shoot_key").as_deref(), line("aim_key").as_deref()), (Some("Mouse2"), Some("Mouse1")));
+        give(&mut m, "sprint", b'L');
+        assert_eq!((line("sprint").as_deref(), line("confirm").as_deref()), (Some("L"), Some("Num5")));
+        // Quick throw's key given to something else is that alone, and may be asked for again.
+        give(&mut m, "enter_vehicle", b'G');
+        assert_eq!((mouse::binding_text("quick_throw"), mouse::binding_text("enter_vehicle")), ("none".into(), "G".into()));
+        give(&mut m, "quick_throw", b'T');
+        assert_eq!(line("quick_throw").as_deref(), Some("T"));
+        // The layouts: from the player's own to a fixed one, and the switch at once.
+        m.s.menu.look.row[tab] = row(&|r| *r == Item::Mnk);
+        m.press(CONFIRM);
+        assert!(!mouse::on() && mouse::active() && line("enabled").as_deref() == Some("0"));
+        m.press(CONFIRM);
+        assert!(mouse::on() && line("enabled").is_none());
+        // The row's own reset gives what the tab's gives.
+        m.s.menu.look.row[tab] = row(&|r| *r == Item::KeyboardDriving);
+        assert!(mouse::keyboard_driving_wanted());
+        m.press(CONFIRM);
+        assert!(!mouse::keyboard_driving_wanted());
+        m.press(RESET);
+        assert!(mouse::keyboard_driving_wanted());
+        assert!(mouse::set_keyboard_driving(false).is_ok());
+        m.press(RESET_ALL);
+        m.press(CONFIRM);
+        for c in mouse::CONTROLS {
+            assert_eq!(mouse::binding_text(c.key), c.default, "{}", c.key);
+        }
+        assert!(mouse::keyboard_driving_wanted() && !mouse::look_invert_y() && !mouse::wheel_invert());
+        assert_eq!(mouse::mode_word(mouse::vehicle_auto_center_mode()), "auto");
+        assert!((mouse::look_sensitivity() - 1.0).abs() < 0.001);
+        for (key, mine) in [("sprint_mode", "hold"), ("native_actions", "0"), ("vehicle_aim", "Num7"), ("look_up", "P"), ("prompts", "xbox"), ("confirm", "Num5")] {
+            assert_eq!(line(key).as_deref(), Some(mine), "{key}");
+        }
+        // The layout's row: classic, and back. Every key is the layout's then, the options stay.
+        m.s.menu.look.row[tab] = row(&|r| *r == Item::Profile);
+        m.press(LEFT);
+        assert_eq!((mouse::profile(), line("walk").as_deref()), (mouse::Profile::Classic, Some("G")));
+        m.press(RIGHT);
+        assert_eq!((mouse::profile(), line("walk"), line("confirm")), (mouse::Profile::Modern, None, None));
+        assert_eq!(line("sprint_mode").as_deref(), Some("hold"));
+        // All of it, on a second press: the comments stay.
+        give(&mut m, "cover", b'T');
+        m.s.menu.look.row[tab] = row(&|r| *r == Item::Preset);
+        m.press(CONFIRM);
+        m.press(CONFIRM);
+        assert_eq!((line("cover"), line("sprint_mode")), (None, None));
+        assert!(std::fs::read_to_string(&file).unwrap().starts_with("# my keys\n"));
+    }
+
+    /// A menu with the cursor on the row of option `key`.
+    fn at_row(m: &mut super::super::leave::tests::Scratch, key: &str) -> usize {
+        let o = m.at(key);
+        let tabs = tabs(&m.s);
+        let (tab, row) = tabs.iter().enumerate().find_map(|(t, x)| rows(x).iter().position(|r| *r == Item::Opt(o)).map(|r| (t, r))).expect(key);
+        m.s.menu.look.tab = tab;
+        m.s.menu.look.row = vec![0; tabs.len()];
+        m.s.menu.look.row[tab] = row;
+        o
+    }
+
+    /// The row picked: whether it is dimmed and waits, and the lines beside it.
+    fn picked(m: &super::super::leave::tests::Scratch) -> (bool, bool, Vec<String>) {
+        let v = view(&m.s);
+        let Line::Row { dim, pending, .. } = &v.lines[v.picked] else { panic!("a row") };
+        (*dim, *pending, v.notes)
+    }
+
+    fn choose(m: &mut super::super::leave::tests::Scratch, key: &str, text: &str) {
+        let o = m.at(key);
+        let to = m.s.opts[o].def.choices.iter().position(|c| c.text == text).expect(text);
+        menu::change(&mut m.s, o, Some(to));
+    }
+
+    /// Max Ray Tracing where it can run: it is taken at the next start and says so.
+    #[test]
+    fn max_ray_tracing_waits_for_the_next_start() {
+        MAX_RT_TRIAL.set((Some(None), false));
+        let mut m = super::super::leave::tests::Scratch::new("max-rt");
+        let o = at_row(&mut m, "beer_rr");
+        assert_eq!((picked(&m).0, picked(&m).1), (false, false));
+        // This run was started with it turned off.
+        let opt = &mut m.s.opts[o];
+        (opt.wanted, opt.saved, opt.running) = (Some(0), Some(0), Some(0));
+        m.press(CONFIRM);
+        assert_eq!(m.s.opts[o].wanted.map(|i| m.s.opts[o].def.choices[i].text), Some("on"));
+        let (dim, pending, notes) = picked(&m);
+        let off = wool_core::i18n::format("menu.status.this_run", &[&m.s.opts[o].display_text(Some(0))]);
+        assert!(!dim && pending && notes.iter().any(|n| n.contains(&off)), "{notes:?}");
+        assert_eq!(view(&m.s).foot_note.as_deref(), Some(t("look.pending_restart")));
+        // Another upscaler chosen beside it: the row says what it needs.
+        choose(&mut m, "upscaler", "fsr");
+        let (dim, _, notes) = picked(&m);
+        assert!(dim && notes.iter().any(|n| n == t("look.max_rt.not_dlss")));
+        choose(&mut m, "upscaler", "dlss");
+        m.press(RESET);
+        // (Its default is on or off by the console: it waits where that is not what runs.)
+        let on = m.s.opts[o].stands(None) == Some(true);
+        assert_eq!((m.s.opts[o].wanted, picked(&m).0, picked(&m).1), (None, false, on));
+    }
+
+    /// Where the PC lacks something the row is dimmed, says what, and does not turn on; what a
+    /// file has can be turned off.
+    #[test]
+    fn max_ray_tracing_is_not_turned_on_where_it_cannot_run() {
+        for lack in [Lack::Card, Lack::Memory, Lack::File] {
+            MAX_RT_TRIAL.set((Some(Some(lack)), false));
+            let mut m = super::super::leave::tests::Scratch::new("max-rt-lacks");
+            let o = at_row(&mut m, "beer_rr");
+            let (dim, _, notes) = picked(&m);
+            assert!(dim && notes.iter().any(|n| n == t(lack.key())), "{lack:?}: {notes:?}");
+            for key in [LEFT, RIGHT, RIGHT, CONFIRM] {
+                m.press(key);
+                assert_ne!(m.s.opts[o].wanted, Some(1), "{lack:?}");
+            }
+            assert_eq!(m.s.menu.note.as_deref(), Some(t(lack.key())));
+            choose(&mut m, "beer_rr", "on");
+            m.press(CONFIRM);
+            assert_eq!(m.s.opts[o].stands(m.s.opts[o].wanted), Some(false));
+            assert!(!picked(&m).1, "off as in this run");
+        }
+    }
+
+    /// While the title runs with it nothing in the menu takes DLSS away: another upscaler waits
+    /// for the next start, by its row, by the resets and by a file alike.
+    #[test]
+    fn nothing_takes_dlss_away_while_max_ray_tracing_runs() {
+        MAX_RT_TRIAL.set((Some(None), true));
+        let mut m = super::super::leave::tests::Scratch::new("max-rt-runs");
+        choose(&mut m, "beer_rr", "on");
+        let o = at_row(&mut m, "upscaler");
+        assert!(matches!(m.s.opts[o].when(true), When::Start(why) if why.contains("Max Ray Tracing")));
+        choose(&mut m, "upscaler", "fsr");
+        let opt = &m.s.opts[o];
+        assert!(opt.running.is_none() && opt.queued.is_none() && !opt.waits(), "the run keeps DLSS, the file has the change");
+        let (_, pending, notes) = picked(&m);
+        assert!(pending && notes.iter().any(|n| n.contains(t("setting.start_reason.max_rt"))), "{notes:?}");
+        // The menu closes without asking for a reset of the renderer.
+        assert!(!super::super::leave::waiting(&m.s));
+        // Its size is still changed in play.
+        let mode = m.at("upscaler_mode");
+        assert_eq!(m.s.opts[mode].when(true), When::Reset);
+        for (key, why) in [("dlss_preset", "look.unused.max_rt_model"), ("reflection_quality", "look.unused.max_rt_level")] {
+            at_row(&mut m, key);
+            let (dim, _, notes) = picked(&m);
+            assert!(dim && notes.iter().any(|n| n == t(why)), "{key}");
+        }
+        // Turned off, it runs until the next start.
+        let own = at_row(&mut m, "beer_rr");
+        m.s.opts[own].running = Some(1);
+        m.press(CONFIRM);
+        assert_eq!((m.s.opts[own].wanted, m.s.opts[own].running, picked(&m).1), (Some(0), Some(1), true));
+    }
+
+    /// Neural rendering: off by default, in a section that says it is a trial, right above ray
+    /// tracing. Where the PC lacks something the row is
+    /// dimmed, says what, and does not turn on; what a file has can be turned off.
+    #[test]
+    fn neural_rendering_is_not_turned_on_where_it_cannot_run() {
+        use wool_gpu::dlss::nr::Lack as Neural;
+        let (_, sections) = LAYOUT.iter().find(|(tab, _)| *tab == "look.tab.upscaling").unwrap();
+        let titles: Vec<&str> = sections.iter().map(|(title, _)| *title).collect();
+        assert_eq!(titles[..3], ["look.section.upscaler", "look.section.neural", "look.section.ray_tracing"]);
+        for lack in [Neural::Card, Neural::File] {
+            NEURAL_TRIAL.set(Some(Some(lack)));
+            let mut m = super::super::leave::tests::Scratch::new("neural-lacks");
+            let o = at_row(&mut m, "neural_rendering");
+            assert_eq!((m.s.opts[o].written(), m.s.opts[o].stands(None)), (None, Some(false)));
+            let (dim, _, notes) = picked(&m);
+            assert!(dim && notes.iter().any(|n| n == t(lack.key())), "{lack:?}: {notes:?}");
+            m.press(CONFIRM);
+            assert_ne!(m.s.opts[o].stands(m.s.opts[o].wanted), Some(true), "{lack:?}");
+            assert_eq!(m.s.menu.note.as_deref(), Some(t(lack.key())));
+            choose(&mut m, "neural_rendering", "on");
+            m.press(CONFIRM);
+            assert_eq!(m.s.opts[o].stands(m.s.opts[o].wanted), Some(false));
+        }
+        // Where it can: it turns on, its size with it, and it says that it needs an upscaler.
+        NEURAL_TRIAL.set(Some(None));
+        let mut m = super::super::leave::tests::Scratch::new("neural");
+        at_row(&mut m, "neural_rendering_scale");
+        let (dim, _, notes) = picked(&m);
+        assert!(dim && notes.iter().any(|n| n == t("look.neural.off")), "{notes:?}");
+        let o = at_row(&mut m, "neural_rendering");
+        assert!(!picked(&m).0);
+        m.press(CONFIRM);
+        assert_eq!(m.s.opts[o].stands(m.s.opts[o].wanted), Some(true));
+        at_row(&mut m, "neural_rendering_scale");
+        assert!(!picked(&m).0);
+        choose(&mut m, "upscaler", "off");
+        let (dim, _, notes) = picked(&m);
+        assert!(dim && notes.iter().filter(|n| n.contains(t("look.neural.no_upscaler"))).count() == 1, "{notes:?}");
+        choose(&mut m, "neural_rendering", "off");
+    }
+
+    /// The kind of sharpening is DLSS's: with another upscaler, or none of it, the row is dimmed
+    /// and says why. Left alone it is RCAS, at the strength of before.
+    #[test]
+    fn the_kind_of_sharpening_is_dlsss_alone() {
+        let mut m = super::super::leave::tests::Scratch::new("sharpening-kind");
+        let o = at_row(&mut m, "upscaler_sharpener");
+        assert_eq!((m.s.opts[o].written(), m.s.opts[o].display_text(Some(1)).as_str()), (None, "CAS"));
+        assert!(m.s.opts[o].display_text(None).contains("RCAS"));
+        assert_eq!(wool_gpu::sharpen::DEFAULT, 0.2);
+        assert!(!picked(&m).0);
+        for (key, off, on, why) in [
+            ("upscaler", "fsr", "dlss", "look.unused.dlss_preset"),
+            ("upscaler_sharpening", "off", "0.4", "look.unused.sharpening_off"),
+        ] {
+            choose(&mut m, key, off);
+            let (dim, _, notes) = picked(&m);
+            assert!(dim && notes.iter().any(|n| n == t(why)), "{key}: {notes:?}");
+            choose(&mut m, key, on);
+            assert!(!picked(&m).0, "{key}");
+        }
+    }
+
+    /// The reset of the tab with the text size takes it too.
+    #[test]
+    fn a_tabs_reset_takes_the_text_size_too() {
+        let mut m = super::super::leave::tests::Scratch::new("tab-reset-own");
+        let tabs = tabs(&m.s);
+        m.s.menu.look.tab = tabs.iter().position(|t| rows(t).contains(&Item::Text)).expect("its row");
+        m.s.menu.look.row = vec![0; tabs.len()];
+        menu::set_value(&mut m.s, "text", Some("large"));
+        assert_eq!(text_name(&m.s), "large");
+        m.press(RESET_ALL);
+        m.press(CONFIRM);
+        assert_eq!(text_name(&m.s), "small");
+    }
+
+    /// A start option changed in play says that it waits, and what this run has;
+    /// put back, it waits for nothing.
+    #[test]
+    fn a_start_option_changed_in_play_says_it_waits() {
+        let mut m = super::super::leave::tests::Scratch::new("start-waits");
+        let i = super::super::extra::start("no_tearing").unwrap();
+        let tabs = tabs(&m.s);
+        let (tab, row) = tabs.iter().enumerate().find_map(|(t, x)| rows(x).iter().position(|r| *r == Item::Start(i)).map(|r| (t, r))).unwrap();
+        m.s.menu.look.tab = tab;
+        m.s.menu.look.row = vec![0; tabs.len()];
+        m.s.menu.look.row[tab] = row;
+        let said = |m: &super::super::leave::tests::Scratch| {
+            let v = view(&m.s);
+            let Line::Row { pending, .. } = &v.lines[v.picked] else { panic!("a row") };
+            let off = wool_core::i18n::format("menu.status.this_run", &[&t("menu.choice.off")]);
+            (*pending, v.notes.contains(&off), v.foot_note.is_some())
+        };
+        assert_eq!(said(&m), (false, false, false));
+        m.press(CONFIRM);
+        assert_eq!(said(&m), (true, true, true));
+        m.press(CONFIRM);
+        assert_eq!(said(&m), (false, false, false));
+        // What is taken at once never waits.
+        let shown = super::super::extra::start("perf_overlay").unwrap();
+        super::super::extra::set(&mut m.s, shown, 1);
+        assert_eq!(super::super::extra::waits(&m.s, shown), None);
+        super::super::extra::set(&mut m.s, shown, 0);
+    }
+
+    /// Reset of a tab takes back all of its rows the menu sets, the ones for the
+    /// next start too, and none of another tab's; every tab's leaves those.
+    #[test]
+    fn a_tabs_reset_takes_its_start_options_too() {
+        let mut m = super::super::leave::tests::Scratch::new("tab-reset");
+        let start = |key: &str| super::super::extra::start(key).unwrap();
+        let (here, there) = (start("no_tearing"), start("skip_intro"));
+        let tabs = tabs(&m.s);
+        let of = |i: usize| tabs.iter().position(|t| rows(t).contains(&Item::Start(i))).unwrap();
+        assert_ne!(of(here), of(there), "in tabs of their own");
+        m.s.menu.look.tab = of(here);
+        m.s.menu.look.row = vec![0; tabs.len()];
+        let kept = |m: &super::super::leave::tests::Scratch| [here, there].map(|i| super::super::extra::current(&m.s, i));
+        for i in [here, there] {
+            super::super::extra::set(&mut m.s, i, 1);
+        }
+        assert_eq!(kept(&m), [1, 1]);
+        // Every tab's: the title's settings alone.
+        m.s.menu.look.ask_reset = true;
+        m.s.menu.look.reset_everything = true;
+        m.press(CONFIRM);
+        assert_eq!(kept(&m), [1, 1]);
+        m.press(RESET_ALL);
+        assert!(m.s.menu.look.ask_reset);
+        m.press(CONFIRM);
+        assert_eq!(kept(&m), [0, 1]);
     }
 
     #[test]
@@ -2289,6 +3152,55 @@ mod tests {
         // Nothing of the game shows through.
         let (_, _, px) = paint(&sample(false), 1280, 720).unwrap();
         assert!(px.iter().all(|p| p[3] == 255));
+    }
+
+    /// The question whether to start again names what waits: a few in lines, more in one, and
+    /// the rest by their number.
+    #[test]
+    fn the_options_that_wait_are_named() {
+        let names = |n: usize| (1..=n).map(|i| format!("Option {i}")).collect::<Vec<_>>();
+        for (n, middle) in [
+            (1, "Option 1".to_owned()),
+            (4, "Option 1\nOption 2\nOption 3\nOption 4".to_owned()),
+            (5, names(5).join(", ")),
+            (8, names(8).join(", ")),
+            (11, wool_core::i18n::format("look.restart.more", &[&names(8).join(", "), &"3"])),
+        ] {
+            let text = restart_text(&names(n), false);
+            assert_eq!(text, format!("{}\n\n{middle}\n\n{}", t("look.restart.text"), t("look.restart.progress")), "{n}");
+        }
+    }
+
+    /// However long it is, its answers are under its text and over the foot.
+    #[test]
+    fn a_long_question_begins_higher_up() {
+        assert_eq!(card_top(1, 9), CARD_TOP);
+        for (title, rows) in [(1, 10), (2, 9), (2, 11), (2, 14)] {
+            let top = card_top(title, rows);
+            let answers = top + (title - 1) as f32 * 86.0 + 98.0 + rows as f32 * 39.0 + ANSWERS_AFTER;
+            assert!(top < CARD_TOP && top > 100.0 && (answers - ANSWERS_LOWEST).abs() < 0.01, "{title} {rows}: {top}");
+        }
+    }
+
+    /// The cursor of that question is on no when it comes, and is seen to move.
+    #[test]
+    fn the_cursor_stands_on_no() {
+        super::super::restart::tests::launcher(true);
+        let mut m = super::super::leave::tests::Scratch::new("cursor");
+        m.change("resolution", Some(1));
+        m.press(BACK);
+        let v = view(&m.s);
+        let card = v.card.as_ref().expect("the page");
+        assert_eq!(card.cursor, Some(false));
+        assert!(card.text.contains(menu::setting_label(m.s.opts[m.at("resolution")].def)));
+        let no = paint(&v, 1280, 720).expect("painted");
+        m.press(LEFT);
+        let v = view(&m.s);
+        assert_eq!(v.card.as_ref().and_then(|c| c.cursor), Some(true));
+        assert!(paint(&v, 1280, 720).expect("painted") != no);
+        m.press(CONFIRM);
+        let card = view(&m.s).card.expect("the page");
+        assert!(card.answers.is_none() && card.cursor.is_none());
     }
 
     /// The look with the display tab's rows as a player sees them, in
@@ -2337,12 +3249,12 @@ mod tests {
         v.picked = 8;
         v.help_title = "EXPOSURE (EV)".into();
         v.help_text = "Live brightness offset in EV for the finished picture (-2.0 to +2.0 EV). Works immediately without restarting.".into();
-        v.options = Vec::new();
         v.notes = vec!["Takes effect at once.".into()];
         v.foot_note = Some("Some changes apply when the game restarts.".into());
         v.text = 1.12;
-        v.words.buttons = [('Y', "RESET ALL"), ('X', "RESET TO DEFAULT"), ('T', "SWITCH TAB"), ('A', "SELECT"), ('B', "BACK")]
-            .map(|(k, w)| (w.to_owned(), k));
+        v.words.buttons = [('Y', "RESET ALL"), ('X', "RESET TO DEFAULT"), ('T', "SWITCH TAB"), (ARROWS, "CHANGE"), ('B', "BACK")]
+            .map(|(k, w)| (w.to_owned(), k))
+            .to_vec();
         // 16:9 at three sizes and an ultrawide one, beside the file named.
         for (w0, h0) in [(1920, 1080), (2560, 1440), (3840, 2160), (3440, 1440)] {
             let (w, h, px) = paint(&v, w0, h0).unwrap();
@@ -2358,7 +3270,7 @@ mod tests {
         }
     }
 
-    /// A picture of the look in `WOOL_MENU_SHOT` (a .ppm file), to compare with Darner's.
+    /// A picture of the look in `WOOL_MENU_SHOT` (a .ppm file), to compare with TrustNo1's.
     #[test]
     #[ignore = "writes a picture; run with WOOL_MENU_SHOT"]
     fn look_picture() {
@@ -2369,5 +3281,130 @@ mod tests {
             ppm.extend_from_slice(&p[..3]);
         }
         std::fs::write(path, ppm).unwrap();
+    }
+
+    /// The menu and the pages shown as it is left, from the menu's own state, as .ppm files in
+    /// the folder `WOOL_MENU_PAGES`: the first tab, a row that waits, the question and the page
+    /// of the changes being applied, the question in every language.
+    #[test]
+    #[ignore = "writes pictures; run alone with WOOL_MENU_PAGES"]
+    fn pages_pictures() {
+        let Some(dir) = std::env::var_os("WOOL_MENU_PAGES").map(std::path::PathBuf::from) else { return };
+        let write = |s: &State, name: &str| {
+            let (w, h, px) = paint(&view(s), 1920, 1080).expect("painted");
+            let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
+            for p in px {
+                ppm.extend_from_slice(&p[..3]);
+            }
+            std::fs::write(dir.join(format!("{name}.ppm")), ppm).unwrap();
+        };
+        wool_core::i18n::set_language(Some("en"));
+        let mut m = super::super::leave::tests::Scratch::new("pages");
+        m.press(RIGHT);
+        m.press(LEFT);
+        m.s.menu.look.pad = true;
+        write(&m.s, "menu-general");
+        // Every tab, at its first row and at its last.
+        for i in 0..tabs(&m.s).len() {
+            let last = rows(&tabs(&m.s)[i]).len().saturating_sub(1);
+            m.s.menu.look.tab = i;
+            for (at, end) in [(0, "top"), (last, "end")] {
+                m.s.menu.look.row = vec![0; tabs(&m.s).len()];
+                m.s.menu.look.row[i] = at;
+                write(&m.s, &format!("tab-{:02}-{end}", i + 1));
+            }
+        }
+        m.s.menu.look.tab = 0;
+        let go = |m: &mut super::super::leave::tests::Scratch, key: &str| {
+            let o = m.at(key);
+            let tabs = tabs(&m.s);
+            m.s.menu.look.row = vec![0; tabs.len()];
+            for (i, t) in tabs.iter().enumerate() {
+                if let Some(r) = rows(t).iter().position(|r| *r == Item::Opt(o)) {
+                    m.s.menu.look.tab = i;
+                    m.s.menu.look.row[i] = r;
+                }
+            }
+        };
+        go(&mut m, "dlss_preset");
+        write(&m.s, "menu-at-once");
+        go(&mut m, "upscaler_mode");
+        m.press(RIGHT);
+        write(&m.s, "menu-waits");
+        go(&mut m, "resolution");
+        m.press(RIGHT);
+        write(&m.s, "menu-next-start");
+        // Max Ray Tracing: turned on and waiting, in every language, and on a card without it.
+        MAX_RT_TRIAL.set((Some(None), false));
+        go(&mut m, "beer_rr");
+        choose(&mut m, "beer_rr", "off");
+        for lang in ["en", "de", "es", "fr", "pl", "pt-BR", "ru", "tr", "zh-CN", "zh-TW"] {
+            wool_core::i18n::set_language(Some(lang));
+            write(&m.s, &format!("max-rt-{lang}"));
+        }
+        wool_core::i18n::set_language(Some("en"));
+        MAX_RT_TRIAL.set((Some(Some(Lack::Memory)), false));
+        write(&m.s, "max-rt-lacks");
+        MAX_RT_TRIAL.set((Some(None), true));
+        choose(&mut m, "upscaler", "fsr");
+        go(&mut m, "upscaler");
+        write(&m.s, "max-rt-upscaler");
+        choose(&mut m, "upscaler", "dlss");
+        MAX_RT_TRIAL.set((Some(None), false));
+        m.press(BACK);
+        for lang in ["en", "de", "es", "fr", "pl", "pt-BR", "ru", "tr", "zh-CN", "zh-TW"] {
+            wool_core::i18n::set_language(Some(lang));
+            write(&m.s, &format!("save-{lang}"));
+        }
+        wool_core::i18n::set_language(Some("en"));
+        m.s.menu.look.pad = false;
+        write(&m.s, "save-en-keyboard");
+        m.press(CONFIRM);
+        write(&m.s, "applying");
+        // Start the game again? In every language, with one option, a few and many; then the
+        // page while it ends.
+        super::super::restart::tests::launcher(true);
+        let mut m = super::super::leave::tests::Scratch::new("pages-restart");
+        m.s.menu.look.pad = true;
+        m.change("resolution", Some(3));
+        m.press(BACK);
+        write(&m.s, "restart-one");
+        m.press(BACK);
+        m.press(super::super::menu::TOGGLE);
+        m.change("beer_rr", Some(0));
+        m.change("hdr", Some(1));
+        let skip = super::super::extra::start("skip_intro").expect("an option");
+        super::super::extra::set(&mut m.s, skip, 1);
+        m.press(BACK);
+        for lang in ["en", "de", "es", "fr", "pl", "pt-BR", "ru", "tr", "zh-CN", "zh-TW"] {
+            wool_core::i18n::set_language(Some(lang));
+            write(&m.s, &format!("restart-{lang}"));
+        }
+        menu::set_value(&mut m.s, "text", Some("xlarge"));
+        for lang in ["fr", "ru"] {
+            wool_core::i18n::set_language(Some(lang));
+            write(&m.s, &format!("restart-{lang}-large"));
+        }
+        menu::set_value(&mut m.s, "text", None);
+        wool_core::i18n::set_language(Some("en"));
+        m.press(LEFT);
+        m.s.menu.look.pad = false;
+        write(&m.s, "restart-on-yes");
+        m.press(BACK);
+        m.press(super::super::menu::TOGGLE);
+        for (i, o) in super::super::extra::STARTS.iter().enumerate() {
+            if super::super::share::start_needs_restart(o.key) && o.key != "graphics_preset" && o.store == super::super::extra::Store::Menu {
+                super::super::extra::set(&mut m.s, i, 1);
+            }
+        }
+        m.press(BACK);
+        for lang in ["en", "de", "ru"] {
+            wool_core::i18n::set_language(Some(lang));
+            write(&m.s, &format!("restart-many-{lang}"));
+        }
+        wool_core::i18n::set_language(Some("en"));
+        m.press(LEFT);
+        m.press(CONFIRM);
+        write(&m.s, "restarting");
     }
 }

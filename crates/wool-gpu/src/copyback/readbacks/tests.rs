@@ -172,9 +172,10 @@ fn run_writes(
         })
         .collect();
     let runs: Vec<_> = lists.iter().collect();
-    let behind = copyback::behind(host, &runs, number, &mut Vec::new()).expect("readback commands");
+    let mut tail = None;
+    copyback::behind(host, &runs, number, &mut Vec::new(), &mut tail, None);
     let mut commands: Vec<_> = lists.iter().map(|l| Some(l.list.cast().unwrap())).collect();
-    commands.push(Some(behind));
+    tail.expect("readback commands").close(number, &mut commands);
     gpu_finished(host, queue, &commands);
     after_gpu();
     lists.last().unwrap().land_readbacks_for_test();
@@ -243,13 +244,12 @@ fn compare_full_object(
     locked(rb, true);
     let list = host.new_list().unwrap();
     list.close();
-    let behind = copyback::behind(host, &[&list], number, &mut Vec::new())
-        .expect("full-object diagnostic compare");
-    gpu_finished(
-        host,
-        queue,
-        &[Some(list.list.cast().unwrap()), Some(behind)],
-    );
+    let mut tail = None;
+    copyback::behind(host, &[&list], number, &mut Vec::new(), &mut tail, None);
+    let mut commands = vec![Some(list.list.cast().unwrap())];
+    tail.expect("full-object diagnostic compare")
+        .close(number, &mut commands);
+    gpu_finished(host, queue, &commands);
     list.land_readbacks_for_test();
     // SAFETY: as above, now after delivery, through the same guest pointer.
     assert_eq!(unsafe { std::slice::from_raw_parts(ptr, SIZE) }, before);
@@ -319,7 +319,7 @@ fn readback_write_ranges_on_hardware() {
         let before = counts();
         let number = 2 * i as u64 + 1;
         run_writes(host, &queue, &shadow, writes, number, || {
-            assert_eq!(rb.in_air.lock().unwrap().len(), 1);
+            assert_eq!(rb.in_air.load(Relaxed), 1);
             guest.fill(cpu_range, 0x7e)
         });
         check(
@@ -330,7 +330,7 @@ fn readback_write_ranges_on_hardware() {
             [bytes, bytes, 1, 1, 1, 0],
             &mut errors,
         );
-        assert!(rb.in_air.lock().unwrap().is_empty());
+        assert_eq!(rb.in_air.load(Relaxed), 0);
         assert_eq!(rb.sent.load(Relaxed), 1);
         assert_eq!(rb.seq.load(Relaxed), seq + 2);
         // SAFETY: delivery has ended and ptr still owns SIZE guest bytes.
@@ -359,7 +359,7 @@ fn readback_write_ranges_on_hardware() {
     let seq = old_rb.seq.load(Relaxed);
     let mut new = None;
     run_writes(host, &queue, &old, same_list, 7, || {
-        assert_eq!(old_rb.in_air.lock().unwrap().len(), 1);
+        assert_eq!(old_rb.in_air.load(Relaxed), 1);
         guest.release();
         guest.fill(0..SIZE, 0xa5);
         new = Some(guest.create());
@@ -370,7 +370,7 @@ fn readback_write_ranges_on_hardware() {
     assert!(!Arc::ptr_eq(new_rb, old_rb));
     assert_eq!(new_rb.sent.load(Relaxed), 0);
     assert_eq!(new_rb.landed_sent.load(Relaxed), 0);
-    assert!(old_rb.in_air.lock().unwrap().is_empty());
+    assert_eq!(old_rb.in_air.load(Relaxed), 0);
     assert_eq!(old_rb.sent.load(Relaxed), 1);
     assert_eq!(old_rb.landed_sent.load(Relaxed), 0);
     assert_eq!(old_rb.seq.load(Relaxed), seq);

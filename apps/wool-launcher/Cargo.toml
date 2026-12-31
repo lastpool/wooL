@@ -15,8 +15,8 @@ zlib-rs.workspace = true
 # The F1 menu's options and their texts, for the Game Settings page.
 wool-core.workspace = true
 wool-game.workspace = true
-# The release page's artwork is sealed (`src/art.rs`): only with `release-ui`.
-ring = { version = "0.17.14", optional = true }
+# The mods folder, for the Mods page.
+wool-modman.workspace = true
 tao = "0.37.3"
 wry = "0.57.4"
 windows = { workspace = true, features = [
@@ -24,6 +24,7 @@ windows = { workspace = true, features = [
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Dxgi",
     "Win32_Networking_WinHttp",
+    "Win32_Security",
     "Win32_System_Com",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_LibraryLoader",
@@ -44,7 +45,7 @@ update-test = []
 # build from source shows (`ui/index.html`). Both talk to the same backend.
 # Its artwork is not in the source: it ships sealed beside the launcher
 # (`bin\ui-art.pak`), and without it the page from source shows.
-release-ui = ["dep:ring"]
+release-ui = ["wool-core/sealed"]
 
 [lints]
 workspace = true

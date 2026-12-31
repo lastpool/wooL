@@ -14,14 +14,17 @@ wool-loader.workspace = true
 wool-pe.workspace = true
 wool-formats.workspace = true
 wool-game.workspace = true
+wool-deflate.workspace = true
+wool-opus.workspace = true
 opus-pure.workspace = true
 zlib-rs.workspace = true
 blake3.workspace = true
 tracing.workspace = true
 wool-tracy.workspace = true
-# File dialog (`settings/share.rs`) and DualSense audio/haptics (`gameinput/haptics.rs`).
+# File dialog (`settings/share.rs`), the player's pictures (`settings/picture_files.rs`) and DualSense audio haptics (`gameinput/haptics.rs`, from upstream).
 windows = { workspace = true, features = [
     "Win32_Foundation",
+    "Win32_Graphics_Imaging",
     "Win32_Media_Audio",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
@@ -45,6 +48,7 @@ windows-sys = { workspace = true, features = [
     "Win32_System_Ioctl",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
+    "Win32_System_Performance",
     "Win32_System_Power",
     "Win32_System_ProcessStatus",
     "Win32_System_Registry",
@@ -61,8 +65,8 @@ windows-sys = { workspace = true, features = [
 diagnostics = ["wool-gpu/diagnostics", "wool-loader/diagnostics"]
 # NVIDIA's Aftermath (`wool-gpu` `aftermath.rs`).
 aftermath = ["wool-gpu/aftermath"]
-# The tracer (`wool-gpu` `blackbox.rs`): F9 and the GPU failure's report.
-blackbox = ["wool-gpu/blackbox"]
+# The add-ons page's pictures out of a sealed pack too (`settings/picture_pack.rs`).
+sealed-pictures = ["wool-core/sealed"]
 
 [lints]
 workspace = true

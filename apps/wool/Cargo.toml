@@ -7,6 +7,10 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[[bin]]
+name = "wool"
+path = "src/main.rs"
+
 [dependencies]
 wool-core.workspace = true
 wool-pe.workspace = true
@@ -14,33 +18,36 @@ wool-loader.workspace = true
 wool-hle.workspace = true
 wool-shader = { workspace = true, features = ["host"] }
 wool-game.workspace = true
+# Only for the diagnostics build's counting allocator (`main.rs` `HEAP`).
+wool-gpu.workspace = true
+mimalloc.workspace = true
 anyhow.workspace = true
 blake3.workspace = true
-iced-x86.workspace = true
 memchr.workspace = true
 clap.workspace = true
 walkdir.workspace = true
 wool-tracy.workspace = true
+wool-modman.workspace = true
+wool-ultrawide.workspace = true
+# `mods.rs` and `host_name.rs`: loading a proxy DLL at a known point.
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+] }
+wool-recomp.workspace = true
 tracing.workspace = true
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_LibraryLoader", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Shell"] }
-mimalloc.workspace = true
-
-[dev-dependencies]
-# Test fixtures: the title's packed shader records (raw deflate).
-zlib-rs.workspace = true
 
 [features]
-# The tracer is in the default build; `--no-default-features` leaves it out
-# (the build given to others).
-default = ["blackbox"]
-# The tracer (`wool-gpu` `blackbox.rs`): the start lines, a report folder for
-# a crash, a hang, a GPU failure or F9, the tighter stall watcher, the light
-# hitch line by default, F9 and the present-ordering count.
-blackbox = ["wool-hle/blackbox", "wool-loader/blackbox"]
+replay = ["wool-gpu/replay"]
 # Debug-level logs and the debugging switches (frame capture, stack dumps,
 # the host debug layer, scripted keys). Off in a plain release build.
 diagnostics = [
     "wool-core/diagnostics",
+    "wool-gpu/diagnostics",
     "wool-hle/diagnostics",
     "wool-loader/diagnostics",
     "wool-shader/diagnostics",
@@ -49,9 +56,19 @@ diagnostics = [
 # thread names for `tracy-profiler` or `tracy-capture` to read. Off in the
 # release and diag builds.
 tracy = ["wool-tracy/tracy"]
+# The same zones without a profiler: the slow ones as lines in the file
+# `WOOL_SLOW_ZONES` names. Off in the release and diag builds.
+slow-zones = ["wool-tracy/slow"]
 # NVIDIA's Aftermath on Windows (`wool-gpu` `aftermath.rs`, `WOOL_AFTERMATH`): built only
 # when asked for (`--features aftermath`).
 aftermath = ["wool-hle/aftermath"]
+# The add-ons page's pictures are read from `bin\store-art.pak` too, sealed with
+# the key the build is given (`WOOL_UI_ART_KEY`). Off: no such pack is in the
+# source or handed out.
+sealed-pictures = ["wool-hle/sealed-pictures"]
+# VODKA v0.7.7 1e913fe (GPL-3.0-or-later). Training only, link with
+# -Cprofile-generate. Leave off for -Cprofile-use and normal builds.
+pgo-flush = []
 
 [lints]
 workspace = true

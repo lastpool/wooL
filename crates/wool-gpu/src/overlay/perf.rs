@@ -103,6 +103,9 @@ fn poll_key() {
     if ours {
         // SAFETY: as above.
         key(unsafe { GetAsyncKeyState(0x71) } as u16 & 0x8000 != 0);
+        // F9, for the same moments (`crate::reports`).
+        // SAFETY: as above.
+        crate::reports::key(unsafe { GetAsyncKeyState(0x78) } as u16 & 0x8000 != 0);
     }
 }
 
@@ -154,20 +157,14 @@ fn session(t: u32) -> u32 {
 }
 
 /// Frame generation now: frames shown for each of the title's (0: off), its name, whether it is
-/// AMD's (one added to each), and whether Streamline presents the generated frames (our presents
-/// then count only the title's).
+/// AMD's (one added to each), and whether the presents counted here ([`presented`]) are the
+/// title's alone (Intel's swap chain shows the generated ones by itself).
 pub(super) fn generation() -> (u32, &'static str, bool, bool) {
-    if crate::slfg::live() {
-        let n = crate::slfg::shown_per_frame();
-        return if n > 1 { (n, "DLSS", false, true) } else { (0, "", false, true) };
+    if let Some((_, shown)) = crate::xefg::status() {
+        return if shown > 1 { (shown, "XeSS", false, true) } else { (0, "", false, true) };
     }
     match crate::dlssfg::running() {
-        Some(g) => (
-            crate::dlssfg::generated_each() + 1,
-            g.name(),
-            matches!(g, crate::dlssfg::Generator::Fsr | crate::dlssfg::Generator::Ditto),
-            false,
-        ),
+        Some(g) => (crate::dlssfg::generated_each() + 1, g.name(), matches!(g, crate::dlssfg::Generator::Fsr), false),
         None => (0, "", false, false),
     }
 }
@@ -181,16 +178,27 @@ pub(crate) fn presented() {
     PRESENTS.fetch_add(1, Ordering::Relaxed);
 }
 
+/// Frames shown by a present beyond the one it was given: those Streamline's
+/// frame generation adds to it.
+pub(crate) fn presented_more(n: u64) {
+    PRESENTS.fetch_add(n, Ordering::Relaxed);
+}
+
 /// The frame line's figures of its last second, as f32 bits (NaN before
 /// the first): the card's busy share in percent (NaN too while it is not
 /// known), and the megabytes of title memory a frame copied.
 static BUSY: AtomicU32 = AtomicU32::new(u32::MAX);
 static COPIED: AtomicU32 = AtomicU32::new(u32::MAX);
+/// The draws a frame of that second, whole (0 before the first).
+static DRAWS: AtomicU32 = AtomicU32::new(0);
 
 /// The frame line's figures of the second just counted (`host`'s meter).
-pub(crate) fn second(busy_percent: Option<f64>, copied_mb: f64) {
+/// Starts the advisor's worker the first time.
+pub(crate) fn second(busy_percent: f64, copied_mb: f64, draws: f64) {
+    super::advisor::start();
+    DRAWS.store(draws as u32, Ordering::Relaxed);
     BUSY.store(
-        (busy_percent.unwrap_or(f64::NAN) as f32).to_bits(),
+        (busy_percent as f32).to_bits(),
         Ordering::Relaxed,
     );
     COPIED.store((copied_mb as f32).to_bits(), Ordering::Relaxed);
@@ -200,6 +208,12 @@ pub(crate) fn second(busy_percent: Option<f64>, copied_mb: f64) {
 pub(crate) fn busy() -> Option<f32> {
     let busy = f32::from_bits(BUSY.load(Ordering::Relaxed));
     (!busy.is_nan()).then_some(busy)
+}
+
+/// The draws a frame of the last second counted: thousands in the world,
+/// under a hundred in a menu or on a loading screen.
+pub fn draws() -> u32 {
+    DRAWS.load(Ordering::Relaxed)
 }
 
 pub(crate) use sampler::frame;
@@ -284,7 +298,10 @@ mod sampler {
     /// One of the title's frames reached the host's present (on either
     /// path).
     pub(crate) fn frame() {
+        super::super::advisor::frame();
+        crate::reports::picture();
         super::poll_key();
+        crate::fgstill::frame(PRESENTS.load(Ordering::Relaxed));
         let size = Size::of(toggles());
         if size == Size::Off {
             return;
@@ -352,13 +369,13 @@ mod sampler {
         Some(ticks(&t[2]) + ticks(&t[3]))
     }
 
-    /// The rate the frame-rate ring is full at: the title's cap from the start
-    /// (`WOOL_FRAME_RATE`), else 60.
+    /// The rate the frame-rate ring is full at: the cap in force now, 60
+    /// before there is one.
     fn cap() -> f32 {
-        static CAP: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
-        *CAP.get_or_init(|| {
-            std::env::var("WOOL_FRAME_RATE").ok().and_then(|v| v.trim().parse::<f32>().ok()).filter(|&v| v >= 10.0).unwrap_or(60.0)
-        })
+        match crate::frame::cap() {
+            0 => 60.0,
+            fps => fps as f32,
+        }
     }
 
     impl Sampler {
@@ -373,9 +390,9 @@ mod sampler {
                 }
                 (n, sum) = (n + 1, sum + ms);
             }
-            let (each, _, _, streamline) = super::generation();
-            let shown = if streamline {
-                // (Streamline presents the generated frames itself: the title's rate times them.)
+            let (each, _, _, by_itself) = super::generation();
+            let shown = if by_itself {
+                // (Intel's swap chain shows the generated frames itself: the title's rate times them.)
                 (each > 1 && n > 0).then(|| n as f32 * 1000.0 / sum * each as f32)
             } else {
                 match (self.presents.front(), self.presents.back()) {
@@ -418,6 +435,7 @@ mod sampler {
                 cap: cap(),
                 shown,
                 generation: each,
+                still: crate::fgstill::why(),
                 times: self.times.iter().copied().collect(),
                 lows: super::frame_lows(self.minute.iter().copied()),
                 busy: (!busy.is_nan()).then_some(busy),

@@ -6,13 +6,13 @@ use super::canvas::{Canvas, Face};
 use super::style::{blend, grouped};
 
 /// The launcher's colours, which this card keeps (the performance panels have their own).
-const INK: [u8; 3] = [0xFF, 0xF4, 0xFB];
-const DIM: [u8; 3] = [0xB9, 0xA3, 0xCF];
-const PINK: [u8; 3] = [0xF0, 0x6B, 0xC8];
+pub(super) const INK: [u8; 3] = [0xFF, 0xF4, 0xFB];
+pub(super) const DIM: [u8; 3] = [0xB9, 0xA3, 0xCF];
+pub(super) const PINK: [u8; 3] = [0xF0, 0x6B, 0xC8];
 const VIOLET: [u8; 3] = [0x9B, 0x5C, 0xF6];
 
 /// Rubik, the launcher's face, unless the text needs Windows' Chinese, Japanese or Korean faces.
-fn face_for(text: &str) -> Face {
+pub(super) fn face_for(text: &str) -> Face {
     if text.chars().any(|c| c as u32 >= 0x2E80) { Face::Ui } else { Face::Rubik }
 }
 
@@ -28,12 +28,12 @@ pub(crate) struct Progress {
 }
 
 /// The layout is drawn for a screen this many pixels high and scaled to the screen's own.
-const REF_H: f32 = 1080.0;
+pub(super) const REF_H: f32 = 1080.0;
 /// Room around the panel for its shadow.
-const ROOM: f32 = 28.0;
+pub(super) const ROOM: f32 = 28.0;
 /// The panels' size against the layout's units: about three quarters, so they cover less of
 /// the picture.
-const SIZE: f32 = 0.77;
+pub(super) const SIZE: f32 = 0.77;
 
 /// The launcher's card glass, top to bottom: a violet dark, then near black
 /// (`rgb(26 10 34/.62), rgb(8 4 14/.76) 50%, rgb(3 1 6/.92)`).
@@ -90,7 +90,7 @@ fn glass(fy: f32) -> ([u8; 3], f32) {
 }
 
 /// The panel's backdrop: its shadow, the launcher's card glass and its light top edge.
-fn backdrop(c: &mut Canvas, rect: (f32, f32, f32, f32), r: f32, k: f32) {
+pub(super) fn backdrop(c: &mut Canvas, rect: (f32, f32, f32, f32), r: f32, k: f32) {
     c.shadow((rect.0, rect.1 + 10.0 * k, rect.2, rect.3), r, 24.0 * k, [0, 0, 0], 0.40);
     c.rounded(rect, r, |_, fy| glass(fy));
     c.card_edges(rect, r, k / SIZE);

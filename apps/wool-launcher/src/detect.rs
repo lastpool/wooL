@@ -8,7 +8,7 @@ use windows::Win32::UI::Input::{
 };
 
 /// The console `auto` plays as, on every card: the Series S. The Series X
-/// (High) is the player's own choice.
+/// (High) and the PS5 Pro are the player's own choice.
 pub const AUTO_CONSOLE: &str = "series-s";
 
 /// The console a saved choice plays as: `auto` as [`AUTO_CONSOLE`], a
@@ -16,6 +16,18 @@ pub const AUTO_CONSOLE: &str = "series-s";
 pub fn console(choice: &str) -> &str {
     if choice == "auto" { AUTO_CONSOLE } else { choice }
 }
+
+/// The card memory (MB) the PS5 Pro profile is warned about below: a card
+/// sold with 16 GB says a little less than 16,384 (`wool_gpu::console`'s
+/// `PS5_PRO_CARD_MB`).
+const PS5_PRO_CARD_MB: u64 = 15_000;
+
+/// Whether `console` is the PS5 Pro on a card (its memory in bytes, if
+/// known) too small for it.
+pub fn too_small(console: &str, card: Option<u64>) -> bool {
+    console == "ps5-pro" && card.is_some_and(|bytes| bytes >> 20 < PS5_PRO_CARD_MB)
+}
+
 /// Sony's USB vendor id: the DualShock 4 and the DualSense.
 const SONY: u32 = 0x054C;
 
@@ -82,6 +94,18 @@ mod tests {
         assert_eq!(console("auto"), "series-s");
         assert_eq!(console("series-x"), "series-x");
         assert_eq!(console("series-s"), "series-s");
+        assert_eq!(console("ps5-pro"), "ps5-pro");
+    }
+
+    #[test]
+    fn only_the_ps5_pro_is_warned_about_and_only_on_a_small_card() {
+        let mb = |n: u64| Some(n << 20);
+        // A 16 GB card as the system says it, and a 12 GB one.
+        assert!(!too_small("ps5-pro", mb(16_045)));
+        assert!(too_small("ps5-pro", mb(11_994)));
+        assert!(!too_small("series-x", mb(11_994)));
+        assert!(!too_small("series-s", mb(8_000)));
+        assert!(!too_small("ps5-pro", None), "a card not read is not called small");
     }
 
     #[test]

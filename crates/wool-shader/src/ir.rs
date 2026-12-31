@@ -21,7 +21,7 @@ use crate::gfx10::{self, Fields, Flow, Instruction, Operand};
 /// One register dword. Scalar codes as in [`Operand::Scalar`]: 0-105 SGPRs,
 /// 106/107 VCC, 108-123 trap temporaries, 124 M0, 126/127 EXEC. Codes from
 /// [`PARKED`] up are scalars the compiler parked in VGPR lanes (`unspill`):
-/// they name no machine register.
+/// no machine instruction names them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Reg {
     S(u8),
@@ -162,32 +162,7 @@ impl Inst {
 /// Decodes `code` and builds its SSA form; `vgprs` is the program's VGPR
 /// count. Fails on instructions the IR cannot express yet
 /// ([`ShaderError::Unsupported`]).
-///
-/// The IR is the program's alone but for one step: on a host of 32-lane waves
-/// ([`crate::emit::host_uses_wave32`]) a scalar pair parked in lanes that hold other scalars
-/// elsewhere moves as a pair ([`unspill`], [`site_pairs`]; #432, for the tiled shadow programs
-/// there). A host of 64-lane waves gets the IR it had before that, to the byte of its DXIL,
-/// until the step has been measured on such a host. Every translation builds its IR once
-/// (`spill::build`), before any form of the program is tried, so the answer is the host's
-/// (lane pairs, which lower as for 64 lanes, come later). The host's wave is part of every
-/// shader cache key. #432's other IR changes are in the stripped forms
-/// ([`without_early_outs`], [`without_skips`]), which only a 32-lane host makes
-/// (`emit::emit_forms`).
-///
-/// wooL: `WOOL_LANE_WEBS` can leave the pairs out, or all of #432's IR changes
-/// ([`crate::emit::lane_webs`]).
 pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderError> {
-    let pairs = crate::emit::lane_webs() == crate::emit::LaneWebs::On;
-    build_on(code, wave64, vgprs, pairs && crate::emit::host_uses_wave32())
-}
-
-/// [`build`] for a host of 32-lane waves (`host_wave32`) or any other.
-pub(crate) fn build_on(
-    code: &[u8],
-    wave64: bool,
-    vgprs: u16,
-    host_wave32: bool,
-) -> Result<Program, ShaderError> {
     let mut list = gfx10::decode(code)?;
     let lanes = 1 + u8::from(wave64);
     let isa = |offset, reason| ShaderError::Isa { offset, reason };
@@ -210,8 +185,7 @@ pub(crate) fn build_on(
     }
     leaders.sort_unstable();
     leaders.dedup();
-    let webs = host_wave32.then_some(flows.as_slice());
-    let parked = unspill(&mut list, &leaders, webs, wave64, lanes, vgprs);
+    let parked = unspill(&mut list, &leaders, &flows, wave64, lanes, vgprs);
     let block_at = |offset: usize| {
         leaders
             .binary_search(&offset)
@@ -296,7 +270,7 @@ pub(crate) fn build_on(
 /// of those two forms with a constant lane is such a store: lane K of it is a
 /// scalar register by another name. Each (VGPR, lane) gets a register code
 /// the program does not use (the trap temporaries first, then SGPRs it never
-/// names, then codes from [`PARKED`] up, which name no machine register), and
+/// names, then codes from [`PARKED`] up, which no machine word can hold), and
 /// the save and the restore become `s_mov_b32` to and from it. Returns those
 /// moves (index in `list`, destination code, source code) in order, for
 /// `build` to put the codes into the decoded fields. They are then copies for
@@ -311,13 +285,11 @@ pub(crate) fn build_on(
 /// scalars elsewhere (the compiler reuses lanes) has such pairs all the same, one by one: a
 /// save of a pair into two lanes and the restores that read exactly that save, with no write
 /// to the lanes on the way ([`site_pairs`]; ported from our VIctory commit 077f9da, Bruno
-/// Magalhães). Those are looked for only with `flows` (each instruction's way on): [`build`]
-/// gives them on a host of 32-lane waves. Without them every such lane moves one scalar at a
-/// time, as all did before #432.
+/// Magalhães).
 fn unspill(
     list: &mut [gfx10::Instruction],
     leaders: &[usize],
-    flows: Option<&[Flow]>,
+    flows: &[Flow],
     wave64: bool,
     lanes: u8,
     vgprs: u16,
@@ -506,23 +478,18 @@ fn unspill(
         codes.push(((reg, lane), c));
         codes.push(((reg, lane + 1), c + 1));
     }
-    let mut webs = match flows {
-        Some(flows) => {
-            let graph = BlockGraph::new(list, leaders, flows);
-            let candidates: Vec<(u8, u32)> = slots
-                .iter()
-                .copied()
-                .filter(|&(reg, lane)| {
-                    let near =
-                        [lane.wrapping_sub(1), lane, lane + 1].map(|l| pairs.contains(&(reg, l)));
-                    wave64 && !near.contains(&true) && slots.contains(&(reg, lane + 1))
-                })
-                .collect();
-            site_webs(&candidates, &parks, &partner, &graph)
-        }
-        None => Vec::new(),
-    };
+    let graph = BlockGraph::new(list, leaders, flows);
+    let candidates: Vec<(u8, u32)> = slots
+        .iter()
+        .copied()
+        .filter(|&(reg, lane)| {
+            let near = [lane.wrapping_sub(1), lane, lane + 1].map(|l| pairs.contains(&(reg, l)));
+            wave64 && !near.contains(&true) && slots.contains(&(reg, lane + 1))
+        })
+        .collect();
+    let mut webs = site_webs(&candidates, &parks, &partner, &graph);
     // A code of its own for every parked lane that has none yet, from the codes `left` has free.
+    // Adapted from @frizzynero (nerofrizzy/Whiskey v0.1.1).
     let single_codes = |mut left: [bool; 256]| -> Option<Vec<((u8, u32), u8)>> {
         let mut out = Vec::new();
         for &slot in slots.iter().filter(|&&s| !codes.iter().any(|c| c.0 == s)) {
@@ -547,6 +514,7 @@ fn unspill(
             }
             singles
         }
+        None if !crate::paired_shadows() => return Vec::new(),
         None => {
             webs.clear();
             let Some(singles) = single_codes(free) else {
@@ -1069,6 +1037,113 @@ pub(crate) fn without_early_outs(p: &Program) -> Option<Program> {
     strip(p, which)
 }
 
+/// Route both sides of an entry EXECZ around one common group barrier,
+/// then test the unchanged EXEC again. Rebuild SSA for the new edges.
+/// Adapted from LMB (GPL-3.0-or-later), #67 and #88.
+pub(crate) fn reconverge_entry_barrier(program: &Program) -> Option<Program> {
+    let entry = program.blocks.first()?;
+    let Exit::Branch { taken, not_taken } = entry.exit else {
+        return None;
+    };
+    let guard = entry.insts.last()?;
+    if guard.name() != "s_cbranch_execz" || !entry.preds.is_empty() {
+        return None;
+    }
+    if program.blocks[taken]
+        .phis
+        .iter()
+        .any(|phi| phi.reg == Reg::Scc)
+    {
+        return None;
+    }
+    let mut barriers = program.blocks.iter().enumerate().flat_map(|(block, code)| {
+        code.insts
+            .iter()
+            .enumerate()
+            .filter(|(_, inst)| inst.name() == "s_barrier")
+            .map(move |(index, _)| (block, index))
+    });
+    let (site, index) = barriers.next()?;
+    if barriers.next().is_some() || site == 0 || site == taken {
+        return None;
+    }
+    let writes_exec = |inst: &Inst| {
+        inst.writes
+            .iter()
+            .any(|w| matches!(w.0, Reg::S(c) if c == EXEC || c == EXEC + 1))
+    };
+    let mut prefix = vec![not_taken];
+    let mut visited = std::collections::HashSet::new();
+    while let Some(block) = prefix.pop() {
+        if block == taken {
+            return None;
+        }
+        if !visited.insert(block) {
+            continue;
+        }
+        let code = &program.blocks[block];
+        let before_barrier = if block == site {
+            &code.insts[..index]
+        } else {
+            &code.insts[..]
+        };
+        if before_barrier.iter().any(writes_exec) {
+            return None;
+        }
+        if block != site {
+            let successors = code.exit.successors();
+            if successors.is_empty() || successors.iter().any(|&next| next <= block) {
+                return None;
+            }
+            prefix.extend(successors);
+        }
+    }
+    let entered_elsewhere = visited.iter().any(|&block| {
+        program.blocks[block]
+            .preds
+            .iter()
+            .any(|&pred| pred != 0 && (!visited.contains(&pred) || pred == site))
+    });
+    if !visited.contains(&site) || entered_elsewhere {
+        return None;
+    }
+    let mut blocks = program.blocks.clone();
+    let meeting = blocks.len();
+    let tail = blocks[site].insts.split_off(index + 1);
+    let barrier = blocks[site].insts.pop()?;
+    let tail_offset = tail
+        .first()
+        .map_or(barrier.machine.offset + 4, |inst| inst.machine.offset);
+    let old_exit = blocks[site].exit;
+    blocks[0].exit = Exit::Branch {
+        taken: meeting,
+        not_taken,
+    };
+    blocks[site].exit = Exit::Jump(meeting);
+    blocks.push(Block {
+        offset: barrier.machine.offset,
+        preds: Vec::new(),
+        phis: Vec::new(),
+        insts: vec![barrier, guard.clone()],
+        exit: Exit::Branch {
+            taken,
+            not_taken: meeting + 1,
+        },
+    });
+    blocks.push(Block {
+        offset: tail_offset,
+        preds: Vec::new(),
+        phis: Vec::new(),
+        insts: tail,
+        exit: old_exit,
+    });
+    for block in &mut blocks {
+        block.phis.clear();
+    }
+    link(&mut blocks);
+    Some(rename(blocks, program.wave64, program.vgprs))
+}
+
 /// `p` with the branches closing the blocks of `which` left out (each with the block it
 /// goes on to): an `s_cbranch_execz` keeps its instruction as the mark of where a wave would
 /// have left ([`left`]); the other branch (an `s_cbranch_execnz` over a far jump, see
@@ -1123,20 +1198,13 @@ fn leave_out(p: &Program, blocks: &mut [Block], b: usize, next: usize) {
     }
 }
 
-/// Whether the stripped forms of the program being translated keep the `s_cbranch_execz`
-/// branches they leave out as marks and keep a wave with no lane left there from the region
-/// behind them: for the programs `emit::by_hash::STRIPPED_GONE` names ([`with_gone`]). The
-/// stripped forms of other programs leave such a wave to walk the region like any other (its
-/// scalar loads and loops on whatever its registers hold). An early-out over a far jump
-/// (`s_cbranch_execnz`, [`early_out_continuation`]) has no mark either way: a wave with no
-/// lane left there walks the rest of the program.
+/// Whether the stripped forms of the program being translated keep the branches they leave
+/// out as marks and keep a wave with no lane left there from the region behind them: for the
+/// programs `emit::by_hash::STRIPPED_GONE` names ([`with_gone`]). The stripped forms of other
+/// programs leave such a wave to walk the region like any other (its scalar loads and loops on
+/// whatever its registers hold).
 pub(crate) fn gone_on() -> bool {
     GONE.get()
-}
-
-thread_local! {
-    /// See [`gone_on`].
-    static GONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 thread_local! {
@@ -1144,38 +1212,42 @@ thread_local! {
     static STALL_GUARD_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`note_still_wide`].
     static STILL_WIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`loops_open`].
+    static LOOPS_OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`gone_on`].
+    static GONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Whether [`without_skips`] leaves out the cautious half of its stall guard (the skips kept
-/// in front of a region that reads lanes and has any loop): for a console wave64 compute
-/// program that the guard leaves at 64 lanes on a host of 32-lane waves, which refuses its
-/// pipeline, so the program would not run at all ([`without_stall_guard`]). A skip in front
-/// of a loop that provably never ends for a wave with no lane is kept either way.
 pub(crate) fn stall_guard_off() -> bool {
     STALL_GUARD_OFF.get()
 }
 
-/// Runs `f` with [`stall_guard_off`]; says whether the program was still left at 64 lanes
-/// ([`note_still_wide`]).
 pub(crate) fn without_stall_guard<R>(f: impl FnOnce() -> R) -> (R, bool) {
-    let before = STALL_GUARD_OFF.replace(true);
-    let wide = STILL_WIDE.replace(false);
-    let r = f();
-    STALL_GUARD_OFF.set(before);
-    (r, STILL_WIDE.replace(wide))
+    crate::with_translation_setting(&STALL_GUARD_OFF, true, || {
+        crate::with_translation_setting(&STILL_WIDE, false, || (f(), STILL_WIDE.get()))
+    })
 }
 
-/// The program translated under [`without_stall_guard`] is left at 64 lanes all the same.
 pub(crate) fn note_still_wide() {
     STILL_WIDE.set(true);
 }
 
+/// Whether [`without_skips`] leaves out the cautious half of its stall guard for the program
+/// being translated, when it also keeps its left-out branches as marks ([`gone_on`]): for the
+/// programs `emit::by_hash::LOOPS_OPEN` names ([`with_loops_open`]). Others keep it, as the
+/// water program it was written for (CS_TransmissionVolumetrics_Tiled) needs.
+pub(crate) fn loops_open() -> bool {
+    LOOPS_OPEN.get()
+}
+
+/// Runs `f` with [`loops_open`] for the program being translated on this thread.
+pub(crate) fn with_loops_open<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    crate::with_translation_setting(&LOOPS_OPEN, on, f)
+}
+
 /// Runs `f` with [`gone_on`] for the program being translated on this thread.
 pub(crate) fn with_gone<R>(on: bool, f: impl FnOnce() -> R) -> R {
-    let before = GONE.replace(on);
-    let r = f();
-    GONE.set(before);
-    r
+    crate::with_translation_setting(&GONE, on, f)
 }
 
 /// The natural loops of a reducible graph: per header, the blocks of its loop (the header,
@@ -1375,13 +1447,6 @@ fn unfit(p: &Program) -> Vec<usize> {
     bad
 }
 
-/// Whether the stripped forms take #432's two changes (a far early-out left out, scalars
-/// followed through joins): unless `WOOL_LANE_WEBS=0` asks for the forms from before it
-/// ([`crate::emit::lane_webs`]).
-fn stripped_fixes() -> bool {
-    crate::emit::lane_webs() != crate::emit::LaneWebs::Off
-}
-
 /// Whether block `b` ends in an `s_cbranch_execz`, which a stripped form that leaves it out
 /// keeps as the mark of where a wave would have left ([`left`]).
 fn is_mark(p: &Program, b: usize) -> bool {
@@ -1425,8 +1490,7 @@ fn early_out_continuation(p: &Program, b: usize) -> Option<usize> {
     };
     match p.blocks[b].insts.last()?.name() {
         "s_cbranch_execz" if ends_program(p, taken) => Some(not_taken),
-        // (wooL: not with `WOOL_LANE_WEBS=0`, which keeps the forms as they were before #432)
-        "s_cbranch_execnz" if stripped_fixes() && far_jump_to_end(p, not_taken) => Some(taken),
+        "s_cbranch_execnz" if far_jump_to_end(p, not_taken) => Some(taken),
         _ => None,
     }
 }
@@ -1504,12 +1568,11 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
             }
         }
     }
-    // (wooL: not with `WOOL_LANE_WEBS=0`, as above)
-    if deep && stripped_fixes() {
+    if deep {
         copy_through_phis(p, &mut copy);
     }
     let root = |v: Value| if deep { follow(&copy, v) } else { v };
-    // Port of Darner water mosaic fix (`water_shading:CS_TransmissionVolumetrics_Tiled`):
+    // Port of TrustNo1's water mosaic fix (`water_shading:CS_TransmissionVolumetrics_Tiled`):
     // keep `s_cbranch_execz` skips whose skipped region contains a loop that never ends
     // when EXEC is empty (otherwise the watchdog aborts the tile and leaves dark 8x8
     // mosaic slabs on the water surface, Issue #24).
@@ -1684,11 +1747,8 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
                 .any(|i| i.name().starts_with("v_readfirstlane") || i.name().starts_with("v_readlane"))
         });
         let start: State = (first, b, facts);
-        // A loop that provably never ends for a wave with no lane is always guarded. The
-        // second test (a region that reads lanes and has any loop at all) is a cautious one
-        // that also holds for loops bounded by scalar counters, which end on any wave; it is
-        // left out under `stall_guard_off`.
-        decided_cycle(start.clone()) || !stall_guard_off() && reads_lanes && any_cycle(start)
+        let cautious = !stall_guard_off() && !(gone_on() && loops_open()) && reads_lanes;
+        decided_cycle(start.clone()) || cautious && any_cycle(start)
     };
     // The region a skip of `b` to `target` leaves out, if it is a pure skip.
     let skipped = |b: usize, target: usize, first: usize| -> Option<Vec<bool>> {
@@ -1882,36 +1942,11 @@ fn contains(set: &RegSet, reg: Reg) -> bool {
     set[i / 64] >> (i % 64) & 1 != 0
 }
 
-/// In [`Reg`] order, which is also index order. Ported from slatefield's
-/// sparse register-set walk in VIctory/Darner: most blocks use only a
-/// handful of the 513 possible registers.
+/// In [`Reg`] order, which is also index order.
 fn members(set: &RegSet) -> impl Iterator<Item = Reg> + '_ {
-    let (mut word, mut bits) = (0, set[0]);
-    std::iter::from_fn(move || loop {
-        if bits != 0 {
-            let at = word * 64 + bits.trailing_zeros() as usize;
-            bits &= bits - 1;
-            return (at < REGS).then(|| reg_at(at));
-        }
-        word += 1;
-        bits = *set.get(word)?;
-    })
-}
-
-#[cfg(test)]
-#[test]
-fn sparse_members_match_a_full_scan_in_register_order() {
-    let verify = |set: RegSet| {
-        let scan = (0..REGS).filter(|&i| (set[i / 64] >> (i % 64)) & 1 != 0).map(reg_at);
-        assert!(members(&set).eq(scan));
-    };
-    verify([0; REGS.div_ceil(64)]);
-    verify([u64::MAX; REGS.div_ceil(64)]); // Includes padding in the final word.
-    let mut spread = [0; REGS.div_ceil(64)];
-    for i in [0, 63, 64, 255, 256, 257, 319, 320, REGS - 1] {
-        insert(&mut spread, reg_at(i));
-        verify(spread);
-    }
+    (0..REGS)
+        .filter(|&i| set[i / 64] >> (i % 64) & 1 != 0)
+        .map(reg_at)
 }
 
 /// `outs` is sorted by register, and holds every register live out.
@@ -2295,7 +2330,6 @@ fn effects(
     };
     let mask = |code: u8| (0..lanes).map(move |i| Reg::S(code + i));
     let (mut r, mut w) = (Vec::new(), Vec::new());
-    // `build` writes parked codes only into the scalar ALU moves `unspill` makes.
     let allow_parked = matches!(fields, Fields::Sop { .. });
     let regs = |op: &Operand, out: &mut Vec<Reg>| {
         add_regs(op, lanes, allow_parked, out).map_err(|_| ShaderError::Isa {
@@ -2656,3 +2690,86 @@ fn add_regs(op: &Operand, lanes: u8, allow_parked: bool, out: &mut Vec<Reg>) -> 
 
 #[cfg(test)]
 mod tests;
+
+// Adapted from hodenbaer's #1505 at bbc4959765855a2c1938f800e5d4c37eae6aa3af.
+#[cfg(all(test, panic = "unwind"))]
+mod worker_unwind {
+    use super::*;
+    use std::panic::{catch_unwind, panic_any};
+
+    fn modes() -> [bool; 4] {
+        [stall_guard_off(), STILL_WIDE.get(), loops_open(), gone_on()]
+    }
+
+    #[test]
+    fn failed_retry_restores_all_four_worker_flags() {
+        assert_eq!(modes(), [false; 4]);
+        let failed = catch_unwind(|| {
+            without_stall_guard(|| {
+                note_still_wide();
+                with_loops_open(true, || with_gone(true, || panic_any(modes())))
+            })
+        })
+        .unwrap_err();
+        assert_eq!(failed.downcast_ref(), Some(&[true; 4]));
+        assert_eq!(modes(), [false; 4]);
+    }
+
+    #[test]
+    fn nested_retry_preserves_the_outer_result_and_reports_its_own_width() {
+        let result = without_stall_guard(|| {
+            note_still_wide();
+            with_loops_open(true, || {
+                with_gone(true, || {
+                    let failed = catch_unwind(|| {
+                        without_stall_guard(|| {
+                            with_loops_open(false, || with_gone(false, || panic_any(modes())))
+                        })
+                    })
+                    .unwrap_err();
+                    assert_eq!(failed.downcast_ref(), Some(&[true, false, false, false]));
+                    assert_eq!(modes(), [true; 4]);
+                    let retry = without_stall_guard(|| 42);
+                    assert_eq!(retry, (42, false));
+                    assert_eq!(modes(), [true; 4]);
+                    retry.0
+                })
+            })
+        });
+        assert_eq!(result, (42, true));
+        assert_eq!(modes(), [false; 4]);
+    }
+}
+
+#[test]
+fn reconverge_entry_barrier_preserves_the_guard_and_rejects_unsafe_prefixes() {
+    let program = |body: &[u32]| {
+        let mut words = vec![0x7D84_0080, 0xBE94_246A, 0xBF88_0000 | body.len() as u32];
+        words.extend_from_slice(body);
+        words.extend([0xBEFE_0414, 0xBF81_0000]);
+        build(&words.into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>(), true, 16).unwrap()
+    };
+    let met = reconverge_entry_barrier(&program(&[0x7E02_0281, 0xBF8A_0000, 0x7E04_0282]))
+        .expect("an entry skip over the barrier");
+    let Exit::Branch {
+        taken: meeting,
+        not_taken: writer,
+    } = met.blocks[0].exit
+    else {
+        panic!("{:?}", met.blocks[0].exit);
+    };
+    assert_eq!(met.blocks[writer].exit, Exit::Jump(meeting));
+    let names: Vec<_> = met.blocks[meeting].insts.iter().map(Inst::name).collect();
+    assert_eq!(names, ["s_barrier", "s_cbranch_execz"]);
+    let Exit::Branch {
+        taken: skip,
+        not_taken: reader,
+    } = met.blocks[meeting].exit
+    else {
+        panic!("{:?}", met.blocks[meeting].exit);
+    };
+    assert_eq!(met.blocks[reader].exit, Exit::Jump(skip));
+    assert_eq!(met.blocks[reader].insts[0].name(), "v_mov_b32");
+    assert!(reconverge_entry_barrier(&program(&[0xBF8A_0000, 0xBF8A_0000])).is_none());
+    assert!(reconverge_entry_barrier(&program(&[0xBEFE_0414, 0xBF8A_0000])).is_none());
+}

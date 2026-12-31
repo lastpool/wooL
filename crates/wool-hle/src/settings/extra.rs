@@ -2,15 +2,13 @@
 //! elsewhere than the settings file: the start options kept in the menu's
 //! own file (read by `wool run` before the title starts, the environment
 //! and the command line going first), the mouse and camera lines of
-//! `controls.ini` (`crate::modules::gameinput`'s, changed through it so
-//! they take effect at once and its own writes keep them), and NVIDIA's
+//! `controls.ini` (`super::keys`, taken at once), and NVIDIA's
 //! shader heap (read at the start, set by `wool nv-profile` as
 //! Administrator).
 
 use std::sync::Mutex;
 
-use super::State;
-use super::menu;
+use super::{State, keys as mouse, menu};
 
 /// Where a start option is kept.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -41,16 +39,16 @@ pub(super) const STARTS: &[Start] = &[
         key: "vehicle_auto_center",
         store: Store::Controls,
         values: &[("0", "menu.choice.off"), ("auto", "menu.choice.auto"), ("1", "menu.choice.on")],
-        first: Some("WOOL_VEHICLE_AUTO_CENTER"),
+        first: None,
     },
     Start {
         key: "sensitivity",
         store: Store::Controls,
         values: &[("0.25", "0.25"), ("0.5", "0.5"), ("0.75", "0.75"), ("1", "1"), ("1.25", "1.25"), ("1.5", "1.5"), ("2", "2"), ("3", "3")],
-        first: Some("WOOL_MOUSE_SENS"),
+        first: None,
     },
-    Start { key: "invert_y", store: Store::Controls, values: OFF_ON, first: Some("WOOL_MOUSE_INVERT_Y") },
-    Start { key: "wheel_invert", store: Store::Controls, values: OFF_ON, first: Some("WOOL_WHEEL_SCROLL_INVERT") },
+    Start { key: "invert_y", store: Store::Controls, values: OFF_ON, first: None },
+    Start { key: "wheel_invert", store: Store::Controls, values: OFF_ON, first: None },
     Start {
         key: "controls",
         store: Store::Menu,
@@ -69,13 +67,7 @@ pub(super) const STARTS: &[Start] = &[
         values: &[("auto", "menu.choice.auto"), ("1", "menu.choice.on"), ("0", "menu.choice.off")],
         first: Some("WOOL_DS_TRIGGERS"),
     },
-    Start { key: "mfg_unlocker", store: Store::Menu, values: OFF_ON, first: Some("WOOL_MFG_UNLOCKER") },
-    Start {
-        key: "fg_backend",
-        store: Store::Menu,
-        values: &[("ngx", "look.fg_backend.wool"), ("streamline", "Streamline")],
-        first: Some("WOOL_FG_BACKEND"),
-    },
+    Start { key: "ds_speaker", store: Store::Menu, values: ON_OFF, first: Some("WOOL_DS_SPEAKER") },
     Start {
         key: "perf_overlay",
         store: Store::Menu,
@@ -127,6 +119,10 @@ pub(super) const STARTS: &[Start] = &[
         first: Some("WOOL_DISPLAY_MODE"),
     },
     Start { key: "stretch", store: Store::Menu, values: OFF_ON, first: Some("WOOL_STRETCH") },
+    Start { key: "game_language", store: Store::Menu, values: &[("", "look.start.game_language.system"), ("en-US", "English"), ("de-DE", "Deutsch"), ("es-ES", "Español (España)"), ("es-MX", "Español (México)"), ("fr-FR", "Français"), ("it-IT", "Italiano"), ("pl-PL", "Polski"), ("pt-BR", "Português (Brasil)"), ("ru-RU", "Русский"), ("ko-KR", "한국어"), ("zh-SG", "简体中文"), ("zh-TW", "繁體中文")], first: Some("WOOL_GAME_LANGUAGE") },
+    Start { key: "skip_intro", store: Store::Menu, values: OFF_ON, first: Some("WOOL_SKIP_INTRO") },
+    Start { key: "no_tearing", store: Store::Menu, values: OFF_ON, first: Some("WOOL_NO_TEARING") },
+    Start { key: "cache_size", store: Store::Menu, values: &[("", "menu.choice.auto"), ("10", "10 GB"), ("25", "25 GB"), ("50", "50 GB"), ("100", "100 GB")], first: Some("WOOL_DSTORAGE_CACHE_GB") },
     Start {
         key: "stream_budget",
         store: Store::Menu,
@@ -148,9 +144,6 @@ pub(super) const STARTS: &[Start] = &[
         values: &[("", "menu.value.default"), ("4096", "4096 MB"), ("6144", "6144 MB"), ("8192", "8192 MB"), ("10240", "10240 MB"), ("12288", "12288 MB")],
         first: Some("--card-budget"),
     },
-    // The title's list-recording threads at the highest priority (on by
-    // default since 0.1.2).
-    Start { key: "record_priority", store: Store::Menu, values: ON_OFF, first: Some("WOOL_RECORD_PRIORITY") },
     Start {
         key: "graphics_preset",
         store: Store::Menu,
@@ -161,6 +154,17 @@ pub(super) const STARTS: &[Start] = &[
         first: None,
     },
 ];
+
+/// The start options of the menu's own file: key, variable and values, for the
+/// test that each reaches the run (`apps/wool`'s `menu_choices`).
+pub fn start_options() -> impl Iterator<Item = (&'static str, Option<&'static str>, Vec<&'static str>)> {
+    STARTS.iter().filter(|s| s.store == Store::Menu).map(|s| (s.key, s.first, s.values.iter().map(|v| v.0).collect()))
+}
+
+/// The value of start option `key` with nothing chosen.
+pub fn start_default(key: &str) -> &'static str {
+    start(key).map_or("", |i| STARTS[i].values[default_index(i)].0)
+}
 
 pub(super) fn start(key: &str) -> Option<usize> {
     STARTS.iter().position(|s| s.key == key)
@@ -196,7 +200,6 @@ pub(super) fn current(s: &State, i: usize) -> usize {
 
 /// The index of a mouse or camera line's value as the controls have it now.
 fn controls_current(o: &Start) -> usize {
-    use crate::modules::gameinput::mouse;
     let on = |v: bool| if v { "1" } else { "0" };
     let now = match o.key {
         "sensitivity" => {
@@ -207,7 +210,7 @@ fn controls_current(o: &Start) -> usize {
         }
         "invert_y" => on(mouse::look_invert_y()),
         "wheel_invert" => on(mouse::wheel_invert()),
-        "vehicle_auto_center" => mouse::vehicle_auto_center_mode().ini_value(),
+        "vehicle_auto_center" => mouse::mode_word(mouse::vehicle_auto_center_mode()),
         _ => return default_of(o),
     };
     o.values.iter().position(|(v, _)| *v == now).unwrap_or_else(|| default_of(o))
@@ -215,7 +218,6 @@ fn controls_current(o: &Start) -> usize {
 
 /// A mouse or camera line set to `value`, at once and kept.
 fn set_controls(key: &str, value: &str) -> Result<std::path::PathBuf, String> {
-    use crate::modules::gameinput::mouse;
     match key {
         "sensitivity" => mouse::set_sensitivity(value.parse().map_err(|_| format!("not a sensitivity: {value}"))?),
         "invert_y" => mouse::set_invert_y(value == "1"),
@@ -249,7 +251,8 @@ fn default_of(o: &Start) -> usize {
     let default = match o.key {
         "panel_scale" => "100",
         "panel_opacity" => "50",
-        "sensitivity" | "vehicle_auto_center" => "1",
+        "sensitivity" => "1",
+        "vehicle_auto_center" => "auto",
         _ => return 0,
     };
     o.values.iter().position(|(v, _)| *v == default).unwrap_or(0)
@@ -260,6 +263,35 @@ pub(super) fn default_index(i: usize) -> usize {
     default_of(&STARTS[i])
 }
 
+/// The value this run has of a start option changed since its start, when that
+/// takes the next start: it does nothing yet.
+pub(super) fn waits(s: &State, i: usize) -> Option<usize> {
+    let o = &STARTS[i];
+    let later = o.store == Store::Menu && o.key != "graphics_preset" && super::share::start_needs_restart(o.key);
+    if !later || fixed(i) {
+        return None;
+    }
+    let was = menu::started_value(s, o.key)?;
+    let was = was.and_then(|k| o.values.iter().position(|(v, _)| *v == k)).unwrap_or_else(|| default_of(o));
+    (was != current(s, i)).then_some(was)
+}
+
+/// A start option back to its default, where the menu may set it: not the
+/// preset, which is an action.
+pub(super) fn reset(s: &mut State, i: usize) {
+    let to = default_index(i);
+    let off = of_the_keyboard(i) && !mouse::active();
+    if STARTS[i].key != "graphics_preset" && !off && !fixed(i) && current(s, i) != to {
+        set(s, i, to);
+    }
+}
+
+/// Whether start option `i` is the keyboard's and mouse's alone. (The camera at the wheel is in
+/// their file and counts with a controller too.)
+pub(super) fn of_the_keyboard(i: usize) -> bool {
+    STARTS[i].store == Store::Controls && STARTS[i].key != "vehicle_auto_center"
+}
+
 /// Whether what goes first (the environment, the command line) fixes the option.
 pub(super) fn fixed(i: usize) -> bool {
     match STARTS[i].first {
@@ -267,6 +299,11 @@ pub(super) fn fixed(i: usize) -> bool {
         Some(var) => std::env::var_os(var).is_some_and(|v| !v.is_empty()) && !SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).contains(&var),
         None => false,
     }
+}
+
+/// Whether start option `i` is off or on, and nothing between or beside.
+pub(super) fn is_switch(i: usize) -> bool {
+    STARTS[i].values.len() == 2 && STARTS[i].values.iter().all(|v| matches!(v.1, "menu.choice.off" | "menu.choice.on"))
 }
 
 /// The variables `wool run` set from the menu's file (not fixed by the user).
@@ -342,6 +379,10 @@ pub(super) fn alt_enter_switched(s: &mut State, borderless: bool) {
         return;
     }
     menu::set_value(s, o.key, (to != 0).then_some(o.values[to].0));
+    let now = menu::value(s, o.key);
+    if let Some(visit) = &mut s.menu.visit {
+        visit.keep(o.key, now);
+    }
     println!("settings       Alt+Enter: display_mode -> {} (kept for the next start)", name(o.values[to].1));
 }
 
@@ -432,31 +473,6 @@ pub(super) fn toggle_performance_preset(s: &mut State) {
     }
 }
 
-// ---------------------------------------------------------------- restart
-
-/// Starts wool again with the same command line and ends this run. The
-/// variables `wool run` set from the menu's file are left out, so the new
-/// run reads that file again. False if the new run could not be started.
-pub(super) fn restart() -> bool {
-    let Ok(exe) = std::env::current_exe() else { return false };
-    let mut cmd = std::process::Command::new(exe);
-    cmd.args(std::env::args_os().skip(1));
-    for var in SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-        cmd.env_remove(var);
-    }
-    match cmd.spawn() {
-        Ok(_) => {
-            println!("settings       menu: restarting");
-            crate::modules::gameinput::shutdown();
-            std::process::exit(0);
-        }
-        Err(e) => {
-            println!("settings       menu: restart not started ({e})");
-            false
-        }
-    }
-}
-
 // ------------------------------------------------------------ shader heap
 
 /// NVIDIA's shader heap for wool.exe as read at the start: none if it
@@ -481,6 +497,11 @@ static ASKED: Mutex<Option<u32>> = Mutex::new(None);
 
 pub(super) fn asked() -> Option<u32> {
     *ASKED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The heap's size asked for, where the driver had another when this run started.
+pub(super) fn heap_waits() -> Option<u32> {
+    asked().filter(|&a| Some(Some(a)) != heap())
 }
 
 #[link(name = "shell32")]
@@ -583,18 +604,19 @@ mod tests {
         assert_eq!(default("sensitivity"), "1");
         assert_eq!(default("panel_opacity"), "50");
         assert_eq!(default("panel_scale"), "100");
-        assert_eq!(default("vehicle_auto_center"), "1");
-        assert_eq!(default("record_priority"), "1");
+        // (The keys' file's own.)
+        assert_eq!(default("vehicle_auto_center"), "auto");
+        assert_eq!(default("no_tearing"), "0");
         assert_eq!(default("stream_budget"), "");
     }
 
     #[test]
     fn a_variable_names_a_start_options_value() {
-        let rp = &STARTS[start("record_priority").unwrap()];
-        assert_eq!(env_index(rp, "0").map(|i| rp.values[i].0), Some("0"));
-        assert_eq!(env_index(rp, " OFF ").map(|i| rp.values[i].0), Some("0"));
-        assert_eq!(env_index(rp, "yes").map(|i| rp.values[i].0), Some("1"));
-        assert_eq!(env_index(rp, "ab"), None);
+        let on_off = &STARTS[start("no_tearing").unwrap()];
+        assert_eq!(env_index(on_off, "0").map(|i| on_off.values[i].0), Some("0"));
+        assert_eq!(env_index(on_off, " OFF ").map(|i| on_off.values[i].0), Some("0"));
+        assert_eq!(env_index(on_off, "yes").map(|i| on_off.values[i].0), Some("1"));
+        assert_eq!(env_index(on_off, "ab"), None);
         let prompts = &STARTS[start("prompts").unwrap()];
         assert_eq!(env_index(prompts, "PlayStation").map(|i| prompts.values[i].0), Some("playstation"));
         assert_eq!(env_index(prompts, "on"), None);

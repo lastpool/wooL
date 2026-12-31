@@ -12,10 +12,14 @@ anyhow.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+# Sealed packs of images (`src/sealed.rs`): only with `sealed`.
+ring = { version = "0.17.14", optional = true }
 
 [features]
 # Lets `WOOL_LOG` enable debug and trace output.
 diagnostics = []
+# Opens packs of images sealed with the build's key (`WOOL_UI_ART_KEY`).
+sealed = ["dep:ring"]
 
 [lints]
 workspace = true

@@ -1,0 +1,20 @@
+[package]
+name = "wool-modman"
+description = "wooL's mods folder: list, enable, disable, add, remove and order mods (engine, launcher and wool-mods)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# std and inflate only, on purpose: the launcher links this crate and must not
+# pick up engine dependencies through it. (It has zlib-rs itself.)
+[dependencies]
+zlib-rs.workspace = true
+
+[[bin]]
+name = "wool-mods"
+path = "src/main.rs"
+
+[lints]
+workspace = true

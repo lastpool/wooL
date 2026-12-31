@@ -7,53 +7,293 @@ mod advisor;
 mod agility;
 mod census;
 mod copyback;
+mod fade_in;
+mod first_person_fov;
+mod first_start;
+mod gradient;
+mod hair;
 mod heap_events;
 mod hooks;
 mod host_name;
-mod hud_virtual;
 mod inspect;
+mod jobpool;
 mod mips;
 mod mods;
-#[cfg(windows)]
 mod nvheap;
-#[cfg(windows)]
+mod menu_choices;
 mod nvprofile;
 mod pieces;
+mod poolfix;
+mod poolfull;
+mod rain;
+#[cfg_attr(not(test), allow(dead_code))] // Pool constants and refusal counters used by the stub tests.
+mod record_room;
+#[cfg(test)]
+mod report_tests;
 mod run;
+mod runtime_files;
+mod save_wait;
 mod shader;
 mod subrender;
+mod sun_shadows;
+mod texture_distance;
+mod thread_policy;
+#[cfg(test)]
+mod title_image;
+mod title_opt;
+mod together;
 mod translate;
+mod tree_change;
+mod tree_fade;
+mod tree_keys;
+mod tree_quality;
+mod tree_reflections;
+mod vehfree;
+mod vehlock;
+mod watchdog;
+mod weather;
 mod ziplogs;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 
-/// mimalloc for the layer's own (Rust) allocations: many small blocks a frame, on many threads.
-/// Diagnostics builds keep `wool-gpu`'s counting allocator in front of the system's instead.
-/// The C and C++ code beside it (D3D12MA, the driver, the title) keeps its own heaps: mimalloc
-/// does not take over `malloc`.
+/// The process's allocator: mimalloc v3 (3.3.2), whose per-thread heaps
+/// keep the translation workers and the recording threads from queueing on
+/// the system heap's locks. Only Rust's global allocator goes through
+/// mimalloc; the title's CRT `malloc`, `XMemVirtualAlloc`, D3D12 and the
+/// driver keep the system's heaps and `VirtualAlloc`.
 #[cfg(not(feature = "diagnostics"))]
 #[global_allocator]
 static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+#[cfg(feature = "diagnostics")]
+#[global_allocator]
+static HEAP: wool_gpu::Counting<mimalloc::MiMalloc> = wool_gpu::Counting(mimalloc::MiMalloc);
+
+/// mimalloc tuning:
+/// - `mi_option_purge_delay` (`15`): RAM-tiered — keep v3's 1000 ms on hosts
+///   with >16 GiB RAM (avoiding re-fault/commit churn) and lower to 10 ms on
+///   <=16 GiB hosts when `MIMALLOC_PURGE_DELAY` / `MIMALLOC_RESET_DELAY` are
+///   unset.
+/// - `mi_option_page_commit_on_demand` (`40`): commit page memory on demand
+///   (retained from DarlingLucia / MiniXS tuning).
+///
+/// Enum ids checked against `libmimalloc-sys` 0.1.49 mimalloc v3
+/// `c_src/mimalloc/v3/include/mimalloc.h`; recheck both when bumping it.
+const MI_OPTION_PURGE_DELAY: std::ffi::c_int = 15;
+const MI_DEFAULT_PURGE_DELAY_MS: std::ffi::c_long = 1000;
+const LOW_RAM_PURGE_DELAY_MS: std::ffi::c_long = 10;
+const LOW_RAM_MOST_GIB: u64 = 16;
+#[cfg(windows)]
+const MI_OPTION_PAGE_COMMIT_ON_DEMAND: std::ffi::c_int = 40;
+
+unsafe extern "C" {
+    fn mi_option_get(option: std::ffi::c_int) -> std::ffi::c_long;
+    fn mi_option_set(option: std::ffi::c_int, value: std::ffi::c_long);
+    #[cfg(windows)]
+    fn mi_option_set_default(option: std::ffi::c_int, value: std::ffi::c_long);
+    fn mi_collect(force: bool);
+}
+
+fn explicit_purge_delay() -> Option<String> {
+    ["MIMALLOC_PURGE_DELAY", "MIMALLOC_RESET_DELAY"]
+        .into_iter()
+        .filter_map(|name| std::env::var(name).ok())
+        .find(|value| !value.trim().is_empty())
+}
+
+fn wants_low_ram_purge_delay(explicit: Option<&str>, ram_gib: Option<u64>) -> bool {
+    explicit.is_none() && ram_gib.is_some_and(|gib| (1..=LOW_RAM_MOST_GIB).contains(&gib))
+}
+
+#[cfg(windows)]
+fn total_ram_gib() -> Option<u64> {
+    #[repr(C)]
+    #[derive(Default)]
+    struct MemoryStatusEx {
+        dw_length: u32,
+        dw_memory_load: u32,
+        ull_total_phys: u64,
+        ull_avail_phys: u64,
+        ull_total_page_file: u64,
+        ull_avail_page_file: u64,
+        ull_total_virtual: u64,
+        ull_avail_virtual: u64,
+        ull_avail_extended_virtual: u64,
+    }
+    const _: () = assert!(size_of::<MemoryStatusEx>() == 64);
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GlobalMemoryStatusEx(buffer: *mut MemoryStatusEx) -> i32;
+    }
+    let mut status = MemoryStatusEx {
+        dw_length: size_of::<MemoryStatusEx>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `status` is initialized with its exact struct size.
+    (unsafe { GlobalMemoryStatusEx(&mut status) } != 0).then_some(status.ull_total_phys >> 30)
+}
+
+#[cfg(not(windows))]
+fn total_ram_gib() -> Option<u64> {
+    None
+}
+
+enum PurgeDelay {
+    Lowered { ram_gib: u64 },
+    Kept,
+    Unexpected { found: std::ffi::c_long },
+}
+
+fn tune_mimalloc_purge_delay() -> PurgeDelay {
+    #[cfg(windows)]
+    // SAFETY: writes mimalloc's default option table for a valid v3 option id.
+    unsafe {
+        mi_option_set_default(MI_OPTION_PAGE_COMMIT_ON_DEMAND, 1);
+    }
+    let ram_gib = total_ram_gib();
+    if !wants_low_ram_purge_delay(explicit_purge_delay().as_deref(), ram_gib) {
+        return PurgeDelay::Kept;
+    }
+    // SAFETY: reads mimalloc's option table for a valid v3 option id.
+    let found = unsafe { mi_option_get(MI_OPTION_PURGE_DELAY) };
+    if found != MI_DEFAULT_PURGE_DELAY_MS {
+        return PurgeDelay::Unexpected { found };
+    }
+    // SAFETY: valid v3 option id; explicit env vars were already checked above.
+    unsafe { mi_option_set(MI_OPTION_PURGE_DELAY, LOW_RAM_PURGE_DELAY_MS) };
+    PurgeDelay::Lowered { ram_gib: ram_gib.unwrap_or_default() }
+}
+
+fn report_mimalloc_purge_delay(tuned: &PurgeDelay) {
+    match *tuned {
+        PurgeDelay::Lowered { ram_gib } => {
+            tracing::info!(ram_gib, "mimalloc: purge_delay=10 ms (<=16 GiB host, MIMALLOC_PURGE_DELAY unset)")
+        }
+        PurgeDelay::Unexpected { found } => tracing::warn!(
+            found,
+            expected = MI_DEFAULT_PURGE_DELAY_MS,
+            "mimalloc: purge_delay option did not read its default; left unchanged"
+        ),
+        PurgeDelay::Kept => {}
+    }
+}
+
+type WorkingSetSample = (&'static str, u64);
+
+#[cfg(windows)]
+fn private_working_set() -> Option<WorkingSetSample> {
+    #[repr(C)]
+    #[derive(Default)]
+    struct Counters {
+        cb: u32,
+        _page_faults: u32,
+        _sizes: [usize; 6],
+        pagefile: usize,
+        _peak_pagefile: usize,
+        _private_usage: usize,
+        private_working_set: usize,
+        _shared_commit: u64,
+    }
+    #[cfg(target_pointer_width = "64")]
+    const _: () = assert!(size_of::<Counters>() == 96);
+    const SHORT_FORM: u32 = 72;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut std::ffi::c_void;
+        fn K32GetProcessMemoryInfo(process: *mut std::ffi::c_void, counters: *mut Counters, cb: u32) -> i32;
+    }
+    let mut c = Counters { cb: size_of::<Counters>() as u32, ..Default::default() };
+    // SAFETY: valid current-process pseudo-handle and matching `cb`.
+    let filled = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) } != 0;
+    if filled && c.private_working_set != 0 {
+        return Some(("private_ws", c.private_working_set as u64));
+    }
+    c = Counters { cb: SHORT_FORM, ..Default::default() };
+    // SAFETY: valid current-process pseudo-handle and short-form `cb`.
+    let filled = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, SHORT_FORM) } != 0;
+    filled.then_some(("pagefile", c.pagefile as u64))
+}
+
+#[cfg(not(windows))]
+fn private_working_set() -> Option<WorkingSetSample> {
+    None
+}
+
+fn comparable_samples(
+    before: Option<WorkingSetSample>,
+    after: Option<WorkingSetSample>,
+) -> Option<(&'static str, u64, u64)> {
+    let ((counter, before), (after_counter, after)) = (before?, after?);
+    (counter == after_counter).then_some((counter, before, after))
+}
+
+fn post_warmup_mimalloc_collect() {
+    let before = private_working_set();
+    // SAFETY: mimalloc's forced collection has no preconditions.
+    unsafe { mi_collect(true) };
+    match comparable_samples(before, private_working_set()) {
+        Some((counter, before, after)) => tracing::info!(
+            counter,
+            ws_before_mb = before >> 20,
+            ws_after_mb = after >> 20,
+            freed_mb = before.saturating_sub(after) >> 20,
+            "mimalloc: post-warmup mi_collect(true)"
+        ),
+        None => tracing::info!("mimalloc: post-warmup mi_collect(true); working-set samples not comparable"),
+    }
+}
+
+/// The build's identity (`build.rs` `build_id`), kept in the executable as
+/// `WOOL-BUILD-ID:<id>;` for release verification and logged at start.
+#[used]
+static BUILD_ID: &str = concat!("WOOL-BUILD-ID:", env!("WOOL_BUILD_ID"), ";");
 
 #[derive(Parser)]
 #[command(
     name = "wool",
     version,
-    about = "Run an Xbox Series title natively on Windows"
+    about = "wooL: a Windows D3D12 compatibility layer. Licence and credits: LICENSE.txt and THIRD-PARTY-NOTICES.txt"
 )]
 struct Cli {
-    /// Display language (e.g. en, de, fr, es, pl, pt-BR, ru, tr, zh-CN, zh-TW, auto).
-    #[arg(long, global = true, value_name = "TAG")]
-    lang: Option<String>,
     #[command(subcommand)]
     command: Command,
 }
 
 #[derive(Subcommand)]
 enum Command {
+    /// Replay a private descriptor table trace on the CPU with the title closed.
+    #[cfg(feature = "replay")]
+    ReplayTables {
+        /// Complete .vkt captured with WOOL_TABLE_REPLAY_CAPTURE.
+        capture: PathBuf,
+        /// New directory for the verification report and timing samples.
+        #[arg(long)]
+        out: PathBuf,
+        /// Even number of four-slot control blocks, from 2 through 64.
+        #[arg(long, default_value_t = 12)]
+        iterations: u32,
+        /// Number of worker threads across independent recorded lanes.
+        #[arg(long, default_value_t = 1)]
+        workers: usize,
+    },
+    /// Replay one private HDR sharpening capture without starting the title.
+    #[cfg(feature = "replay")]
+    Replay {
+        /// A complete .vkr captured with WOOL_REPLAY_CAPTURE.
+        capture: PathBuf,
+        /// New directory for raw samples, metadata and HLSL.
+        #[arg(long)]
+        out: PathBuf,
+        /// Trusted local compute DXIL. Defaults to the tiled version of the same shader.
+        #[arg(long)]
+        candidate: Option<PathBuf>,
+        /// Even number of ABBA/BAAB blocks in each of A/A and A/B.
+        #[arg(long, default_value_t = 24)]
+        blocks: u32,
+    },
     /// Summarise one PE image: headers, sections, imports, TLS, build id.
     Inspect {
         file: PathBuf,
@@ -94,16 +334,6 @@ enum Command {
         #[arg(long)]
         disasm: bool,
     },
-    /// Write the list of the title's pipeline creations kept in a run's
-    /// pipelines folder (`created-pipelines.bin` and the drawn and quad mask
-    /// keys) into a folder to ship as `first-start` beside `wool.exe`, after
-    /// checking it holds only keys and plain D3D12 states; say what it holds.
-    FirstStartList {
-        /// A run's pipelines folder (the cache's `pipelines`).
-        from: PathBuf,
-        /// Where to write the list.
-        to: PathBuf,
-    },
     /// Run every shader found (containers, SGD5 files) through the
     /// translator and report what it cannot handle yet.
     Translate {
@@ -118,9 +348,25 @@ enum Command {
         /// Print one line per program and outcome.
         #[arg(long)]
         list: bool,
-        /// Worker threads (default: every logical core).
+        /// Worker threads (default: every logical core; with --pipelines
+        /// 3/4 of them, 2 to 24, fewer on low commit headroom).
         #[arg(long)]
-        jobs: Option<std::num::NonZeroUsize>,
+        jobs: Option<usize>,
+    },
+    /// Pre-warm the gameplay disk shader cache (`WOOL_CACHE_DIR/shaders`)
+    /// using the exact same host device limits and cache key as `wool run`.
+    PrepareShaders {
+        paths: Vec<PathBuf>,
+        /// Also warm host D3D12 pipelines for each translated shader (alias for full).
+        #[arg(long, conflicts_with = "prepare_mode")]
+        pipelines: bool,
+        /// Choose offline preparation. Without either flag, only translate shaders.
+        #[arg(long, value_enum)]
+        prepare_mode: Option<translate::PrepareMode>,
+        /// Worker threads. Pipeline checks default to 3/4 of logical CPUs,
+        /// capped at 24 (8 on AMD). Low memory can reduce concurrency.
+        #[arg(long)]
+        jobs: Option<usize>,
     },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
@@ -134,14 +380,16 @@ enum Command {
         /// Actually start the title. Without it, stop after binding.
         #[arg(long)]
         execute: bool,
-        /// The console model the title sees (device type, memory). Without
-        /// it, the one chosen in the settings menu, else Series S.
+        /// The console model the title sees (device type, memory);
+        /// `ps5-pro` is the Series X with the title's own graphics preset
+        /// for the PS5 Pro. Without it, the one chosen in the settings
+        /// menu, else Series S.
         #[arg(long, value_enum)]
         console: Option<Console>,
-        /// The title's budget for streamed memory (texture levels and
-        /// geometry) in MB, in place of the one it sets for the console it
-        /// sees: for a card with less memory than that console. Lower
-        /// only; the title drops levels to fit.
+        /// Target in MB for lowering texture and geometry category budgets,
+        /// relative to the console's streaming pool. The native total pool
+        /// stays available for required loads. The title drops levels to fit
+        /// the category targets.
         #[arg(long, value_name = "MB", value_parser = parse_budget_mb)]
         stream_budget: Option<u64>,
         /// The budget of the card's memory the layer goes by, in MB, in
@@ -154,13 +402,34 @@ enum Command {
         #[arg(last = true)]
         title_args: Vec<String>,
     },
-    /// Make the pipelines earlier runs listed ahead of a run of a title
-    /// executable, so the run creates them from their blobs.
+    /// Make what the next start of a title executable would make ahead of it:
+    /// its shaders and the pipelines of the list of its creations (earlier
+    /// runs', or the one shipped for the first start).
     Prepare {
         exe: PathBuf,
         /// Threads to make them on (default: every logical core but one).
         #[arg(long)]
         threads: Option<std::num::NonZeroUsize>,
+        /// Also load each one that is ready, to prove and time it.
+        #[arg(long)]
+        load: bool,
+        /// Go through the pipelines with these keys alone, and say each one's time.
+        #[arg(long, value_name = "KEY", value_delimiter = ',')]
+        only: Vec<String>,
+        /// The console model of the start this is for, as `wool run` takes it.
+        #[arg(long, value_enum)]
+        console: Option<Console>,
+    },
+    /// Write one list of the title's pipeline creations out of those kept in
+    /// runs' pipelines folders (`created-pipelines.bin` and the drawn and quad
+    /// mask keys) into a folder to ship as `first-start` beside `wool.exe`,
+    /// after checking it holds only keys and plain D3D12 states; say what it
+    /// holds.
+    FirstStartList {
+        /// The runs' pipelines folders (the cache's `pipelines`), then the
+        /// folder to write the list into.
+        #[arg(required = true, num_args = 2..)]
+        folders: Vec<PathBuf>,
     },
     /// Show the paths the environment gives (`WOOL_GAME_DIR`,
     /// `WOOL_CACHE_DIR`, `WOOL_DATA_DIR`) and check them.
@@ -168,9 +437,11 @@ enum Command {
     /// Bundle the latest logs and settings into a `.zip` with the Windows
     /// username stripped out for safe bug reports.
     ZipLogs,
-    /// Inspect or set NVIDIA's shader heap (driver setting `0x001ABC0F`) to
-    /// 1024 or 2048 MiB to prevent `0x887A0005` Device Lost crashes.
-    #[cfg(windows)]
+    /// Show or set NVIDIA's shader heap (driver setting `0x001ABC0F`) for this
+    /// program: 1024 or 2048 MiB prevent `0x887A0005` (device lost) in long
+    /// play. With no option nothing is written.
+    // VILauncher reports the hyphenated spelling (#668).
+    #[command(name = "nvprofile", visible_alias = "nv-profile")]
     NvProfile {
         /// Set the shader heap to 1024 or 2048 MiB (requires Administrator).
         #[arg(long, value_name = "MB")]
@@ -184,6 +455,12 @@ enum Command {
         /// With --mb: also remove these other shader-heap profiles, by name.
         #[arg(long = "drop-profile", value_name = "NAME")]
         drop: Vec<String>,
+        /// Set the shader heap to 2048 MiB and, without `WOOL_CACHE_DIR`, move
+        /// the driver's disk cache of this program to a folder of its own
+        /// (`%LOCALAPPDATA%\\wool\\dxcache`, at most 16 GiB). Exit code 0 set, 1
+        /// failed, 2 needs Administrator, 3 nothing to do here.
+        #[arg(long, conflicts_with_all = ["mb", "remove"])]
+        driver_cache: bool,
     },
 }
 
@@ -197,6 +474,18 @@ enum Unimplemented {
 enum Console {
     SeriesX,
     SeriesS,
+    #[value(name = "ps5-pro")]
+    Ps5Pro,
+}
+
+impl From<Console> for wool_hle::console::Console {
+    fn from(console: Console) -> Self {
+        match console {
+            Console::SeriesX => Self::SeriesX,
+            Console::SeriesS => Self::SeriesS,
+            Console::Ps5Pro => Self::Ps5Pro,
+        }
+    }
 }
 
 const MAX_BUDGET_MB: u64 = 1_048_576;
@@ -214,14 +503,69 @@ fn parse_budget_mb(value: &str) -> Result<u64, String> {
     }
 }
 
+include!(concat!(env!("OUT_DIR"), "/raw_shadow_programs.rs"));
+/// The probes' light without the steady light far away (`build.rs` `title_far_light`).
+static TITLE_FAR_LIGHT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/far_light_title.dxil"));
+
 fn main() -> Result<()> {
     agility::choose();
+    let runtime_files = runtime_files::find();
+    let purge_delay = tune_mimalloc_purge_delay();
+    wool_core::ram_hooks::register_post_warmup(post_warmup_mimalloc_collect);
+    wool_gpu::pipeline::set_post_warmup(|| {
+        let _ = wool_core::ram_hooks::run_post_warmup_once();
+    });
+    wool_gpu::shader_replace::set_built_in_raw(RAW_SHADOW_PROGRAMS);
+    wool_gpu::shader_replace::set_title_far_light(TITLE_FAR_LIGHT);
     wool_core::logging::init();
+    report_mimalloc_purge_delay(&purge_delay);
+    struct LogFlushGuard;
+    impl Drop for LogFlushGuard {
+        fn drop(&mut self) {
+            wool_core::logging::flush();
+        }
+    }
+    let _log_flush = LogFlushGuard;
+    // The baseline launcher inspects this marker before starting a v3 binary
+    // on older CPUs. Leave custom builds targeting a lower baseline alone.
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        target_feature = "bmi1",
+        target_feature = "bmi2",
+        target_feature = "f16c",
+        target_feature = "fma",
+        target_feature = "lzcnt",
+        target_feature = "movbe",
+        target_feature = "popcnt",
+        target_feature = "sse4.2",
+        target_feature = "cmpxchg16b",
+    ))]
+    std::hint::black_box("wooL-CPU:x86-64-v3;");
+    // Logs the whole marker so link-time optimisation cannot drop its text.
+    tracing::info!(
+        version = env!("CARGO_PKG_VERSION"),
+        build = std::hint::black_box(BUILD_ID),
+        "wool build"
+    );
+    runtime_files.iter().for_each(|line| tracing::info!("{line}"));
     wool_tracy::thread_name("wool-main");
     wool_tracy::wait_for_profiler();
-    let cli = Cli::parse();
-    wool_core::i18n::initialize(cli.lang.as_deref());
+    let cli = Cli::try_parse().unwrap_or_else(|error| {
+        wool_core::logging::flush();
+        error.exit()
+    });
     match cli.command {
+        #[cfg(feature = "replay")]
+        Command::ReplayTables { capture, out, iterations, workers } => {
+            wool_gpu::tablefill::replay::run(&capture, &out, iterations, workers)
+                .map_err(anyhow::Error::msg)
+        }
+        #[cfg(feature = "replay")]
+        Command::Replay { capture, out, candidate, blocks } => {
+            wool_gpu::sharpen::replay::run(&capture, &out, candidate.as_deref(), blocks)
+                .map_err(anyhow::Error::msg)
+        }
         Command::Inspect {
             file,
             imports,
@@ -238,12 +582,6 @@ fn main() -> Result<()> {
             verbose,
             disasm,
         } => shader::run(paths, verbose || disasm, disasm),
-        Command::FirstStartList { from, to } => {
-            let what = wool_hle::modules::d3d12x::ship_list(&from, &to)
-                .map_err(|e| anyhow::anyhow!("{}: {e}", from.display()))?;
-            println!("{}: {what}", to.display());
-            Ok(())
-        }
         Command::Translate {
             paths,
             validate,
@@ -253,10 +591,25 @@ fn main() -> Result<()> {
         } => {
             // `WOOL_VIEW_LIMIT=<null slot>`: translate as on a host whose view heap is capped
             // there, with the end of the title's slots that follows from it.
-            if let Some(n) = view_limit_from_env(std::env::var("WOOL_VIEW_LIMIT").ok().as_deref()) {
+            if let Some(n) = std::env::var("WOOL_VIEW_LIMIT").ok().and_then(|v| v.parse().ok()) {
                 wool_hle::translate_as_host(n);
             }
-            translate::run(paths, validate, pipelines, list, jobs.map(std::num::NonZeroUsize::get))
+            if pipelines {
+                wool_loader::report_unhandled_crashes();
+            }
+            translate::run(paths, validate, pipelines, list, jobs)
+        }
+        Command::PrepareShaders {
+            paths,
+            pipelines,
+            prepare_mode,
+            jobs,
+        } => {
+            use translate::PrepareMode;
+            // Include the faulting module in the launcher's current-run diagnostics.
+            wool_loader::report_unhandled_crashes();
+            let mode = prepare_mode.unwrap_or(if pipelines { PrepareMode::Full } else { PrepareMode::Fast });
+            translate::prepare_shaders(paths, mode, jobs)
         }
         Command::Run {
             exe,
@@ -268,46 +621,51 @@ fn main() -> Result<()> {
             card_budget,
             title_args,
         } => {
-            // First thing on the execute path, before anything that can load a
-            // DLL: `menu_choices` below queries NVIDIA's API, and `nvapi64.dll`
-            // pulls in a `winmm.dll` proxy beside wool.exe as its own
-            // dependency. A proxy or mod reads the process' name once, in its
-            // `DllMain`, so `WOOL_HOST_NAME` (see `host_name::apply`) has to
-            // be in place by then, or a patch gated on that name stays off.
-            // This process' file, read before `host_name::apply` can show it
-            // under another name.
-            #[cfg(windows)]
-            let self_exe = std::env::current_exe().ok();
-            let host = execute.then(host_name::apply);
-            // NVIDIA's shader heap, before the device is made: asked of
-            // Windows once if it is not set, then this run starts again.
-            #[cfg(windows)]
-            if execute && let Some(code) = nvheap::settle(self_exe.as_deref()) {
-                std::process::exit(code);
-            }
-            // The start options chosen in the settings menu, where the
-            // environment and the command line leave them.
-            let (stream_budget, card_budget) = run::menu_choices(&exe, stream_budget, card_budget);
-            if let Some(host) = host {
+            let mut budgets = (stream_budget, card_budget);
+            // The mods that have to come first load here, before the title is mapped; the
+            // others once it is ready to start (`run`).
+            let mut late_mods = mods::LateMods::default();
+            if execute {
+                // This process' file, before `host_name::apply` can show it
+                // under another name.
+                let own = std::env::current_exe().ok();
+                let host = host_name::apply();
+                // NVIDIA's shader heap, before the device is made: asked of
+                // Windows once if it is not set, then this run starts again.
+                if let Some(code) = nvheap::settle(own.as_deref()) {
+                    wool_core::logging::flush();
+                    std::process::exit(code);
+                }
+                // The start options chosen in the settings menu, where the
+                // environment and the command line leave them.
+                budgets = menu_choices::menu_choices(&exe, stream_budget, card_budget);
                 advisor::check();
-                mods::load_all(host);
+                // Also covers unlisted resolutions with the ultrawide toggle off.
+                wool_ultrawide::defer_until_image_ready();
+                mods::start_ultrawide(exe.parent());
+                late_mods = mods::load_first(host);
             }
-            run::run(
-                &exe,
-                unimplemented,
-                strict,
-                execute,
-                console,
-                stream_budget,
-                card_budget,
-                &title_args,
-            )
+            run::run(&exe, unimplemented, strict, execute, console, budgets.0, budgets.1, &title_args, late_mods)
         }
-        Command::Prepare { exe, threads } => run::prepare(&exe, threads.map(std::num::NonZeroUsize::get)),
+        Command::Prepare { exe, threads, load, only, console } => {
+            wool_loader::report_unhandled_crashes();
+            first_start::prepare(&exe, threads.map(std::num::NonZeroUsize::get), load, &only, console.map(Into::into))
+        }
+        Command::FirstStartList { folders } => {
+            let (to, from) = folders.split_last().context("no folder to write the list into")?;
+            let from: Vec<&Path> = from.iter().map(PathBuf::as_path).collect();
+            let what = wool_hle::modules::d3d12x::ship_list(&from, to)?;
+            println!("{}: {what}", to.display());
+            Ok(())
+        }
         Command::Config => show_config(),
         Command::ZipLogs => ziplogs::run(),
-        #[cfg(windows)]
-        Command::NvProfile { mb, remove, exes, drop } => {
+        Command::NvProfile { mb, remove, exes, drop, driver_cache } => {
+            if driver_cache {
+                let status = wool_hle::nvprofile::command();
+                wool_core::logging::flush();
+                std::process::exit(status)
+            }
             let own = std::env::current_exe()
                 .ok()
                 .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
@@ -323,9 +681,101 @@ fn main() -> Result<()> {
     }
 }
 
+fn show_config() -> Result<()> {
+    let cfg = wool_core::Config::load()?;
+    let game = match &cfg.game_dir {
+        Some(p) if p.exists() => format!("{}", p.display()),
+        Some(p) => format!("{}  (does not exist)", p.display()),
+        None => "(not set)".to_owned(),
+    };
+    println!("game_dir    : {game}");
+    println!("cache_dir   : {}", cfg.cache_dir.display());
+    println!("data_dir    : {}", cfg.data_dir.display());
+    for p in cfg.game_dir.iter().chain([&cfg.cache_dir, &cfg.data_dir]) {
+        if let Err(e) = wool_core::ensure_outside_repo(p) {
+            println!("POLICY VIOLATION: {e}");
+        }
+    }
+    Ok(())
+}
+
+/// Paths given on the command line, or the game directory (`WOOL_GAME_DIR`).
+pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
+    if !paths.is_empty() {
+        return Ok(paths);
+    }
+    let game = wool_core::Config::load()?.game_dir;
+    anyhow::ensure!(game.is_some(), "no paths given and WOOL_GAME_DIR is not set");
+    Ok(game.into_iter().collect())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{parse_budget_mb, Cli};
+    use super::*;
+    use clap::error::ErrorKind;
+
+    #[test]
+    fn nvprofile_answers_to_nv_profile_too() {
+        for name in ["nvprofile", "nv-profile"] {
+            let cli = Cli::try_parse_from(["wool", name]).unwrap_or_else(|e| panic!("{name}: {e}"));
+            // With no option it asks for nothing to be written.
+            assert!(
+                matches!(&cli.command, Command::NvProfile { mb: None, remove: false, exes, drop, driver_cache: false }
+                    if exes.is_empty() && drop.is_empty()),
+                "{name}"
+            );
+            let help = Cli::try_parse_from(["wool", name, "--help"]).err().expect("subcommand help");
+            assert_eq!(help.kind(), ErrorKind::DisplayHelp, "{name}");
+        }
+        assert!(Cli::try_parse_from(["wool", "nv_profile"]).is_err());
+    }
+
+    /// The very words `nvheap` runs as administrator, and our papers give.
+    #[test]
+    fn the_shader_heap_options_are_taken_as_before() {
+        let args = ["wool", "nv-profile", "--mb", "2048", "--exe", "other.exe", "--drop-profile", "A (shader heap)", "--drop-profile", "B"];
+        match Cli::try_parse_from(args).map(|cli| cli.command) {
+            Ok(Command::NvProfile { mb: Some(2048), remove: false, exes, drop, driver_cache: false }) => {
+                assert_eq!(exes, ["other.exe"]);
+                assert_eq!(drop, ["A (shader heap)", "B"]);
+            }
+            Ok(_) => panic!("read as something else"),
+            Err(e) => panic!("{e}"),
+        }
+        assert!(Cli::try_parse_from(["wool", "nv-profile", "--remove"]).is_ok());
+        assert!(Cli::try_parse_from(["wool", "nv-profile", "--driver-cache", "--mb", "2048"]).is_err());
+    }
+
+    #[test]
+    fn the_launchers_preparation_and_the_list_are_taken() {
+        match Cli::try_parse_from(["wool", "prepare", "title.exe"]).map(|cli| cli.command) {
+            Ok(Command::Prepare { exe, threads: None, load: false, only, console: None }) => {
+                assert_eq!((exe.to_str(), only.len()), (Some("title.exe"), 0));
+            }
+            _ => panic!("wool prepare <exe>"),
+        }
+        for console in ["series-s", "series-x", "ps5-pro"] {
+            let taken = Cli::try_parse_from(["wool", "prepare", "title.exe", "--console", console]).map(|cli| cli.command);
+            assert!(matches!(taken, Ok(Command::Prepare { console: Some(_), .. })), "{console}");
+        }
+        assert!(Cli::try_parse_from(["wool", "first-start-list", "from", "to"]).is_ok());
+        assert!(Cli::try_parse_from(["wool", "first-start-list", "a", "b", "to"]).is_ok());
+        assert!(Cli::try_parse_from(["wool", "first-start-list", "to"]).is_err());
+    }
+
+    #[test]
+    fn nvprofile_alias_is_visible_in_help() {
+        let help = Cli::try_parse_from(["wool", "--help"]).err().expect("top-level help");
+        assert_eq!(help.kind(), ErrorKind::DisplayHelp);
+        let text = help.to_string();
+        assert!(text.split_whitespace().any(|word| word == "nvprofile"), "{text}");
+        assert!(text.contains("nv-profile"), "{text}");
+    }
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::{Cli, parse_budget_mb};
     use clap::Parser;
 
     #[test]
@@ -358,81 +808,62 @@ mod tests {
     }
 }
 
-fn show_config() -> Result<()> {
-    let cfg = wool_core::Config::load()?;
-    let game = match &cfg.game_dir {
-        Some(p) if p.exists() => format!("{}", p.display()),
-        Some(p) => format!("{}  (does not exist)", p.display()),
-        None => "(not set)".to_owned(),
-    };
-    let tag = wool_core::i18n::language();
-    let lang_name = wool_core::i18n::language_name(tag).unwrap_or(tag);
-    println!("language    : {tag} ({lang_name})");
-    println!("game_dir    : {game}");
-    println!("cache_dir   : {}", cfg.cache_dir.display());
-    println!("data_dir    : {}", cfg.data_dir.display());
-    for p in cfg.game_dir.iter().chain([&cfg.cache_dir, &cfg.data_dir]) {
-        if let Err(e) = wool_core::ensure_outside_repo(p) {
-            println!("POLICY VIOLATION: {e}");
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
-#[test]
-fn translate_requires_a_positive_worker_count() {
-    let zero = Cli::try_parse_from(["wool", "translate", "--jobs", "0"]);
-    assert_eq!(zero.err().unwrap().kind(), clap::error::ErrorKind::ValueValidation);
-    assert!(Cli::try_parse_from(["wool", "translate", "--jobs", "1"]).is_ok());
-    assert!(Cli::try_parse_from(["wool", "translate"]).is_ok());
-}
-
-/// Paths given on the command line, or the game directory (`WOOL_GAME_DIR`).
-pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
-    use anyhow::Context;
-
-    let paths = if paths.is_empty() {
-        vec![wool_core::Config::load()?.game_dir.context("no paths given and WOOL_GAME_DIR is not set")?]
-    } else {
-        paths
-    };
-    for root in &paths {
-        std::fs::metadata(root).with_context(|| format!("opening scan root {}", root.display()))?;
-    }
-    Ok(paths)
-}
-
-#[cfg(test)]
-#[test]
-fn scans_report_a_missing_root_even_when_another_exists() {
-    let file = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
-    let missing = file.join("missing");
-    assert!(default_paths(vec![file.clone()]).is_ok());
-    let err = default_paths(vec![file, missing.clone()]).unwrap_err();
-    assert!(err.to_string().contains(&*missing.to_string_lossy()));
-}
-
-/// Parses the diagnostic null-slot override. Trim shell-added whitespace, as other WOOL switches do.
-fn view_limit_from_env(value: Option<&str>) -> Option<u32> {
-    value.and_then(|value| value.trim().parse().ok())
-}
-
-#[cfg(test)]
-mod view_limit_tests {
-    use super::view_limit_from_env;
+mod mimalloc_option_tests {
+    use super::*;
 
     #[test]
-    fn view_limit_accepts_shell_whitespace() {
-        assert_eq!(view_limit_from_env(Some(" 1024 ")), Some(1024));
-        assert_eq!(view_limit_from_env(Some("1024 ")), Some(1024));
-        assert_eq!(view_limit_from_env(Some("\t1024\n")), Some(1024));
+    fn purge_delay_option_index_reads_its_default_and_round_trips() {
+        let original = unsafe { mi_option_get(MI_OPTION_PURGE_DELAY) };
+        if explicit_purge_delay().is_none() {
+            assert_eq!(original, MI_DEFAULT_PURGE_DELAY_MS);
+        }
+        unsafe { mi_option_set(MI_OPTION_PURGE_DELAY, 37) };
+        assert_eq!(unsafe { mi_option_get(MI_OPTION_PURGE_DELAY) }, 37);
+        unsafe { mi_option_set(MI_OPTION_PURGE_DELAY, original) };
+        assert_eq!(unsafe { mi_option_get(MI_OPTION_PURGE_DELAY) }, original);
+        drop(vec![1u8; 4 << 20]);
+        unsafe { mi_collect(true) };
     }
 
     #[test]
-    fn view_limit_ignores_missing_or_invalid_values() {
-        for value in [None, Some(""), Some("   "), Some("abc"), Some("4294967296")] {
-            assert_eq!(view_limit_from_env(value), None, "{value:?}");
+    fn only_hosts_up_to_16_gib_without_an_explicit_delay_lower_it() {
+        for (explicit, ram, lowered) in [
+            (None, Some(8), true),
+            (None, Some(15), true),
+            (None, Some(16), true),
+            (None, Some(17), false),
+            (None, Some(23), false),
+            (None, Some(31), false),
+            (None, Some(63), false),
+            (None, Some(0), false),
+            (None, None, false),
+            (Some("1000"), Some(15), false),
+            (Some("0"), Some(8), false),
+        ] {
+            assert_eq!(wants_low_ram_purge_delay(explicit, ram), lowered, "{explicit:?} {ram:?}");
         }
+    }
+
+    #[test]
+    fn post_warmup_collect_runs_and_reads_working_set() {
+        let held: Vec<Vec<u8>> = (0..64).map(|i| vec![i as u8; 64 << 10]).collect();
+        drop(held);
+        post_warmup_mimalloc_collect();
+        if cfg!(windows) {
+            assert!(private_working_set().is_some_and(|(_, bytes)| bytes > 0));
+        }
+    }
+
+    #[test]
+    fn working_set_samples_compare_only_when_both_read_one_counter() {
+        assert_eq!(
+            comparable_samples(Some(("private_ws", 900)), Some(("private_ws", 400))),
+            Some(("private_ws", 900, 400))
+        );
+        assert_eq!(comparable_samples(Some(("private_ws", 900)), Some(("pagefile", 400))), None);
+        assert_eq!(comparable_samples(Some(("pagefile", 900)), Some(("private_ws", 400))), None);
+        assert_eq!(comparable_samples(None, Some(("private_ws", 400))), None);
+        assert_eq!(comparable_samples(Some(("private_ws", 900)), None), None);
     }
 }

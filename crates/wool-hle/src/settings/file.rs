@@ -2,9 +2,12 @@
 //! headers, with `;` or `#` comments. Kept as its lines, so that a value
 //! changed from the menu replaces its one line and every comment stays.
 
-use wool_game::settings::{Page, SETTINGS, Setting, When};
+use wool_game::settings::{Page, SETTINGS, SHADOWS_ONCE, Setting, UNSAFE_IN_PLAY, WATER_ONCE, When};
 
 pub(super) struct File {
+    /// It began with a byte order mark, and how its lines end: written back so.
+    bom: bool,
+    newline: &'static str,
     lines: Vec<String>,
 }
 
@@ -48,6 +51,8 @@ impl File {
         // A byte order mark (an editor's "UTF-8 with BOM") would otherwise
         // stay on the first line and hide its key, as `controls.ini` skips it.
         File {
+            bom: text.starts_with('\u{FEFF}'),
+            newline: if text.contains("\r\n") { "\r\n" } else { "\n" },
             lines: text.trim_start_matches('\u{FEFF}').lines().map(str::to_owned).collect(),
         }
     }
@@ -113,8 +118,9 @@ impl File {
     }
 
     pub(super) fn text(&self) -> String {
-        let mut text = self.lines.join("\n");
-        text.push('\n');
+        let mut text = String::from(if self.bom { "\u{FEFF}" } else { "" });
+        text.push_str(&self.lines.join(self.newline));
+        text.push_str(self.newline);
         text
     }
 }
@@ -150,7 +156,7 @@ pub(super) fn values(setting: &Setting) -> String {
 pub(super) fn when(when: When) -> String {
     match when {
         When::Now => "Takes effect at once.".into(),
-        When::Reset => "Takes effect at once: the title makes its renderer's resources again.".into(),
+        When::Reset => "Changed in the menu it takes effect when the menu is left and the changes are saved.".into(),
         When::Start(why) => format!("Takes effect at the next start ({why})."),
     }
 }
@@ -165,25 +171,39 @@ pub(super) fn when_localized(when: When) -> String {
 }
 
 fn localize_start_reason(why: &str) -> &str {
-    let key = match why {
+    start_reason_key(why).map_or(why, wool_core::i18n::text)
+}
+
+/// The message key of a reason of `When::Start`; every reason has one.
+fn start_reason_key(why: &str) -> Option<&'static str> {
+    Some(match why {
         "the title makes its window and back buffers at this size once, at start" => "setting.start_reason.resolution",
         "no hook of the condition of the settings manager's update" => "setting.start_reason.no_update_hook",
         "neither DLSS nor FSR is there, or no hook of the title's frame reset" => "setting.start_reason.no_upscaler_or_reset",
-        _ => return why,
-    };
-    wool_core::i18n::text(key)
+        WATER_ONCE => "setting.start_reason.water",
+        SHADOWS_ONCE => "setting.start_reason.shadows",
+        UNSAFE_IN_PLAY => "setting.start_reason.unsafe",
+        "host GPU upload buffers are chosen once at device startup" => "setting.start_reason.upload",
+        "the experimental HUD frame reset is unavailable" => "setting.start_reason.hud",
+        "the title queries HDR capability once at startup" => "setting.start_reason.hdr",
+        "the title's code is patched for it once, before it runs" => "setting.start_reason.patched",
+        "the title's shaders are translated with it once, at start" => "setting.start_reason.shaders",
+        "Max Ray Tracing needs DLSS as long as the game runs" => "setting.start_reason.max_rt",
+        _ => return None,
+    })
 }
 
 /// The file as it is written when there is none: every option at its
-/// default, which leaves the title's own values.
+/// default, which leaves the title's own values but for the frame-rate cap.
 pub(super) fn default_text() -> String {
     let mut out = String::from(
         "; The compatibility layer's settings for this title: the title's graphics settings, which the
 ; console build has no menu for, and the layer's own options.
 ;
-; `default` leaves the title's own value (the layer's, for one of the layer's options): with every key at
-; default this file changes nothing. The menu over the game (F1) shows the same options and writes
-; each change here at once, keeping these comments. An environment variable that sets the same thing
+; `default` leaves the title's own value (the layer's, for the frame-rate cap, 60, and for one of the
+; layer's options). The menu over the game shows the same options and writes
+; each change here, keeping these comments: at once, or when the menu is left and it asks whether
+; to save them. An environment variable that sets the same thing
 ; (each option's comment names it) wins over this file. Unknown keys and values not listed are
 ; reported in the log and ignored.
 ",
@@ -198,7 +218,7 @@ pub(super) fn default_text() -> String {
             ),
         }
         out.push_str(&format!("[{}]\n", section(page)));
-        for s in SETTINGS.iter().filter(|s| s.page == page) {
+        for s in SETTINGS.iter().filter(|s| s.page == page && !s.later()) {
             out.push('\n');
             out.push_str(&format!("; {}. {}\n", s.label, s.about));
             let mut tail = format!("Values: {}. {}", values(s), when(s.when));
@@ -209,7 +229,7 @@ pub(super) fn default_text() -> String {
             out.push_str(&format!("{} = default\n", s.key));
         }
     }
-    // The layer's own keys (`super::LAYER_KEYS`), not in the menu.
+    // The layer's own keys (`super::layer`), not in the menu.
     out.push_str(
         "\n; Layer settings read at startup.\n\
          [layer]\n\
@@ -232,6 +252,33 @@ pub(super) fn default_text() -> String {
 mod tests {
     use super::*;
 
+    /// The menu says why an option waits in the player's language: every
+    /// reason of the table and of `Opt::when` has a message, and the English
+    /// one is the reason itself.
+    #[test]
+    fn every_start_reason_has_its_message() {
+        let mut reasons: Vec<&str> =
+            SETTINGS.iter().filter_map(|s| if let When::Start(why) = s.when { Some(why) } else { None }).collect();
+        assert!(reasons.contains(&SHADOWS_ONCE) && reasons.contains(&WATER_ONCE));
+        let src = include_str!("../settings.rs");
+        let src = &src[..src.find("mod tests").expect("its tests")];
+        reasons.extend(src.split("When::Start(\"").skip(1).map(|rest| rest.split('"').next().unwrap()));
+        let en = include_str!("../../../../locales/en.json");
+        for why in reasons {
+            let key = start_reason_key(why).unwrap_or_else(|| panic!("no message for: {why}"));
+            assert!(en.contains(&format!("\"{key}\": \"{why}\"")), "{key}");
+        }
+    }
+
+    /// Both ray-traced shadow options wait for the start.
+    #[test]
+    fn ray_traced_shadows_wait_for_the_start() {
+        for key in ["rt_local_shadows", "rt_directional_shadows"] {
+            let s = SETTINGS.iter().find(|s| s.key == key).unwrap();
+            assert_eq!(when(s.when), format!("Takes effect at the next start ({SHADOWS_ONCE})."));
+        }
+    }
+
     #[test]
     fn a_byte_order_mark_does_not_hide_the_first_line() {
         // Notepad's "UTF-8 with BOM" and PowerShell 5's `-Encoding UTF8`
@@ -240,6 +287,11 @@ mod tests {
         let entries: Vec<(&str, &str)> = file.entries().map(|e| (e.key, e.value)).collect();
         assert_eq!(entries, [("upscaler", "fsr"), ("reflex", "on")]);
         assert_eq!(file.strays().count(), 0);
+
+        // Written back as it came, mark and line ends too.
+        for text in ["\u{FEFF}[picture]\r\nupscaler = fsr\r\n", "[picture]\nupscaler = fsr\n"] {
+            assert_eq!(File::parse(text).text(), text);
+        }
 
         let commented = File::parse("\u{FEFF}; The settings\n[picture]\n");
         assert_eq!(commented.strays().count(), 0);

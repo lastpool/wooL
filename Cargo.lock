@@ -3,6 +3,12 @@
 version = 4
 
 [[package]]
+name = "adler2"
+version = "2.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
+
+[[package]]
 name = "aho-corasick"
 version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -404,7 +410,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d045de693cb712d0b22c6a64be5b953f67b3ce00ab5ad3dd5d8b441886ab8e1a"
 dependencies = [
  "quote",
- "syn 3.0.10",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -569,6 +575,12 @@ name = "equivalent"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
+
+[[package]]
+name = "fast-bcpack"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "36114b8e8d6cb7ce2321b4374279e3d2f4160b83ddd597f693a46bfa581bd75f"
 
 [[package]]
 name = "fastrand"
@@ -1329,6 +1341,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2d4139bb28d14ad1facf21d5eb8825051b326e172d216b39f6d31df53cc97862"
 dependencies = [
  "libmimalloc-sys",
+]
+
+[[package]]
+name = "miniz_oxide"
+version = "0.8.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1fa76a2c86f704bdb222d66965fb3d63269ce38518b83cb0575fca855ebb6316"
+dependencies = [
+ "adler2",
 ]
 
 [[package]]
@@ -3062,12 +3083,11 @@ dependencies = [
 
 [[package]]
 name = "wool"
-version = "0.1.3"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "blake3",
  "clap",
- "iced-x86",
  "memchr",
  "mimalloc",
  "tracing",
@@ -3075,31 +3095,45 @@ dependencies = [
  "windows-sys 0.61.2",
  "wool-core",
  "wool-game",
+ "wool-gpu",
  "wool-hle",
  "wool-loader",
+ "wool-modman",
  "wool-pe",
+ "wool-recomp",
  "wool-shader",
  "wool-tracy",
- "zlib-rs",
+ "wool-ultrawide",
 ]
 
 [[package]]
 name = "wool-core"
-version = "0.1.3"
+version = "0.5.0"
 dependencies = [
  "anyhow",
+ "ring",
  "thiserror 2.0.21",
  "tracing",
  "tracing-subscriber",
 ]
 
 [[package]]
+name = "wool-deflate"
+version = "0.5.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "wool-formats"
-version = "0.1.3"
+version = "0.5.0"
+dependencies = [
+ "fast-bcpack",
+]
 
 [[package]]
 name = "wool-game"
-version = "0.1.3"
+version = "0.5.0"
 dependencies = [
  "memchr",
  "thiserror 2.0.21",
@@ -3113,17 +3147,17 @@ dependencies = [
 
 [[package]]
 name = "wool-gpu"
-version = "0.1.3"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "blake3",
  "cc",
+ "smallvec",
  "tracing",
  "windows",
  "windows-sys 0.61.2",
  "wool-core",
  "wool-formats",
- "wool-gpu",
  "wool-pipeline",
  "wool-shader",
  "wool-tracy",
@@ -3132,7 +3166,7 @@ dependencies = [
 
 [[package]]
 name = "wool-hle"
-version = "0.1.3"
+version = "0.5.0"
 dependencies = [
  "blake3",
  "opus-pure",
@@ -3140,10 +3174,12 @@ dependencies = [
  "windows",
  "windows-sys 0.61.2",
  "wool-core",
+ "wool-deflate",
  "wool-formats",
  "wool-game",
  "wool-gpu",
  "wool-loader",
+ "wool-opus",
  "wool-pe",
  "wool-tracy",
  "zlib-rs",
@@ -3151,9 +3187,8 @@ dependencies = [
 
 [[package]]
 name = "wool-launcher"
-version = "0.1.3"
+version = "0.5.0"
 dependencies = [
- "ring",
  "serde",
  "serde_json",
  "sha2",
@@ -3161,13 +3196,14 @@ dependencies = [
  "windows",
  "wool-core",
  "wool-game",
+ "wool-modman",
  "wry",
  "zlib-rs",
 ]
 
 [[package]]
 name = "wool-loader"
-version = "0.1.3"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -3181,8 +3217,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "wool-modman"
+version = "0.5.0"
+dependencies = [
+ "zlib-rs",
+]
+
+[[package]]
+name = "wool-opus"
+version = "0.5.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "wool-pe"
-version = "0.1.3"
+version = "0.5.0"
 dependencies = [
  "object",
  "thiserror 2.0.21",
@@ -3190,7 +3240,7 @@ dependencies = [
 
 [[package]]
 name = "wool-pipeline"
-version = "0.1.3"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -3200,8 +3250,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "wool-recomp"
+version = "0.5.0"
+dependencies = [
+ "blake3",
+ "tracing",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "wool-shader"
-version = "0.1.3"
+version = "0.5.0"
 dependencies = [
  "blake3",
  "thiserror 2.0.21",
@@ -3213,11 +3272,18 @@ dependencies = [
 
 [[package]]
 name = "wool-tracy"
-version = "0.1.3"
+version = "0.5.0"
 dependencies = [
  "tracy-client",
  "tracy-client-sys",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "wool-ultrawide"
+version = "0.5.0"
+dependencies = [
+ "miniz_oxide",
 ]
 
 [[package]]

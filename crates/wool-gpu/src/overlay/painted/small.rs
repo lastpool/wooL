@@ -1,7 +1,8 @@
 //! The small performance panel: a pill on the panels' ground with the frame rate, bars of the
 //! last frames' times, then unless hidden the frame time and the 1 % low. With frame generation
 //! on, the rate is the screen's (generated frames included) and a chip marks it with the factor
-//! and the title's own rate; the frame time, the bars and the low stay the title's.
+//! and the title's own rate; the frame time, the bars and the low stay the title's. While it
+//! stands still, the reason goes last (`crate::fgstill`).
 
 use super::super::panels::{self, Part};
 use super::canvas::Canvas;
@@ -34,6 +35,7 @@ const VALUE: Type = Type(15.0, 600, 0.0);
 const UNIT: Type = Type(11.0, 600, 0.0);
 const LOW_MARK: Type = Type(11.0, 600, 0.04);
 const CHIP: Type = Type(11.5, 700, 0.0);
+const NOTE: Type = Type(12.0, 600, 0.0);
 
 /// The pill for a screen `height` pixels high, premultiplied.
 pub(super) fn paint(s: &Snapshot, height: u32) -> Canvas {
@@ -60,6 +62,9 @@ pub(super) fn paint_with(s: &Snapshot, height: u32, ground: bool) -> Canvas {
     }
     if let Some(chip) = chip_w {
         wide += GAP + chip;
+    }
+    if let Some(why) = s.still {
+        wide += GAP + units(NOTE, why.text());
     }
     wide += PAD_RIGHT;
 
@@ -90,6 +95,10 @@ pub(super) fn paint_with(s: &Snapshot, height: u32, ground: bool) -> Canvas {
         let ch = 24.0 * k;
         c.rounded((x, y0 + 11.0 * k, chip * k, ch), ch / 2.0, |_, _| (GOLD, if now { 0.14 } else { 0.07 }));
         line(27.18).put(&mut c, x + 10.0 * k, CHIP, if now { Ink(GOLD, 1.0) } else { FAINT }, &g);
+        x += chip * k;
+    }
+    if let Some(why) = s.still {
+        line(27.4).put(&mut c, x + GAP * k, NOTE, Ink(GOLD, 1.0), why.text());
     }
     c
 }

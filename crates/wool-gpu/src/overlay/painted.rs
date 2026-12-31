@@ -1,9 +1,10 @@
 //! The small performance panel, painted: the frame thread only records frame times ([`frame`]); a
 //! thread of its own paints the panel twice a second (GDI, Windows' own fonts) into a picture the
 //! overlay blends over the output. The drawing is the author's own, ported from his panels for
-//! VIctory and Darner (`painted/*`).
+//! two earlier loaders (`painted/*`).
 
 mod canvas;
+mod card;
 mod fps;
 mod medium;
 mod paint;
@@ -123,6 +124,7 @@ impl Recorder {
             frame_ms: if title > 0.0 { 1000.0 / title } else { 0.0 },
             low1_fps: lows.map_or(0.0, |[ms, _, _]| 1000.0 / f64::from(ms)),
             generation: (times, amd),
+            still: crate::fgstill::why(),
             // (Through Streamline our presents are the title's: the generated ones are its own.)
             screen_fps: if times > 1 && streamline {
                 title * f64::from(times)
@@ -339,6 +341,21 @@ pub(crate) fn show_progress(p: &progress::Progress) {
     }));
 }
 
+/// A painter for a small card ([`card`]).
+pub(super) fn card(title: &str, line: &str, bad: bool) -> super::Painter {
+    let (title, line) = (title.to_owned(), line.to_owned());
+    Arc::new(move |w, h| {
+        let canvas = card::paint(&title, &line, bad, (w, h));
+        Some((canvas.w, canvas.h, straight(&canvas.px)))
+    })
+}
+
+/// The room for its shadow around a small card, in pixels: the card itself is that much inside its
+/// picture, as a corner panel is on the sides away from the corner.
+pub(super) fn card_shadow_room(height: u32) -> u32 {
+    card::shadow_room(height) as u32
+}
+
 /// Premultiplied RGBA bytes as straight-alpha pixels.
 fn straight(px: &[u8]) -> Vec<[u8; 4]> {
     px.chunks_exact(4)
@@ -472,6 +489,7 @@ mod tests {
                 frame_ms: 17.2,
                 low1_fps: 49.0,
                 generation: (2, false),
+                still: None,
                 screen_fps: 116.0,
                 counted: true,
                 times: (0..small::TRACED).map(|i| if i == 24 { 31.0 } else { wave(i) }).collect(),
@@ -492,6 +510,7 @@ mod tests {
             cap: 60.0,
             shown: Some(116.0),
             generation: 2,
+            still: None,
             times: (0..120).map(|i| match i { 50 => 31.0, 88 => 38.0, _ => wave(i) }).collect(),
             lows: Some([20.4, 24.4, 38.0]),
             busy: Some(92.0),
@@ -514,12 +533,46 @@ mod tests {
             frame_ms: 17.2,
             low1_fps: 49.0,
             generation: (0, false),
+            still: None,
             screen_fps: 58.0,
             counted: true,
             times: (0..small::TRACED).map(|i| if i == 24 { 31.0 } else { wave(i) }).collect(),
             dip: false,
             height: h,
         }
+    }
+
+    /// The small card in each language, the panels and the shaders' card at 1440p, each as straight
+    /// RGBA in `card-{name}-{w}x{h}.rgba` in `WOOL_PANEL_PICTURES`.
+    #[test]
+    fn card_pictures() {
+        let Some(dir) = std::env::var_os("WOOL_PANEL_PICTURES") else {
+            return;
+        };
+        let write = |name: &str, c: &canvas::Canvas| {
+            let bytes: Vec<u8> = straight(&c.px).into_iter().flatten().collect();
+            std::fs::write(std::path::Path::new(&dir).join(format!("card-{name}-{}x{}.rgba", c.w, c.h)), bytes).expect("written");
+        };
+        use wool_core::i18n::{format as say, text};
+        for lang in ["en", "de", "es", "fr", "pl", "pt-BR", "ru", "tr", "zh-CN", "zh-TW"] {
+            wool_core::i18n::set_language(Some(lang));
+            let hide = say("alert.hide", &[&"F11"]);
+            let shown = [
+                ("f9", text("overlay.report_saved").to_owned(), text("overlay.report_where").to_owned(), false),
+                ("bad", say("alert.vram.title", &[&"15.2", &"15.4"]), format!("{} {hide}", text("alert.vram.fix")), true),
+                ("rt", text("look.max_rt.stopped_title").to_owned(), format!("{} {hide}", text("look.max_rt.stopped")), true),
+            ];
+            for (name, title, line, bad) in &shown {
+                write(&format!("{name}-{lang}"), &card::paint(title, line, *bad, (2560, 1440)));
+            }
+        }
+        wool_core::i18n::set_language(Some("en"));
+        let pill = Snapshot { fps: 54.0, generation: (2, false), screen_fps: 108.0, ..sample_pill(1440) };
+        write("f2-small", &small::paint(&pill, 1440));
+        write("f2-medium", &medium::paint(&sample_medium(1440)));
+        write("shaders", &progress::paint(&progress::Progress { made: 23036, of: 60621, left: Some(170), waiting: true }, 1440));
+        write("shaders-pill", &progress::paint(&progress::Progress { made: 18, of: 30, left: None, waiting: false }, 1440));
+        wool_core::i18n::set_language(None);
     }
 
     /// The medium panel on a purple ground, as `medium-{w}x{h}.ppm` in `WOOL_PANEL_PICTURES`,
@@ -536,6 +589,25 @@ mod tests {
         for t in [0, 60, 150, 300, 450, 600, 950] {
             over_ground(&dir, &format!("open-{t}.ppm"), &opening(&sample_medium(1080), &figures, t as f32), (1920, 1080));
         }
+    }
+
+    /// The panels while frame generation stands still, in each language, as `still-*.ppm` there.
+    #[test]
+    fn standing_still_pictures() {
+        use crate::fgstill::Why;
+        let Some(dir) = std::env::var_os("WOOL_PANEL_PICTURES") else {
+            return;
+        };
+        for lang in ["en", "de", "ru", "fr", "zh-CN"] {
+            wool_core::i18n::set_language(Some(lang));
+            for (name, why) in [("window", Why::Window), ("nothing", Why::Nothing)] {
+                let pill = Snapshot { fps: 54.0, generation: (2, false), screen_fps: 54.0, still: Some(why), ..sample_pill(1080) };
+                over_ground(&dir, &format!("still-{name}-small-{lang}.ppm"), &small::paint(&pill, 1080), (1920, 1080));
+                let card = Medium { rate: Some((54.0, 18.5)), shown: Some(54.0), still: Some(why), ..sample_medium(1080) };
+                over_ground(&dir, &format!("still-{name}-medium-{lang}.ppm"), &medium::paint(&card), (1920, 1080));
+            }
+        }
+        wool_core::i18n::set_language(None);
     }
 
     /// `canvas` in the panels' corner of a purple ground `w` by `h`, written as a PPM.

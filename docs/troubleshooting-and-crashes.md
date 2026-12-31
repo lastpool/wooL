@@ -31,8 +31,7 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash using
   - Make sure **Resizable BAR** is enabled in BIOS and Windows **Hardware-Accelerated GPU Scheduling (HAGS)** is on.
 - **NVIDIA, removal minutes into play with the shader heap already set:** a log line `no breadcrumbs (... 0x887A0004)` is *not* the reason (it only means device-removed data was off); the reason is the `0x887A0005` after it. To find which part of the layer goes with the removal, try one switch at a time (see the top of this page), each until it crashes or clearly outlasts the usual time:
   1. `set WOOL_D3D12_DRED=1` — no change in behaviour; the log then names the command and faulting address. Attach that log to your report. If it says no list was in flight and no page fault, the device was removed outside wooL's command lists: check the shader heap above first.
-  2. `set WOOL_BYTE_VIEWS=0` — buffer views by element instead of the 1.620 byte-offset views.
-  3. `set WOOL_SHADER_REPLACE=0` — no replacement shaders (first start rebuilds the affected pipelines).
+  2. `set WOOL_SHADER_REPLACE=0` — no replacement shaders (first start rebuilds the affected pipelines).
 
   The first switch that makes the removal go away names the suspect. The log also names Windows' TDR settings (`TdrLevel`, `TdrDelay`, `TdrDdiDelay`), and warns when a GPU hang would freeze the PC or blue-screen it instead of ending the run with a device removal.
 - **On AMD GPUs (e.g., RX 6700 XT / 6900 XT / 7000 / 9000; untested):**
@@ -122,9 +121,13 @@ Match the **`+0x...`** offset after `dll` to the table below:
   1. On 6–8 GB cards use a Series S `.bat` (not Series X) and lower **Texture detail** (`F1` → Memory) to save VRAM.
   2. On 16 GB RAM PCs, give Windows a page file of 16 GB or more on an SSD.
 
+### `+0x2f1edf` — Crashes in Play, Mostly With Much Going On (a Gunfight)
+- **Most Likely Cause:** (Not proven, and only if the second line of the stack, `#1`, is `+0x4a63d7f`: the title comes here from 37 places.) A mistake of the title's own. One part of a character's motion keeps the plain address of its request in a list. When the list grows it moves, and the part goes on using the old place, which may hold anything by then.
+- **Fix:** wooL corrects the address whenever the list moves. The log says `kept request fix: on` at the start and how often it had to, and each report has the counts. If the game still ends here with the fix on, please send the report (`reports\...-crash\`).
+
 ### `+0x2215c35` or `+0x23cf683` — Freeze for 30 Seconds Followed by Crash
 - **Exact Cause:** The title's 30-second hang watchdog fired because the main loop stalled (usually heavy first-time shader compilation or disk I/O stall).
-- **To see what stalled:** `set WOOL_STACKS_AT_KILL=1` prints every thread's stack at the kill. **To ride out a stall:** `set WOOL_TITLE_WATCHDOG=0` tells the watchdog to quit (a real hang then no longer ends by itself).
+- **To ride out a stall:** `set WOOL_TITLE_WATCHDOG=0` tells the watchdog to quit (a real hang then no longer ends by itself).
 - **Fix:** Simply relaunch — already-compiled pipeline blobs in `wooL\cache` are kept, so the next start picks up right where it left off.
 
 ---
@@ -154,7 +157,7 @@ Match the **`+0x...`** offset after `dll` to the table below:
 - **Stuck in First-Person View After an Update:**
   - It's a saved setting, not your save file: press **F1** or **F3** (or click the right stick briefly) to toggle it back, or set `first_person = off` in `data\7952987A\settings.ini` (F1 → Controls → *First-person view* also shows its state). An accidental F3 press is the usual cause.
 - **Pixelated / Blocky Shadows (Worse Above 1080p):**
-  - Try in order: **Ray-traced local shadows** on **Low** (`F1` → Experimental → Shadows), `series-s.cmd` (its shadow setup differs), and F1 → Memory → *Texture detail* at full. If the blocks appear only while pipelines are still compiling at launch and clear after a minute, that's pipeline warm-up, not settings. Still blocky afterwards? Attach `zip-logs` — we need the first `refused`/`dropped` lines.
+  - Try in order: **Ray-traced local shadows** on **Low** (`F1` → Experimental → Shadows), **Light** in the launcher (its shadow setup differs), and F1 → Memory → *Texture detail* at full. If the blocks appear only while pipelines are still compiling at launch and clear after a minute, that's pipeline warm-up, not settings. Still blocky afterwards? Attach `zip-logs` — we need the first `refused`/`dropped` lines.
   - **NVIDIA sun-shadow workaround (e.g. RTX 3080 Ti, Series X & S):** if coarse square shadow blocks persist on sunlit surfaces, set `directional_screen_space_shadow_quality = 0`, `rt_directional_shadows = low`, and `shadow_soft_shadows = low` in `data\7952987A\settings.ini`.
 - **Stutter Every 5 Seconds / Progressive Slowdown & Audio Crackle Over Time:**
   - **Update to v1.1.8+**, which removes the blocking 5-second GPU `settle()` hitch (`#464`), fixes the progressive host RAM leak (`#795`/`#826`), decouples XMA audio decoding from mixer stalls (`#515`), and adds `WOOL_AUDIO_LOCK=1` (`#860`).

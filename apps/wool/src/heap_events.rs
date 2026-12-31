@@ -5,7 +5,7 @@
 //! for the build is `wool_game::hooks::HeapEvents`. What the feed does
 //! with a range is its own.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
@@ -13,9 +13,16 @@ use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 use wool_game::hooks::{Function, HeapEvents, ViewItems};
 use wool_hle::heapfeed::{self, Event};
 
+mod view_guard;
+
 /// The build's table and the image's base, set before the first detour is
 /// placed.
 static TABLE: OnceLock<(HeapEvents, usize)> = OnceLock::new();
+
+thread_local! {
+    /// Reused on the update thread: the card-owned frame-heap ranges at each flip.
+    static CARD_RANGES: RefCell<Vec<(usize, usize)>> = RefCell::new(Vec::with_capacity(3));
+}
 
 /// The functions as they were, one per hook, by the indices below.
 static ORIGINALS: [AtomicUsize; 18] = [const { AtomicUsize::new(0) }; 18];
@@ -172,28 +179,63 @@ impl Marks {
     }
 }
 
+/// `WOOL_SKIP_TITLE_CLWB` (on unless `0`, `off`, `false` or `no`): while
+/// the heap is fed, `xmem_cache_writeback_range` is not run after its range
+/// is heard ([`written_back`]). Read once, when the hooks go in.
+fn skip_title_clwb() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| skip_title_clwb_asked(std::env::var("WOOL_SKIP_TITLE_CLWB").ok().as_deref()))
+}
+
+fn skip_title_clwb_asked(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| ["0", "off", "false", "no"].iter().any(|s| v.trim().eq_ignore_ascii_case(s)))
+}
+
+/// What `xmem_cache_writeback_range(address, len)` returns: its first
+/// instruction is `lea rax, [rdx + rcx - 1]` and nothing after it writes
+/// `rax` (the loop is `and rcx, -64`, then `clwb [rcx]`, `add rcx, 64`,
+/// `cmp rcx, rax`, `jbe`, and `ret`), so the address of the range's last
+/// byte, wrapping as the `lea` does.
+const fn writeback_result(address: usize, len: usize) -> u64 {
+    address.wrapping_add(len).wrapping_sub(1) as u64
+}
+
 /// In place of `xmem_cache_writeback_range(address, len)`: the range is
 /// final; a range from the current base of a heap the job writes back is
 /// the job's (no other writer starts there), and its end is that heap's
-/// mark. Then the function.
+/// mark. Then the function, unless the heap is fed and
+/// [`skip_title_clwb`]: all the function does is `clwb` each cache line of
+/// the range, which on the console hands CPU-written lines to the GPU. Here
+/// the range is ordinary memory whose bytes the feed has just been told
+/// of, the instruction changes nothing a later read returns, it orders no
+/// store (nothing after it waits on an `sfence` for it), and running it
+/// costs a pass over the range that may also put every line out of the
+/// cache. With the feed off, or before the table is set, the function runs
+/// as it was.
 extern "system" fn written_back(address: usize, len: usize) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(usize, usize) -> u64 = unsafe { original(WRITEBACK) };
     if !heapfeed::on() {
         return original(address, len);
     }
-    if let Some((t, image)) = TABLE.get() {
-        if len > 0 {
-            heapfeed::written(address, len, Event::WriteBack);
+    let Some((t, image)) = TABLE.get() else {
+        return original(address, len);
+    };
+    if len > 0 {
+        heapfeed::written(address, len, Event::WriteBack);
+    }
+    let f = &t.frame_heaps;
+    for (i, &heap) in f.written_back.iter().enumerate() {
+        // SAFETY: the title's global, eight bytes per heap.
+        let base: usize = unsafe { global(image + f.base + size_of::<u64>() * heap) };
+        if base != 0 && base == address {
+            MARKS.job_wrote(i, base, address + len);
         }
-        let f = &t.frame_heaps;
-        for (i, &heap) in f.written_back.iter().enumerate() {
-            // SAFETY: the title's global, eight bytes per heap.
-            let base: usize = unsafe { global(image + f.base + size_of::<u64>() * heap) };
-            if base != 0 && base == address {
-                MARKS.job_wrote(i, base, address + len);
-            }
-        }
+    }
+    // (The feed asked again: an announcement that found it cannot be fed
+    // turns it off for good, and from then on the function runs.)
+    if skip_title_clwb() && heapfeed::on() {
+        return writeback_result(address, len);
     }
     original(address, len)
 }
@@ -207,6 +249,7 @@ extern "system" fn flipping() -> u64 {
     let original: extern "system" fn() -> u64 = unsafe { original(FLIP) };
     // The tick's frame is built: its number goes to the render thread.
     wool_hle::reflex::frame_built();
+    view_guard::flipped();
     if !heapfeed::on() {
         return original();
     }
@@ -225,6 +268,7 @@ extern "system" fn flipping() -> u64 {
 
 /// The names of the frame heaps' buffers, by heap and buffer slot, for the
 /// check's report.
+#[cfg(feature = "diagnostics")]
 const FRAME_HEAP_BUFFERS: [[&str; 3]; 6] = [
     ["frame heap 0, buffer 0", "frame heap 0, buffer 1", "frame heap 0, buffer 2"],
     ["frame heap 1, buffer 0", "frame heap 1, buffer 1", "frame heap 1, buffer 2"],
@@ -233,6 +277,14 @@ const FRAME_HEAP_BUFFERS: [[&str; 3]; 6] = [
     ["frame heap 4, buffer 0", "frame heap 4, buffer 1", "frame heap 4, buffer 2"],
     ["frame heap 5, buffer 0", "frame heap 5, buffer 1", "frame heap 5, buffer 2"],
 ];
+
+/// Adds one live card-owned frame-heap range to the reusable scratch list.
+#[inline]
+fn push_card_range(cards: &mut Vec<(usize, usize)>, buffer: usize, size: usize) {
+    if buffer != 0 && size != 0 {
+        cards.push((buffer, buffer + size));
+    }
+}
 
 /// # Safety
 /// `t` is the table of the image at `image`, whose frame heaps and pool are
@@ -254,44 +306,67 @@ unsafe fn flip_ranges(t: &HeapEvents, image: usize) {
             heapfeed::written(start, end - start, Event::Flip);
         }
     }
-    let mut cards = Vec::with_capacity(f.cards.len() * f.buffer_slots);
-    for &heap in &f.cards {
-        // SAFETY: by the contract, a u32 per heap each and the heap's
-        // buffer slots.
-        unsafe {
-            let count = (global::<u32>(image + f.counts + size_of::<u32>() * heap) as usize).min(f.buffer_slots);
-            let size = global::<u32>(image + f.sizes + size_of::<u32>() * heap) as usize;
-            for slot in 0..count {
-                let buffer: usize = global(image + f.buffers + f.buffer_stride * heap + size_of::<u64>() * slot);
-                if buffer != 0 && size != 0 {
-                    cards.push((buffer, buffer + size));
+    CARD_RANGES.with(|scratch| {
+        let mut cards = scratch.borrow_mut();
+        cards.clear();
+        for &heap in &f.cards {
+            // SAFETY: by the contract, a u32 per heap each and the heap's
+            // buffer slots.
+            unsafe {
+                let count = (global::<u32>(image + f.counts + size_of::<u32>() * heap) as usize)
+                    .min(f.buffer_slots);
+                let size = global::<u32>(image + f.sizes + size_of::<u32>() * heap) as usize;
+                for slot in 0..count {
+                    let buffer: usize = global(
+                        image + f.buffers + f.buffer_stride * heap + size_of::<u64>() * slot,
+                    );
+                    push_card_range(&mut cards, buffer, size);
                 }
             }
         }
-    }
-    heapfeed::cards_own(&cards);
-    // The heap's parts by name, for the check's report: every buffer of
-    // frame heaps 1 to 5 and the gpupool region.
-    let mut parts = Vec::with_capacity(FRAME_HEAP_BUFFERS.len() * f.buffer_slots + 1);
-    for (heap, names) in FRAME_HEAP_BUFFERS.iter().enumerate().skip(1) {
-        // SAFETY: by the contract, as above.
-        unsafe {
-            let count = (global::<u32>(image + f.counts + size_of::<u32>() * heap) as usize).min(f.buffer_slots);
-            let size = global::<u32>(image + f.sizes + size_of::<u32>() * heap) as usize;
-            for (slot, &name) in names.iter().enumerate().take(count) {
-                let buffer: usize = global(image + f.buffers + f.buffer_stride * heap + size_of::<u64>() * slot);
-                if buffer != 0 && size != 0 {
-                    parts.push(heapfeed::Region { name, from: buffer, to: buffer + size });
+        heapfeed::cards_own(&cards);
+    });
+    // These names are consumed only by the diagnostic heap comparison. Do
+    // not build and drop this per-frame vector in ordinary release builds.
+    #[cfg(feature = "diagnostics")]
+    {
+        let mut parts = Vec::with_capacity(FRAME_HEAP_BUFFERS.len() * f.buffer_slots + 1);
+        for (heap, names) in FRAME_HEAP_BUFFERS.iter().enumerate().skip(1) {
+            // SAFETY: by the contract, as above.
+            unsafe {
+                let count = (global::<u32>(image + f.counts + size_of::<u32>() * heap) as usize)
+                    .min(f.buffer_slots);
+                let size = global::<u32>(image + f.sizes + size_of::<u32>() * heap) as usize;
+                for (slot, &name) in names.iter().enumerate().take(count) {
+                    let buffer: usize = global(
+                        image + f.buffers + f.buffer_stride * heap + size_of::<u64>() * slot,
+                    );
+                    if buffer != 0 && size != 0 {
+                        parts.push(heapfeed::Region {
+                            name,
+                            from: buffer,
+                            to: buffer + size,
+                        });
+                    }
                 }
             }
         }
+        // SAFETY: by the contract: the gpupool region's address and size.
+        let (pool, bytes) = unsafe {
+            (
+                global::<usize>(image + f.gpupool),
+                global::<u64>(image + f.gpupool_size) as usize,
+            )
+        };
+        if pool != 0 && bytes != 0 {
+            parts.push(heapfeed::Region {
+                name: "the gpupool region",
+                from: pool,
+                to: pool + bytes,
+            });
+        }
+        heapfeed::regions(&parts);
     }
-    // SAFETY: by the contract: the gpupool region's address and size.
-    let (pool, bytes) = unsafe { (global::<usize>(image + f.gpupool), global::<u64>(image + f.gpupool_size) as usize) };
-    if pool != 0 && bytes != 0 {
-        parts.push(heapfeed::Region { name: "the gpupool region", from: pool, to: pool + bytes });
-    }
-    heapfeed::regions(&parts);
     let tp = &t.transient;
     // SAFETY: by the contract.
     let (pool, bytes) = unsafe { (global::<usize>(image + tp.pool_base), global::<u64>(image + tp.pool_size) as usize) };
@@ -1569,5 +1644,123 @@ pub fn heap_events(blake3_hex: &str, base: usize) {
         }
     }
     heapfeed::hooked();
+    // Bounded probe guard on `frameheap_view_finish_fill_items`'s item fill
+    // (`title+0x50EB750`); `WOOL_VIEW_FINISH_GUARD=0` disables.
+    // SAFETY: mapped title image; no title thread runs yet.
+    unsafe { view_guard::install(blake3_hex, base) };
     tracing::debug!("hook: heap events: all 17 hooks in; the title's statements that a range of the graphics heap is written are heard");
+    if skip_title_clwb() {
+        tracing::debug!(
+            "hook: xmem_cache_writeback_range: its clwb loop is not run while the heap is fed (WOOL_SKIP_TITLE_CLWB=0 runs it)"
+        );
+    } else {
+        tracing::info!("hook: xmem_cache_writeback_range: its clwb loop runs as the title wrote it (WOOL_SKIP_TITLE_CLWB=0)");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{push_card_range, skip_title_clwb_asked, writeback_result, CARD_RANGES};
+
+    #[test]
+    fn skipped_writeback_returns_what_the_titles_lea_leaves_in_rax() {
+        // `lea rax, [rdx + rcx - 1]` with rcx the address and rdx the length.
+        assert_eq!(writeback_result(0x2_4000_0000, 0x1000), 0x2_4000_0fff);
+        assert_eq!(writeback_result(0x2_4000_003f, 2), 0x2_4000_0040);
+        assert_eq!(writeback_result(0x2_4000_0000, 0x0AE0_0000), 0x2_4ADF_FFFF);
+        // A length of zero (the title's loop still writes one line back):
+        // the byte before the address.
+        assert_eq!(writeback_result(0x2_4000_0040, 0), 0x2_4000_003f);
+        // Wrapping as the `lea` does, never a panic on a title thread.
+        assert_eq!(writeback_result(0, 0), u64::MAX);
+        assert_eq!(writeback_result(usize::MAX, 2), 0);
+    }
+
+    #[test]
+    fn title_clwb_is_skipped_unless_asked_not_to() {
+        for on in [None, Some(""), Some("1"), Some("on"), Some("yes"), Some("anything")] {
+            assert!(skip_title_clwb_asked(on), "{on:?}");
+        }
+        for off in ["0", " 0 ", "off", "OFF", "false", "no"] {
+            assert!(!skip_title_clwb_asked(Some(off)), "{off:?}");
+        }
+    }
+
+    const INPUTS: [(usize, usize); 5] = [
+        (0x1000, 0x100),
+        (0, 0x200),
+        (0x2000, 0),
+        (0x3000, 0x80),
+        (0x4000, 0x40),
+    ];
+
+    #[test]
+    fn card_ranges_filter_null_entries_and_reuse_capacity() {
+        CARD_RANGES.with(|scratch| {
+            let mut scratch = scratch.borrow_mut();
+            for _ in 0..2 {
+                scratch.clear();
+                for (buffer, size) in INPUTS {
+                    push_card_range(&mut scratch, buffer, size);
+                }
+                assert_eq!(
+                    scratch.as_slice(),
+                    &[(0x1000, 0x1100), (0x3000, 0x3080), (0x4000, 0x4040)]
+                );
+            }
+
+            let capacity = scratch.capacity();
+            for _ in 0..10_000 {
+                scratch.clear();
+                for (buffer, size) in INPUTS {
+                    push_card_range(&mut scratch, buffer, size);
+                }
+            }
+            assert_eq!(
+                scratch.capacity(),
+                capacity,
+                "repeated frame flips must not grow the scratch vector"
+            );
+        });
+    }
+
+    #[test]
+    #[ignore = "manual release A/B benchmark"]
+    fn benchmark_card_range_scratch_reuse() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        const FRAMES: usize = 1_000_000;
+
+        let started = Instant::now();
+        let mut fresh_total = 0usize;
+        for _ in 0..FRAMES {
+            let mut fresh = Vec::with_capacity(3);
+            for (buffer, size) in INPUTS {
+                push_card_range(&mut fresh, black_box(buffer), black_box(size));
+            }
+            fresh_total += black_box(fresh).len();
+        }
+        let fresh_ms = started.elapsed().as_secs_f64() * 1000.0;
+
+        let started = Instant::now();
+        let mut reused_total = 0usize;
+        for _ in 0..FRAMES {
+            CARD_RANGES.with(|scratch| {
+                let mut scratch = scratch.borrow_mut();
+                scratch.clear();
+                for (buffer, size) in INPUTS {
+                    push_card_range(&mut scratch, black_box(buffer), black_box(size));
+                }
+                reused_total += black_box(&scratch).len();
+            });
+        }
+        let reused_ms = started.elapsed().as_secs_f64() * 1000.0;
+
+        assert_eq!(fresh_total, reused_total);
+        assert_eq!(reused_total, FRAMES * 3);
+        println!(
+            "card-range scratch A/B ({FRAMES} flips): fresh Vec = {fresh_ms:.2} ms; reused Vec = {reused_ms:.2} ms"
+        );
+    }
 }

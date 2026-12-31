@@ -9,17 +9,46 @@
 //! better ones, and a host has kinds: cores with a larger shared cache, or
 //! cores of a faster class.
 //!
+//! The title's job workers can have other processors than its other threads
+//! ([`job_mask`]). By itself this is so on one kind of host, a processor of two
+//! like halves with eight cores and more in each (5950X, 7950X, 9950X;
+//! [`like_half`]): the workers have the other half, and the threads that update
+//! and record a frame the first. `WOOL_JOB_CORES` says otherwise: `title` keeps
+//! them with the title's other threads everywhere, `other` and `both` are the
+//! other half alone or too, wherever there is one, and `all` is a hybrid's spare
+//! slower cores too.
+//!
 //! `WOOL_CORES` says what is done:
-//! - `fast`, the default: the threads that run the title are bound to the
-//!   host's better cores ([`better`]), with the layer's threads that do a
-//!   frame's work beside them, and the title's masks are not passed on: the
-//!   host's scheduler spreads those threads over those cores. Every other
-//!   thread runs on all the processors the process was started with, so
-//!   that compiles and writes do not take processors from the title's
-//!   threads while the others idle: the layer's pipeline workers, its
-//!   writers and watchers, the emulated console units (storage, XMA), and
-//!   the host libraries' threads (the host D3D12's, the card driver's, the
-//!   host's thread pool). The process itself is not bound: a thread's mask
+//! - `ccd` (default, also `auto`): on multi-CCD AMD hosts whose preferred L3
+//!   domain alone gives the console's fourteen processors (16-core 7950X3D /
+//!   9950X3D: the V-Cache CCD; 5950X / 7950X / 9950X: the first CCD
+//!   with fourteen allowed processors), the
+//!   title's threads and the layer's frame and audio workers share that one
+//!   L3 domain, as `fast` placed them in 0.3.0, so the producer/consumer
+//!   hand-offs of every frame never cross the Infinity Fabric and never wait
+//!   on a CCD the host's V-Cache driver parks. Only background decompression
+//!   and in-world pipeline compiles move to the other CCD (at least eight of
+//!   its processors), where they cannot evict the frame's L3 or preempt its
+//!   threads. Smaller dual-CCD parts (12-core 6+6, whose preferred CCD gives
+//!   only twelve processors) keep `split`. Single-CCD (7800X3D, 9800X3D)
+//!   and hybrid hosts are placed exactly as `fast`.
+//! - `split`: on multi-CCD AMD hosts the title keeps
+//!   its preferred L3 domain. When at least eight other logical processors
+//!   of the same fast class remain, the layer's frame and audio workers run
+//!   there, along with background decompression and in-world compiles.
+//!   Otherwise placement is the same as `fast`. A hybrid's E-cores never
+//!   count toward the split. `WOOL_SMT_POLICY` still controls soft CPU sets.
+//! - `fast`: the threads that run the title are bound to the
+//!   host's better cores ([`better`]) when those give at least the console's
+//!   fourteen processors (a 6P+8E or 8P+16E hybrid's twelve or eight P-core
+//!   processors would be oversubscribed: there the title's threads stay free
+//!   of hard affinity). On Intel hybrids with 20 or more P + ring E processors
+//!   and a smaller P pool, hybrid-auto soft-selects the P pool for identified
+//!   Render and Subrender workers. On hard-bound hosts the title shares
+//!   its processors with the layer's frame and audio workers. The host's
+//!   scheduler spreads them over those cores, ignoring the title's masks.
+//!   Background workers have a separate policy below. Host libraries and
+//!   driver threads retain the process mask. The process itself is not bound: a thread's mask
 //!   must lie inside its process's. A new thread starts with its process's
 //!   mask, not its creator's (on Windows; Wine's server does the same), so
 //!   each thread is bound by itself, before it runs anything of its own:
@@ -40,6 +69,10 @@
 //!   is not a Windows thread: it takes its creator's mask (Linux), which is
 //!   all of the process's processors unless a bound thread created it. A host
 //!   whose cores are all alike to the process binds nothing.
+//! - `no-lpe`: like `fast`, with a soft CPU-set preference for P and ring E
+//!   cores when the title has no hard binding and at least fourteen processors
+//!   remain after excluding LP-E cores.
+//! - `primary`: like `fast`, with one allowed hardware thread per selected core.
 //! - `title`: the process is not bound, and a mask of console processors is
 //!   translated: each console processor is one host core, taken in the
 //!   host's order, and the thread may run on every hardware thread of the
@@ -50,11 +83,37 @@
 //!   traces.) A host that cannot give each console processor
 //!   a core of its own gets no placement.
 //! - `free`: nothing is bound and no mask is passed on.
+//!
+//! Outside `free` (unless forced with `WOOL_BG_ECORES=1`), spare efficiency
+//! cores covered by L3 on a hybrid host can take the
+//! layer's background decompression and in-world pipeline workers
+//! (`WOOL_BG_ECORES=0` keeps them everywhere), whether or not the title's
+//! threads are bound (after LMB, GPL-3.0-or-later).
+//!
+//! Title threads started through the title's thread trampoline are known by
+//! their real entry ([`SetThreadPriority`]): the Render and Subrender
+//! recording threads ask for `HIGHEST` (+2) and SysDependency job workers
+//! drop from +2 to `NORMAL`, so background jobs stop preempting command-list
+//! recording (LMB's priority-inversion fix, GPL-3.0-or-later).
+//!
+//! `WOOL_AUDIO_CORES` defaults to `fast` (follow the frame pool). `primary`
+//! avoids SMT siblings for audio alone and `all` leaves layer audio workers unbound.
+//! With `WOOL_CORES=title`, title audio threads keep their translated masks
+//! even when `WOOL_AUDIO_CORES=primary` is set.
+//! `WOOL_AUDIO_MMCSS=1` opts APU, DSP and time-critical title threads into
+//! Pro Audio. XMA decoders retain their separate `WOOL_AUDIO_PRIORITY` policy.
+//!
+//! The threads that run the title (its main thread, the threads its images
+//! create, the layer's threads that run title code) in every mode, and the
+//! layer's frame threads where they are bound, opt out of Windows 11 EcoQoS
+//! one by one as they start ([`full_speed`]; `WOOL_DISABLE_ECOQOS=0` leaves
+//! them to the process's own opt-out).
 #![allow(non_snake_case)]
 // Title code calls this through its import table, passing pointers the real
 // API would trust.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering::Relaxed;
@@ -62,6 +121,7 @@ use std::sync::{Mutex, OnceLock};
 
 use crate::modules::files::host;
 use crate::{HleModule, hle_export};
+use windows_sys::Win32::System::Threading::THREAD_PRIORITY_TIME_CRITICAL;
 
 /// `GROUP_AFFINITY`.
 #[repr(C)]
@@ -178,6 +238,10 @@ fn classed_cores() -> Result<Vec<(u8, u64)>, NoCores> {
 /// unioned and disable `fast` placement. Pick the lowest-numbered domain only
 /// when it can provide all console processors; otherwise preserve the union.
 fn largest_cache_mask(caches: &[(u64, u64)], fast: u64) -> u64 {
+    cache_mask_for_process(caches, fast, u64::MAX)
+}
+
+fn cache_mask_for_process(caches: &[(u64, u64)], fast: u64, allowed: u64) -> u64 {
     let largest = caches
         .iter()
         .filter(|(_, mask)| *mask & fast != 0)
@@ -194,62 +258,114 @@ fn largest_cache_mask(caches: &[(u64, u64)], fast: u64) -> u64 {
     masks.sort_unstable();
     masks.dedup();
     masks.sort_unstable_by_key(|mask| mask.trailing_zeros());
-    if masks.len() > 1
-        && let Some(mask) = masks
-            .iter()
-            .copied()
-            .find(|mask| mask.count_ones() >= CONSOLE_PROCESSORS as u32)
-    {
-        return mask;
+    if masks.len() > 1 {
+        // Prefer a usable domain among equally large caches. Keep the full
+        // mask so select_cores can distinguish a clipped CCD from a small
+        // intact one. If none qualify, retain the original fallback.
+        for available in [allowed, u64::MAX] {
+            if let Some(mask) = masks.iter().copied().find(|mask| {
+                (mask & available).count_ones() >= CONSOLE_PROCESSORS as u32
+            }) {
+                return mask;
+            }
+        }
     }
     masks.into_iter().fold(0, |all, mask| all | mask)
+}
+
+fn fastest_mask(cores: &[(u8, u64)]) -> Option<u64> {
+    let fastest = cores.iter().map(|core| core.0).max()?;
+    Some(cores.iter().filter(|core| core.0 == fastest).fold(0, |all, core| all | core.1))
+}
+
+/// Only known processors sharing L3 with a fast core qualify for offload.
+fn shared_l3_mask(cores: &[(u8, u64)], caches: &[(u64, u64)], fast: u64) -> u64 {
+    let known = cores.iter().fold(0, |all, &(_, mask)| all | mask);
+    caches.iter()
+        .filter(|&&(size, mask)| size != 0 && mask & fast != 0)
+        .fold(0, |all, &(_, mask)| all | (mask & known))
 }
 
 /// The host's better cores, as a mask of their processors: of its cores of
 /// the fastest class, those under the largest third-level cache where cache
 /// sizes differ, or one sufficiently large domain when equal-sized L3 caches
-/// span multiple CCDs; otherwise all of that class. `None` where the host
+/// span multiple CCDs; otherwise all of that class. Also return the L3
+/// coverage of the fast cores for background placement. `None` where the host
 /// does not describe its cores or has several processor groups.
-fn better() -> Option<u64> {
+fn better(cores: &[(u8, u64)], allowed: u64) -> Option<(u64, u64, u64, Vec<(u64, u64)>)> {
     /// A cache's entry: its level at 8, its size at 12, its processors'
     /// mask at 40 and their group at 48.
     const ENTRY: usize = 56;
-    let cores = classed_cores().ok()?;
-    let fastest = cores.iter().map(|core| core.0).max()?;
-    let fast = cores.iter().filter(|core| core.0 == fastest).fold(0, |all, core| all | core.1);
+    let fast = fastest_mask(cores)?;
     // (size, the processors under it) of each third-level cache over them.
     let caches: Vec<(u64, u64)> = described(CACHE)
         .unwrap_or_default()
         .iter()
         .filter(|entry| entry.len() >= ENTRY && entry[8] == 3 && word(entry, 48, 2) == 0)
         .map(|entry| (word(entry, 12, 4), word(entry, 40, 8)))
-        .filter(|cache| cache.1 & fast != 0)
         .collect();
-    let under = largest_cache_mask(&caches, fast);
-    Some(if under & fast != 0 { under & fast } else { fast })
+    let under = if mode() == Mode::Ccd {
+        cache_mask_for_process(&caches, fast, allowed)
+    } else {
+        largest_cache_mask(&caches, fast)
+    };
+    let preferred = if under & fast != 0 { under & fast } else { fast };
+    // A second equal-class cache domain is not an efficiency core.
+    let shared_l3 = shared_l3_mask(cores, &caches, fast);
+    Some((preferred, fast, shared_l3, caches))
 }
 
+// Adapted from VODKA v0.8.0 / LMB v0.7.0, GPL-3.0-or-later
 /// What `WOOL_CORES` asks for (the module's text).
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
+    /// `ccd` (default): multi-CCD AMD hosts keep every frame thread on one L3
+    /// domain and offload only background work to the other CCD
+    /// ([`select_cores`]); otherwise `split`.
+    Ccd,
+    Split,
     Fast,
+    /// `no-lpe`: as `fast`, and where the title's threads are not hard-bound
+    /// on a 3-tier hybrid (Core Ultra 185H/285H), they and the
+    /// layer's frame threads are soft-kept off the L3-less SoC LP-E cores
+    /// with `SetThreadSelectedCpuSets` (never a hard affinity). Opt-in.
+    NoLpe,
+    Primary,
     Title,
     Free,
+}
+
+// Adapted from NEAT v0.2.0 (clemthohere/NEAT-Xbox-compatibility-layer), GPL-3.0-or-later
+fn parse_mode(raw: Option<&str>) -> Option<Mode> {
+    match raw.unwrap_or_default().trim().to_ascii_lowercase().as_str() {
+        "" | "auto" | "ccd" => Some(Mode::Ccd),
+        "split" => Some(Mode::Split),
+        "fast" => Some(Mode::Fast),
+        // Wave 13B: after LMB v0.7.0 Mode::NoLpe, GPL-3.0-or-later.
+        "no-lpe" | "nolpe" | "no_lpe" => Some(Mode::NoLpe),
+        "primary" => Some(Mode::Primary),
+        "title" => Some(Mode::Title),
+        "free" => Some(Mode::Free),
+        _ => None,
+    }
 }
 
 /// The mode, read when first asked ([`start`]).
 fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
     *MODE.get_or_init(|| {
-        let mode = match std::env::var("WOOL_CORES").as_deref().map(str::trim) {
-            Ok("title") => Mode::Title,
-            Ok("free") => Mode::Free,
-            Ok("fast") | Err(_) => Mode::Fast,
-            Ok(other) => {
-                tracing::warn!("thread placement: WOOL_CORES={other} is none of fast, title and free; fast is used");
-                Mode::Fast
-            }
-        };
+        let raw = std::env::var("WOOL_CORES").ok();
+        let mode = parse_mode(raw.as_deref()).unwrap_or_else(|| {
+            tracing::warn!(?raw, "thread placement: unknown WOOL_CORES, using fast (ccd, split, fast, no-lpe, primary, title or free)");
+            Mode::Fast
+        });
+        // Other vendors can have multiple L3 domains without Ryzen CCDs.
+        use wool_core::thread_policy::{CpuVendor, cpu_vendor};
+        if (matches!(mode, Mode::Ccd | Mode::Split) && cpu_vendor() != CpuVendor::Amd)
+            || (mode == Mode::NoLpe && cpu_vendor() != CpuVendor::Intel)
+        {
+            return Mode::Fast;
+        }
         if mode == Mode::Free {
             tracing::info!("thread placement: WOOL_CORES=free; nothing is bound");
         }
@@ -257,55 +373,392 @@ fn mode() -> Mode {
     })
 }
 
-/// Reads the mode and, in [`Mode::Fast`], which processors threads are
+/// Reads the mode and, in split, fast or primary mode, which processors threads are
 /// bound to, and has the layer's frame threads bound as they start. Called
 /// once, before any title code runs.
 pub fn start() {
-    if bound_to().is_some() {
+    let selected = placement();
+    // The GPU's auto policy only calls the frame callback on large hybrids.
+    // A real split needs it on homogeneous CCDs too. Keep explicit translator
+    // overrides, especially WOOL_THIN_CORES=all, and all non-split hosts intact.
+    #[cfg(windows)]
+    if selected.layer.is_some() && auto_translators(std::env::var("WOOL_THIN_CORES").ok().as_deref()) {
+        // SAFETY: Windows supports concurrent environment access. This process
+        // hasn't started any title lists or cached the translator policy yet.
+        unsafe { std::env::set_var("WOOL_THIN_CORES", "fast") };
+    }
+    if let Some(frame) = selected.frame_threads {
+        wool_gpu::set_frame_threads(frame);
         wool_gpu::on_frame_thread(frame_thread);
         #[cfg(feature = "diagnostics")]
         wool_gpu::on_report(report);
     }
+    // Background placement is independent of the title binding.
+    if background_ecores_mask().is_some() {
+        wool_gpu::on_background_thread(bind_background_ecores);
+    }
+    // A run that measures the job workers' places both ways (`WOOL_AB`).
+    if job_cores().is_some() {
+        wool_gpu::on_ab_turn("WOOL_JOB_CORES", job_workers_go);
+    }
 }
 
-/// The processors the title's threads and the layer's frame threads are
-/// bound to (the module's text): in [`Mode::Fast`] the host's better cores
-/// within the process's processors, where they are fewer than those;
-/// otherwise none, and nothing is bound.
+#[cfg(any(windows, test))]
+fn auto_translators(raw: Option<&str>) -> bool {
+    raw.is_none_or(|value| value.trim().is_empty() || value.trim().eq_ignore_ascii_case("auto"))
+}
+
+static BACKGROUND_MASK: AtomicU64 = AtomicU64::new(0);
+
+fn spare_cores(allowed: u64, fast: u64) -> u64 {
+    let slow = allowed & !fast;
+    if slow.count_ones() >= 4 && (allowed & fast).count_ones() >= 4 { slow } else { 0 }
+}
+
+fn background_ecores_allowed(free: bool, asked: Option<&str>) -> bool {
+    let asked = asked.unwrap_or_default().trim();
+    (!free || asked == "1") && !["0", "off", "false", "no"].iter().any(|v| asked.eq_ignore_ascii_case(v))
+}
+
+fn background_ecores_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = std::env::var("WOOL_BG_ECORES").ok();
+        let free = std::env::var("WOOL_CORES").ok().is_some_and(|v| v.trim().eq_ignore_ascii_case("free"));
+        background_ecores_allowed(free, asked.as_deref())
+    })
+}
+
+fn background_ecores_mask() -> Option<usize> {
+    if !background_ecores_enabled() {
+        return None;
+    }
+    let bg = BACKGROUND_MASK.load(Relaxed);
+    if bg.count_ones() >= 4 {
+        Some(bg as usize)
+    } else {
+        None
+    }
+}
+
+/// Background processors available for offload (E-cores or the separate layer pool).
+pub(crate) fn background_ecores_count() -> usize {
+    background_ecores_mask().map_or(0, |m| m.count_ones() as usize)
+}
+
+// Coordinator: call placement::bind_split_background(background) in run.rs background_worker before POLICY.
+/// With soft CPU sets the GPU's single background callback is already
+/// registered by the app. Also enforce the hard partition on split hosts.
+/// Hybrid and single-CCD workers keep their existing soft policy alone.
+pub fn bind_split_background(background: bool) {
+    let selected = placement();
+    if matches!(mode(), Mode::Ccd | Mode::Split) && (selected.layer.is_some() || selected.offload.is_some()) {
+        bind_background_ecores(background);
+    }
+}
+
+/// Bind the current background worker to the separate layer pool or the
+/// hybrid's spare E-cores. Undo the binding when bulk loading resumes.
+pub(crate) fn bind_background_ecores(ecores_only: bool) {
+    let Some(bg_mask) = background_ecores_mask() else { return };
+    // Restore the worker's original affinity on bulk loads. Its inherited
+    // mask may be narrower than the process-wide mask.
+    thread_local! { static OLD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+    let previous = OLD.get();
+    if ecores_only == (previous != 0) { return; }
+    let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
+    let old = set(current_thread(), if ecores_only { bg_mask } else { previous });
+    if old == 0 {
+        tracing::debug!("thread placement: background affinity request declined");
+        return;
+    }
+    OLD.set(if ecores_only { old } else { 0 });
+    static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if ecores_only && !LOGGED.swap(true, Relaxed) {
+        tracing::info!(
+            processors = listed(bg_mask as u64),
+            count = bg_mask.count_ones(),
+            "thread placement: background decompression & in-world pipeline workers offloaded to background processors (WOOL_BG_ECORES=1)"
+        );
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Placement {
+    /// Title mask. Frame threads share it unless a split is active.
+    bound: Option<usize>,
+    /// Separate frame pool only when the topology allows a hard split.
+    layer: Option<usize>,
+    title_primary: Option<usize>,
+    primary: Option<usize>,
+    physical: usize,
+    /// Logical processors of the frame pool in split, fast or primary mode where
+    /// it differs from the process's: the bound mask's, or the better cores'
+    /// when too few to bind (still the pool `<=12T` guards and pool sizing use).
+    frame_threads: Option<usize>,
+    /// `no-lpe`: the processors (P + ring E) title and frame threads are
+    /// soft-kept on when they are not hard-bound ([`no_lpe_mask`]).
+    no_lpe: Option<u64>,
+    /// Soft P-core selection for identified title recording threads only.
+    recording: Option<u64>,
+    /// `ccd`: the other CCD's processors, for background decompression and
+    /// in-world pipeline compiles only, while every frame thread shares
+    /// `bound`'s L3 domain.
+    offload: Option<u64>,
+    /// `offload`, where the title's job workers have it by themselves ([`like_half`]).
+    job_half: Option<u64>,
+}
+
+// The two 20T desktops have different P pools (12 LPs on 6 SMT cores,
+// 8 LPs on 8 non-SMT cores). Never infer the P mask from a thread count,
+// compress the entire title onto it, or promote a restricted remnant.
+fn recording_pool(selected: Placement, allowed: u64, fast: u64, background: u64) -> Option<u64> {
+    (selected.bound.is_none()
+        && selected.layer.is_none()
+        && selected.physical >= 6
+        && fast.count_ones() >= 8
+        && selected.frame_threads == Some(fast.count_ones() as usize)
+        && fast & allowed == fast
+        && background.count_ones() >= 8
+        && (fast | background).count_ones() >= 20)
+        .then_some(fast)
+}
+
+/// The soft CPU-set mask `WOOL_CORES=no-lpe` keeps threads on: the processors
+/// sharing an L3 with the P-cores, when the host has LP-E cores outside it and
+/// the rest still give the console's processors. After LMB v0.7.0
+/// `no_lpe_plan` + `leaves_the_console_its_processors`, GPL-3.0-or-later.
+fn no_lpe_mask(
+    is_hybrid: bool,
+    p_l3_mask: u64,
+    lpe_mask: u64,
+    ring_e_present: bool,
+    allowed: u64,
+) -> Option<u64> {
+    let non_lpe = p_l3_mask & allowed;
+    let lpe = lpe_mask & allowed;
+    (is_hybrid
+        && ring_e_present
+        && lpe != 0
+        && non_lpe != allowed
+        && non_lpe.count_ones() >= CONSOLE_PROCESSORS as u32)
+        .then_some(non_lpe)
+}
+
+fn placement() -> Placement {
+    static CHOSEN: OnceLock<Placement> = OnceLock::new();
+    *CHOSEN.get_or_init(chosen)
+}
+
 fn bound_to() -> Option<usize> {
-    static BOUND: OnceLock<Option<usize>> = OnceLock::new();
-    *BOUND.get_or_init(|| if mode() == Mode::Fast { chosen() } else { None })
+    placement().bound
 }
 
-fn chosen() -> Option<usize> {
+pub(crate) fn physical_fast_cores() -> usize {
+    physical_or_estimate(placement().physical, effective_frame_threads())
+}
+
+fn physical_or_estimate(physical: usize, logical: usize) -> usize {
+    // Without topology, assume two SMT siblings rather than oversizing the DSP pool.
+    if physical == 0 { (logical / 2).max(1) } else { physical }
+}
+
+fn select_cores(cores: &[(u8, u64)], allowed: u64, preferred: u64, fast: u64, mode: Mode) -> Placement {
+    // A process may have only the second sibling, or only a different L3 domain.
+    let mut title = preferred & allowed;
+    if title == 0 {
+        title = fast & allowed;
+    }
+    if title == 0 {
+        title = allowed;
+    }
+    // Adapted from NEAT 62c1a15. Only the other fastest-class processors
+    // are eligible. An asymmetric 6+6 X3D can split even though its larger
+    // cache serves fewer than the console's fourteen logical processors.
+    let rest = fast & allowed & !title;
+    let multi_ccd = matches!(mode, Mode::Ccd | Mode::Split)
+        && rest.count_ones() >= 8
+        && cores.iter().all(|&(_, mask)| mask & !fast == 0);
+    // `ccd`: a preferred L3 domain that alone gives the console's processors
+    // keeps the title and the layer's frame threads together (the render
+    // thread's lists are translated, relayed and submitted by them every
+    // frame), and the other CCD takes background work only.
+    let colocate = mode == Mode::Ccd && multi_ccd && title.count_ones() >= CONSOLE_PROCESSORS as u32;
+    // A process affinity override may expose just one sibling on the
+    // preferred CCD. Don't squeeze the title onto that remnant.
+    let split = multi_ccd
+        && !colocate
+        && (title == preferred || title.count_ones() >= CONSOLE_PROCESSORS as u32);
+    let frame = if split { rest } else { title };
+    let primaries = |mask: u64| {
+        cores.iter().fold(0, |all, &(_, siblings)| {
+            let available = siblings & mask;
+            all | (available & available.wrapping_neg())
+        })
+    };
+    let primary = primaries(frame);
+    let title_primary = if split { primaries(title) } else { primary };
+    let restrict = |mask: u64| (mask != 0 && mask != allowed).then_some(mask as usize);
+    // After LMB (GPL-3.0-or-later) placement_for_topology.
+    // Outside a split, keep the engine's protection against oversubscribing
+    // small P-core pools. Primary remains an explicit one-thread-per-core opt-in.
+    let bound = match mode {
+        Mode::Ccd | Mode::Split if split => restrict(title),
+        Mode::Ccd | Mode::Split | Mode::Fast | Mode::NoLpe => {
+            restrict(title).filter(|mask| mask.count_ones() as usize >= CONSOLE_PROCESSORS)
+        }
+        Mode::Primary => restrict(primary).or_else(|| restrict(frame)),
+        Mode::Title | Mode::Free => None,
+    };
+    let layer = split.then_some(frame as usize);
+    let frame_threads = match mode {
+        Mode::Ccd | Mode::Split | Mode::Fast | Mode::NoLpe | Mode::Primary => {
+            layer.or(bound).or_else(|| restrict(frame)).map(|mask| mask.count_ones() as usize)
+        }
+        Mode::Title | Mode::Free => None,
+    };
+    Placement {
+        bound,
+        layer,
+        title_primary: restrict(title_primary).or(bound),
+        primary: restrict(primary),
+        physical: primary.count_ones() as usize,
+        frame_threads,
+        no_lpe: None,
+        recording: None,
+        offload: (colocate && bound.is_some()).then_some(rest),
+        job_half: None,
+    }
+}
+
+/// The other half of a processor whose two halves are alike: as much third-level
+/// cache each, and eight cores and more of `usable` in each. There the job
+/// workers have it to themselves but for background work, and a frame of a busy
+/// street took 2 ms less (16 cores, 2026-12-29). `None` everywhere else: where one
+/// half has the larger cache, a job's data is better off in it; six cores are too
+/// few for thirteen workers; and three halves or more were never measured.
+fn like_half(cores: &[(u8, u64)], caches: &[(u64, u64)], usable: u64, selected: Placement) -> Option<u64> {
+    use wool_core::thread_policy::{CcdLayout, classify_ccd_layout};
+    const CORES: usize = 8;
+    let (title, other) = (selected.bound? as u64, selected.offload?);
+    let alike = matches!(classify_ccd_layout(caches, usable), Some(CcdLayout::Symmetric { domains: 2, .. }));
+    let enough = |half: u64| cores.iter().filter(|&&(_, siblings)| siblings & half != 0).count() >= CORES;
+    (alike && enough(title) && enough(other)).then_some(other)
+}
+
+fn chosen() -> Placement {
+    let cores = classed_cores().unwrap_or_default();
+    let unbound_mode = matches!(mode(), Mode::Title | Mode::Free);
+    let unbound_topology = |background: usize| {
+        if unbound_mode && !cores.is_empty() {
+            wool_gpu::list::set_stream_topology(cores.len(), background);
+        }
+    };
     let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
     let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
     let (mut allowed, mut system) = (0usize, 0usize);
     if get(process, &mut allowed, &mut system) == 0 {
+        unbound_topology(0);
         tracing::warn!("thread placement: the host would not say the process's processors; nothing is bound");
-        return None;
+        return Placement::default();
     }
-    let Some(better) = better() else {
+    let Some((better, fast, shared_l3, caches)) = better(&cores, allowed as u64) else {
+        unbound_topology(0);
         tracing::info!("thread placement: the host does not describe its cores in one group; nothing is bound");
-        return None;
+        return Placement::default();
     };
-    // (Inside what the process was started with.)
-    let wanted = better & allowed as u64;
-    if wanted == 0 || wanted == allowed as u64 {
-        tracing::info!(
-            processors = listed(allowed as u64),
-            "thread placement: the host's cores are all alike to the process; nothing is bound"
-        );
-        return None;
+    // Decoupled from `selected.bound` (sister B4): spare E-cores
+    // take background workers in every mode, bound title threads or not.
+    let mut selected = select_cores(&cores, allowed as u64, better, fast, mode());
+    selected.job_half = like_half(&cores, &caches, fast & allowed as u64, selected);
+    if mode() == Mode::NoLpe && selected.bound.is_none() {
+        selected.no_lpe = wool_core::thread_policy::hybrid_topology().and_then(|t| {
+            no_lpe_mask(t.is_hybrid, t.p_l3_mask, t.lpe_mask, !t.ring_e_lps.is_empty(), allowed as u64)
+        });
+        match selected.no_lpe {
+            Some(mask) => tracing::info!(
+                non_lpe = listed(mask),
+                lpe_excluded = listed(allowed as u64 & !mask),
+                "thread placement: WOOL_CORES=no-lpe; title and frame threads soft-kept off LP-E cores"
+            ),
+            None => tracing::info!(
+                "thread placement: WOOL_CORES=no-lpe; no LP-E cores to exclude (or too few others), placed as fast"
+            ),
+        }
     }
+    // Apply the four-spare threshold after excluding LP-E and unrelated
+    // cache domains. An AMD split or CCD offload already names its own
+    // equal-class pool.
+    let background = match (selected.layer, selected.offload) {
+        (Some(layer), _) => layer as u64,
+        (None, Some(offload)) => offload,
+        (None, None) => spare_cores(allowed as u64 & shared_l3, fast),
+    };
+    if let (Some(offload), Some(frame)) = (selected.offload, selected.bound) {
+        let ccd = wool_core::thread_policy::classify_ccd_layout(&caches, fast & allowed as u64);
+        tracing::info!(
+            ccd = ccd.map_or("unknown", |c| c.as_str()),
+            frame = listed(frame as u64),
+            background = listed(offload),
+            l3 = %caches
+                .iter()
+                .map(|&(size, mask)| format!("{} MiB over {}", size >> 20, listed(mask)))
+                .collect::<Vec<_>>()
+                .join("; "),
+            "thread placement: multi-CCD host; title and layer frame threads share one L3 domain \
+             (the V-Cache CCD on X3D), background decompression and in-world compiles use the other CCD \
+             (WOOL_CORES=split restores the hard frame split)"
+        );
+    }
+    use wool_core::thread_policy::{self, CpuVendor, SmtPolicyMode};
+    if mode() == Mode::Fast
+        && thread_policy::cpu_vendor() == CpuVendor::Intel
+        && thread_policy::mode() == SmtPolicyMode::HybridAuto
+    {
+        selected.recording = recording_pool(selected, allowed as u64, fast, background);
+    }
+    BACKGROUND_MASK.store(background, Relaxed);
+    let background = background_ecores_mask().map(|m| listed(m as u64));
+    if unbound_mode {
+        unbound_topology(background_ecores_count());
+        if background.is_some() {
+            tracing::info!(?background, "thread placement: title threads free; background workers offloaded to E-cores");
+        }
+        return selected;
+    }
+    let physical = selected.physical;
+    // Split decompression shares the translator pool, and a CCD offload pool
+    // is of the frame cores' own class. Neither is a spare E-core pool for
+    // the list scheduler's streaming-pressure decisions.
+    let spare = if selected.layer.is_some() || selected.offload.is_some() { 0 } else { background_ecores_count() };
+    wool_gpu::list::set_stream_topology(physical, spare);
+    let Some(wanted) = selected.bound else {
+        match selected.frame_threads {
+            Some(frame) => tracing::info!(
+                better = listed(better & allowed as u64),
+                recording = ?selected.recording.map(listed),
+                frame,
+                ?background,
+                "thread placement: the better cores give fewer than the console's {CONSOLE_PROCESSORS} processors; \
+                 title threads are not hard-bound (the host scheduler prefers them)"
+            ),
+            None => tracing::info!(
+                processors = listed(allowed as u64),
+                ?background,
+                "thread placement: the host's cores are all alike to the process; nothing is bound"
+            ),
+        }
+        return selected;
+    };
     tracing::info!(
-        bound = listed(wanted),
+        bound = listed(wanted as u64),
+        layer = listed(selected.layer.unwrap_or(wanted) as u64),
+        split = selected.layer.is_some(),
         free = listed(allowed as u64),
-        "thread placement: the title's threads and the layer's frame threads are bound to the host's better cores \
-         as each starts; every other thread (pipeline compiles, the layer's writers, storage and XMA, the host \
-         libraries' threads) runs on all of the process's processors"
+        ?background,
+        "thread placement: selected title and background processors"
     );
-    Some(wanted as usize)
+    selected
 }
 
 /// Whose a bound thread is.
@@ -319,9 +772,23 @@ enum Side {
 /// the host refused.
 static BOUND_THREADS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
-/// Binds `thread` to [`bound_to`]'s processors, if any.
+/// Bind each worker to its side of the chosen placement.
 fn bind(thread: *mut c_void, side: Side) {
-    let Some(mask) = bound_to() else { return };
+    let selected = placement();
+    let mask = match side {
+        Side::Title => selected.bound,
+        Side::Layer => selected.layer.or(selected.bound),
+    };
+    let Some(mask) = mask else {
+        if let Some(no_lpe) = selected.no_lpe {
+            let label = match side {
+                Side::Title => "title-no-lpe",
+                Side::Layer => "frame-no-lpe",
+            };
+            bind_soft(thread, side, no_lpe, label);
+        }
+        return;
+    };
     let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
     if set(thread, mask) == 0 {
         if BOUND_THREADS[2].fetch_add(1, Relaxed) == 0 {
@@ -335,20 +802,298 @@ fn bind(thread: *mut c_void, side: Side) {
     BOUND_THREADS[side as usize].fetch_add(1, Relaxed);
 }
 
+/// Soft CPU sets for a thread without a hard binding.
+/// After LMB v0.7.0, GPL-3.0-or-later.
+fn bind_soft(thread: *mut c_void, side: Side, mask: u64, label: &'static str) {
+    use wool_core::thread_policy::{PlacementOutcome, apply_soft_cpuset_mask_to_thread};
+    match apply_soft_cpuset_mask_to_thread(thread, label, mask) {
+        PlacementOutcome::Applied => {
+            BOUND_THREADS[side as usize].fetch_add(1, Relaxed);
+        }
+        PlacementOutcome::TemporarilyIneligible => {}
+        PlacementOutcome::Unsupported | PlacementOutcome::ApiError => {
+            if BOUND_THREADS[2].fetch_add(1, Relaxed) == 0 {
+                tracing::warn!(
+                    error = %std::io::Error::last_os_error(),
+                    label,
+                    "thread placement: SetThreadSelectedCpuSets unavailable; leaving the OS default"
+                );
+            }
+        }
+    }
+}
+
 fn current_thread() -> *mut c_void {
     host!("kernel32.dll", "GetCurrentThread": extern "system" fn() -> *mut c_void)()
 }
 
-/// Binds the calling thread, one that runs title code, where the title's
-/// threads run (the module's text). Called first by such a thread.
-pub fn title_thread() {
-    bind(current_thread(), Side::Title);
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum AudioCores {
+    Fast,
+    Primary,
+    All,
 }
 
-/// [`title_thread`] for a thread of the layer's that does a frame's work
-/// (`wool_gpu::on_frame_thread`).
+impl AudioCores {
+    fn parse(value: Option<&str>) -> Self {
+        match value.map(str::trim) {
+            Some("primary") => Self::Primary,
+            Some("all") => Self::All,
+            _ => Self::Fast,
+        }
+    }
+
+    fn get() -> Self {
+        static POLICY: OnceLock<AudioCores> = OnceLock::new();
+        *POLICY.get_or_init(|| Self::parse(std::env::var("WOOL_AUDIO_CORES").ok().as_deref()))
+    }
+
+    fn mask(self, selected: Placement) -> Option<usize> {
+        match self {
+            Self::Fast => selected.layer.or(selected.bound),
+            Self::Primary => selected.primary.or(selected.bound),
+            Self::All => None,
+        }
+    }
+
+    fn overrides_title(self, mode: Mode) -> bool {
+        self == Self::Primary && mode != Mode::Title
+    }
+}
+
+fn bind_audio(thread: *mut c_void, mask: Option<usize>) {
+    if let Some(mask) = mask {
+        // SAFETY: a host thread handle and a subset of the process mask.
+        if unsafe { windows_sys::Win32::System::Threading::SetThreadAffinityMask(thread, mask) } == 0 {
+            tracing::debug!("audio: host declined thread affinity");
+        }
+    }
+}
+
+fn disable_thread_power_throttling(thread: *mut c_void) -> bool {
+    use windows_sys::Win32::System::Threading::{
+        SetThreadInformation, THREAD_POWER_THROTTLING_CURRENT_VERSION,
+        THREAD_POWER_THROTTLING_EXECUTION_SPEED, THREAD_POWER_THROTTLING_STATE, ThreadPowerThrottling,
+    };
+    let keep = THREAD_POWER_THROTTLING_STATE {
+        Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: 0,
+    };
+    // SAFETY: the host borrows the thread handle and the typed state only for this call.
+    unsafe {
+        SetThreadInformation(thread, ThreadPowerThrottling, (&raw const keep).cast(), size_of_val(&keep) as u32) != 0
+    }
+}
+
+// The task handle must be reverted by the thread that registered it. Keeping
+// the raw pointer in the guard makes it neither Send nor Sync.
+pub(crate) struct ProAudio {
+    handle: *mut c_void,
+    revert: unsafe extern "system" fn(*mut c_void) -> i32,
+}
+
+impl Drop for ProAudio {
+    fn drop(&mut self) {
+        // SAFETY: this guard owns one successful registration on this thread.
+        unsafe { (self.revert)(self.handle) };
+    }
+}
+
+#[cfg(windows)]
+fn register_pro_audio() -> Option<ProAudio> {
+    type Set = unsafe extern "system" fn(*const u16, *mut u32) -> *mut c_void;
+    type Revert = unsafe extern "system" fn(*mut c_void) -> i32;
+    // Resolve both exports before acquiring anything. The host caches the DLL.
+    static AVRT: OnceLock<Option<(Set, Revert)>> = OnceLock::new();
+    let &(set, revert) = AVRT.get_or_init(|| {
+        let set = crate::host::function("avrt.dll", "AvSetMmThreadCharacteristicsW")?;
+        let revert = crate::host::function("avrt.dll", "AvRevertMmThreadCharacteristics")?;
+        // SAFETY: these are the documented signatures of the System32 exports.
+        Some(unsafe {
+            (std::mem::transmute::<usize, Set>(set), std::mem::transmute::<usize, Revert>(revert))
+        })
+    }).as_ref()?;
+    let mut index = 0;
+    // SAFETY: NUL-terminated task name and a writable task index.
+    let handle = unsafe { set(windows_sys::w!("Pro Audio"), &mut index) };
+    if handle.is_null() {
+        None
+    } else {
+        Some(ProAudio { handle, revert })
+    }
+}
+
+#[cfg(not(windows))]
+fn register_pro_audio() -> Option<ProAudio> {
+    None
+}
+
+// Keep real-time MMCSS scheduling opt-in on hybrid and small CPUs, where
+// boosting more workers can starve the threads they depend on.
+pub(crate) fn audio_mmcss() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| priority_opt_in(std::env::var("WOOL_AUDIO_MMCSS").ok().as_deref()))
+}
+
+/// Keep the returned guard for the whole worker loop. XMA can opt out of
+/// priority changes while keeping the console float mode and affinity.
+#[must_use]
+pub(crate) fn audio_thread(priority: Option<i32>, role: &'static str, mmcss: bool) -> Option<ProAudio> {
+    console_float_mode();
+    let thread = current_thread();
+    bind_audio(thread, AudioCores::get().mask(placement()));
+    let priority = priority?;
+    let high_qos = disable_thread_power_throttling(thread);
+    // SAFETY: the pseudo-handle refers to this worker.
+    let raised = unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, priority) != 0 };
+    let guard = if mmcss { register_pro_audio() } else { None };
+    tracing::info!(role, priority, raised, high_qos, mmcss = guard.is_some(), "audio: worker scheduling");
+    guard
+}
+
+thread_local! {
+    static TITLE_ATTEMPTED: Cell<bool> = const { Cell::new(false) };
+    static TITLE_AUDIO: Cell<Option<ProAudio>> = const { Cell::new(None) };
+}
+
+fn ensure_title_audio(priority: i32, register: impl FnOnce() -> Option<ProAudio>) {
+    // GetThreadPriority returns i32::MAX on error. Never promote that case,
+    // or retry a refused registration on subsequent priority requests.
+    if priority == THREAD_PRIORITY_TIME_CRITICAL && !TITLE_ATTEMPTED.replace(true) {
+        let guard = register();
+        static LOGGED: OnceLock<()> = OnceLock::new();
+        LOGGED.get_or_init(|| tracing::info!(mmcss = guard.is_some(), "audio: title Pro Audio registration"));
+        TITLE_AUDIO.set(guard);
+    }
+}
+
+/// Binds the calling thread, one that runs title code, where the title's
+/// threads run and sets the console's floating-point mode. Called first by such a thread.
+pub fn title_thread() {
+    console_float_mode();
+    bind(current_thread(), Side::Title);
+    full_speed(current_thread());
+}
+
+fn ecoqos_opt_out(asked: Option<&str>) -> bool {
+    !asked
+        .map(str::trim)
+        .is_some_and(|v| ["0", "off", "false", "no", "allow"].iter().any(|k| v.eq_ignore_ascii_case(k)))
+}
+
+/// Whether the threads that run the title and the layer's frame threads opt
+/// out of Windows 11 EcoQoS one by one (`WOOL_DISABLE_ECOQOS`, default on;
+/// `=0` leaves them to the process's setting).
+fn ecoqos_disabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| ecoqos_opt_out(std::env::var("WOOL_DISABLE_ECOQOS").ok().as_deref()))
+}
+
+/// The thread's own EcoQoS opt-out (`THREAD_POWER_THROTTLING_EXECUTION_SPEED`
+/// controlled and cleared). The process opts out as a whole
+/// (`runtime::use_console_timers`); a thread's explicit state takes
+/// precedence over the process's and over the scheduler's own QoS guess for
+/// a thread of a window in the background, so a recording, submitting or
+/// frame thread is never slowed down or steered to an efficiency core for
+/// power's sake. No effect on placement or priority.
+fn full_speed(thread: *mut c_void) {
+    use windows_sys::Win32::System::Threading::{
+        SetThreadInformation, THREAD_POWER_THROTTLING_CURRENT_VERSION, THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+        THREAD_POWER_THROTTLING_STATE, ThreadPowerThrottling,
+    };
+    if !ecoqos_disabled() {
+        return;
+    }
+    let state = THREAD_POWER_THROTTLING_STATE {
+        Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: 0,
+    };
+    // SAFETY: `thread` is the calling thread's pseudo-handle or a handle
+    // `CreateThread` just returned (full access); `state` outlives the call.
+    // Windows 10 before 1709 and Wine refuse the class: nothing changes.
+    unsafe {
+        SetThreadInformation(thread, ThreadPowerThrottling, (&raw const state).cast(), size_of_val(&state) as u32);
+    }
+}
+
+/// MXCSR's flush-to-zero (results) and denormals-are-zero (inputs) bits.
+#[cfg(target_arch = "x86_64")]
+const FTZ_DAZ: u32 = 0x8000 | 0x0040;
+
+/// Whether title threads get [`FTZ_DAZ`]: on unless `WOOL_DENORMALS=keep`.
+fn flush_denormals() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let keep = std::env::var("WOOL_DENORMALS").is_ok_and(|v| v.trim().eq_ignore_ascii_case("keep"));
+        tracing::info!(
+            flush = !keep,
+            "title threads: denormal floats flushed to zero as on the console (WOOL_DENORMALS=keep turns it off)"
+        );
+        !keep
+    })
+}
+
+/// Enables the console's denormal handling to avoid slow subnormal arithmetic
+/// in the title's mixer and the XMA decoder.
+pub(crate) fn console_float_mode() {
+    if !flush_denormals() {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut csr = 0u32;
+        // SAFETY: reads and writes this thread's SSE control word; only the
+        // two denormal bits change.
+        unsafe {
+            std::arch::asm!("stmxcsr [{}]", in(reg) &raw mut csr, options(nostack));
+            csr |= FTZ_DAZ;
+            std::arch::asm!("ldmxcsr [{}]", in(reg) &raw const csr, options(nostack));
+        }
+    }
+}
+
+/// A title thread's start routine and its parameter, for [`title_start`].
+struct Start {
+    start: extern "system" fn(*mut c_void) -> u32,
+    parameter: *mut c_void,
+    recording: Option<u64>,
+}
+
+/// Where a title image's new thread starts: the console's floating point
+/// mode first, then the title's own start routine.
+extern "system" fn title_start(start: *mut c_void) -> u32 {
+    // SAFETY: made by `CreateThread` below with `Box::into_raw`, for this
+    // thread alone.
+    let Start { start, parameter, recording } = *unsafe { Box::from_raw(start.cast::<Start>()) };
+    console_float_mode();
+    // The title sets audio priority on suspended threads before ResumeThread.
+    // MMCSS is caller-only. Read our own priority here, avoiding stale thread
+    // IDs, a cross-thread handshake and checks in the packet or sleep paths.
+    if audio_mmcss() {
+        // SAFETY: the pseudo-handle refers to this newly started thread.
+        let priority = unsafe { windows_sys::Win32::System::Threading::GetThreadPriority(current_thread()) };
+        ensure_title_audio(priority, register_pro_audio);
+    }
+    // `no-lpe` binds nothing before start: the thread soft-selects its CPU
+    // sets itself, before any title code.
+    if let Some(mask) = recording {
+        bind_soft(current_thread(), Side::Title, mask, "title-recording");
+    } else if placement().no_lpe.is_some() {
+        bind(current_thread(), Side::Title);
+    }
+    let result = start(parameter);
+    if TITLE_ATTEMPTED.get() {
+        drop(TITLE_AUDIO.take());
+    }
+    result
+}
+
+/// Binds a thread of the layer's that does a frame's work (`wool_gpu::on_frame_thread`).
 fn frame_thread() {
     bind(current_thread(), Side::Layer);
+    full_speed(current_thread());
 }
 
 /// The report's line, when threads were bound since the last one.
@@ -385,18 +1130,372 @@ pub extern "system" fn CreateThread(
     id: *mut u32,
 ) -> *mut c_void {
     let create = host!("kernel32.dll", "CreateThread": extern "system" fn(*const c_void, usize, *const c_void, *mut c_void, u32, *mut u32) -> *mut c_void);
-    if bound_to().is_none() {
-        return create(attributes, stack, start, parameter, flags, id);
-    }
-    let thread = create(attributes, stack, start, parameter, flags | CREATE_SUSPENDED, id);
+    // Read before the thread can run and free its start block.
+    let entry = title_entry_rva(start, parameter);
+    let (start, parameter, wrapped) = if !start.is_null() {
+        // SAFETY: the title passes a thread start routine with this signature.
+        let routine = unsafe { std::mem::transmute::<*const c_void, extern "system" fn(*mut c_void) -> u32>(start) };
+        let recording = placement().recording.filter(|_| recording_entry(entry));
+        let wrapped = Box::into_raw(Box::new(Start { start: routine, parameter, recording }));
+        (title_start as *const c_void, wrapped.cast::<c_void>(), Some(wrapped))
+    } else {
+        (start, parameter, None)
+    };
+    // Even on unbound hosts a worker can set its own priority immediately.
+    // Publish its role (or clear a recycled ID) before it can run. Ask
+    // CreateThread for the ID directly to avoid a second GetThreadId call.
+    let mut created_id = 0;
+    let thread = create(attributes, stack, start, parameter, flags | CREATE_SUSPENDED, &mut created_id);
     if thread.is_null() {
-        return thread;
-    }
-    bind(thread, Side::Title);
-    if flags & CREATE_SUSPENDED == 0 {
-        host!("kernel32.dll", "ResumeThread": extern "system" fn(*mut c_void) -> u32)(thread);
+        if let Some(wrapped) = wrapped {
+            // SAFETY: Windows did not create a thread to take ownership.
+            drop(unsafe { Box::from_raw(wrapped) });
+        }
+    } else {
+        record_thread_entry(created_id, entry);
+        if !id.is_null() {
+            // SAFETY: the title supplied a writable thread ID output.
+            unsafe { id.write_unaligned(created_id) };
+        }
+        if bound_to().is_some() {
+            bind(thread, Side::Title);
+        }
+        full_speed(thread);
+        if flags & CREATE_SUSPENDED == 0 {
+            host!("kernel32.dll", "ResumeThread": extern "system" fn(*mut c_void) -> u32)(thread);
+        }
     }
     thread
+}
+
+/// The title's thread-start trampoline: its parameter is `[real_fn, real_arg, handle]`.
+const TITLE_THREAD_TRAMPOLINE: usize = 0x221_5EA0;
+/// Subrender command-list recording workers.
+const TITLE_SUBRENDER_ENTRY: usize = 0x43C_4140;
+/// Render thread (`0x23cefb0` tail-calls `0x23cefe0`).
+const TITLE_RENDER_ENTRIES: [usize; 2] = [0x23C_EFB0, 0x23C_EFE0];
+/// Shared by SysDependency job workers (+2) and the audio mixer (time critical).
+const TITLE_JOB_WORKER_ENTRY: usize = 0x221_C1F0;
+
+fn recording_entry(entry: Option<usize>) -> bool {
+    entry.is_some_and(|rva| rva == TITLE_SUBRENDER_ENTRY || TITLE_RENDER_ENTRIES.contains(&rva))
+}
+
+/// Real guest entry RVA of a title thread started through the title's
+/// trampoline (`title + 0x2215ea0`), else `None`. Ported from LMB
+/// (GPL-3.0-or-later) `record_thread_entry`.
+fn title_entry_rva(start: *const c_void, parameter: *mut c_void) -> Option<usize> {
+    if start.is_null() || parameter.is_null() {
+        return None;
+    }
+    let base = crate::runtime::main_image()?;
+    if (start as usize).wrapping_sub(base) != TITLE_THREAD_TRAMPOLINE {
+        return None;
+    }
+    // SAFETY: the title's trampoline takes a live `[real_fn, real_arg, handle]`
+    // block, owned by the creator until the new thread starts.
+    let real_fn = unsafe { parameter.cast::<usize>().read_unaligned() };
+    let rva = real_fn.wrapping_sub(base);
+    (rva < crate::runtime::image_size(base)).then_some(rva)
+}
+
+/// Entry RVA of each title thread by thread ID (IDs, unlike handles, also
+/// match the pseudo-handle a thread uses on itself).
+static THREAD_ENTRY_RVA: Mutex<Option<std::collections::HashMap<u32, usize>>> = Mutex::new(None);
+
+fn record_thread_entry(id: u32, entry: Option<usize>) {
+    let mut map = THREAD_ENTRY_RVA.lock().unwrap_or_else(|e| e.into_inner());
+    // Only these roles change a priority request. A middleware thread
+    // reusing a render ID must not inherit HIGHEST (or a job demotion).
+    if let Some(rva) = entry.filter(|&rva| recording_entry(Some(rva)) || rva == TITLE_JOB_WORKER_ENTRY) {
+        map.get_or_insert_with(std::collections::HashMap::new).insert(id, rva);
+    } else if let Some(map) = map.as_mut() {
+        map.remove(&id);
+    }
+}
+
+fn thread_entry_rva(thread: *mut c_void) -> Option<usize> {
+    // SAFETY: the title passes a thread handle; a bad one returns 0.
+    let id = unsafe { windows_sys::Win32::System::Threading::GetThreadId(thread) };
+    if id == 0 {
+        return None;
+    }
+    THREAD_ENTRY_RVA.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.get(&id).copied()
+}
+
+/// Console-vs-PC priority inversion: on the console the recording threads
+/// own their cores, on a PC wake-boosted SysDependency job workers (+2)
+/// preempt them mid command list. Boost Subrender/Render to `HIGHEST` (+2)
+/// and drop job workers to `NORMAL`; the title cap ([`title_priority_max`])
+/// still applies afterwards. Time-critical (mixer) requests are untouched.
+/// Ported from LMB (GPL-3.0-or-later) `SetThreadPriority`.
+fn title_priority_for_entry(rva: Option<usize>, priority: i32) -> i32 {
+    use windows_sys::Win32::System::Threading::{THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_NORMAL};
+    match rva {
+        _ if recording_entry(rva) && priority < THREAD_PRIORITY_HIGHEST => THREAD_PRIORITY_HIGHEST,
+        Some(TITLE_JOB_WORKER_ENTRY) if priority == THREAD_PRIORITY_HIGHEST => THREAD_PRIORITY_NORMAL,
+        _ => priority,
+    }
+}
+
+/// Whether a priority request marks a job worker: the audio mixer starts at
+/// the same entry, but asks for time critical.
+fn job_worker(rva: Option<usize>, priority: i32) -> bool {
+    use windows_sys::Win32::System::Threading::THREAD_PRIORITY_HIGHEST;
+    rva == Some(TITLE_JOB_WORKER_ENTRY) && priority == THREAD_PRIORITY_HIGHEST
+}
+
+/// What `WOOL_JOB_CORES` asks for: the job workers' processors ([`job_mask`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum JobCores {
+    /// By the processor (the default): the other half of one with two like halves
+    /// ([`like_half`]), else those of the title's other threads.
+    Auto,
+    /// `title`: those of the title's other threads.
+    Title,
+    /// `all`: a hybrid's spare slower cores too.
+    All,
+    /// `both`: the processor's other half too.
+    Both,
+    /// `other`: the other half alone.
+    Other,
+}
+
+impl JobCores {
+    /// `None` for a word that is none of them.
+    fn parse(value: Option<&str>) -> Option<Self> {
+        match value.unwrap_or_default().trim().to_ascii_lowercase().as_str() {
+            "" | "auto" => Some(Self::Auto),
+            "0" | "off" | "title" => Some(Self::Title),
+            "all" => Some(Self::All),
+            "both" => Some(Self::Both),
+            "other" => Some(Self::Other),
+            _ => None,
+        }
+    }
+}
+
+/// The job workers' processors as `asked`. `None` leaves them bound like the
+/// title's other threads, as on every host that binds none.
+///
+/// `Auto` is [`like_half`]'s answer, which is `None` on most hosts.
+/// `All` adds the `spare` slower cores of a hybrid, and nothing where the
+/// spare ones are another cache domain's (a job's data would cross between the
+/// two). `Both` and `Other` take just that domain, the other half of a
+/// processor with two. The hand-over between the halves is slower; what may
+/// outweigh it is that the threads that update and record a frame wait less for
+/// a processor of their own half. Neither is for halves too small for the
+/// console's processors (twice six cores), nor `Other` for fewer than eight.
+fn job_mask(asked: JobCores, selected: Placement, spare: usize) -> Option<usize> {
+    let bound = selected.bound?;
+    // In a split the layer's frame threads are on it, else only background work.
+    let half = selected.offload.map(|mask| mask as usize).or(selected.layer);
+    let whole = bound.count_ones() as usize >= CONSOLE_PROCESSORS;
+    match asked {
+        JobCores::Auto => selected.job_half.map(|half| half as usize),
+        JobCores::Title => None,
+        JobCores::All => (half.is_none() && spare & !bound != 0).then_some(bound | spare),
+        JobCores::Both => half.filter(|_| whole).map(|half| bound | half),
+        JobCores::Other => half.filter(|half| whole && half.count_ones() >= 8),
+    }
+}
+
+/// The job workers' processors on this host, where they are not the title's other threads'.
+fn job_cores() -> Option<usize> {
+    static MASK: OnceLock<Option<usize>> = OnceLock::new();
+    *MASK.get_or_init(|| {
+        let raw = std::env::var("WOOL_JOB_CORES").ok();
+        let asked = JobCores::parse(raw.as_deref()).unwrap_or_else(|| {
+            tracing::warn!(?raw, "thread placement: unknown WOOL_JOB_CORES, taken as unset (title, other, both or all)");
+            JobCores::Auto
+        });
+        if asked == JobCores::Title {
+            return None;
+        }
+        // Choosing the placement also finds the spare cores.
+        let selected = placement();
+        let mask = job_mask(asked, selected, BACKGROUND_MASK.load(Relaxed) as usize);
+        match mask {
+            Some(mask) if asked == JobCores::Auto => tracing::info!(
+                processors = listed(mask as u64),
+                title = listed(selected.bound.unwrap_or_default() as u64),
+                "thread placement: the title's job workers run on the other half of this processor, \
+                 chosen by itself as its halves are alike (WOOL_JOB_CORES=title keeps them with the title)"
+            ),
+            // (Most processors, and nothing was asked for.)
+            None if asked == JobCores::Auto => {}
+            Some(mask) => tracing::info!(
+                ?asked,
+                processors = listed(mask as u64),
+                title = listed(selected.bound.unwrap_or_default() as u64),
+                "thread placement: processors of their own for the title's job workers (WOOL_JOB_CORES)"
+            ),
+            None => tracing::info!(
+                ?asked,
+                "thread placement: WOOL_JOB_CORES changes nothing on this processor; the job workers stay with the title"
+            ),
+        }
+        mask
+    })
+}
+
+/// One of the title's job workers. The handle is our own, and with it the
+/// thread's object and its ID stay this worker's, also when it has ended and
+/// the title has closed its handle.
+struct JobWorker {
+    id: u32,
+    thread: std::os::windows::io::OwnedHandle,
+    /// The mask it had before it was moved, while it is.
+    before: Option<usize>,
+}
+
+impl JobWorker {
+    fn of(id: u32, thread: *mut c_void) -> std::io::Result<Self> {
+        use std::os::windows::io::{FromRawHandle, OwnedHandle};
+        use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle};
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let mut own = std::ptr::null_mut();
+        // SAFETY: the title's handle, or a thread's for itself, within this process.
+        let done = unsafe {
+            let process = GetCurrentProcess();
+            DuplicateHandle(process, thread, process, &mut own, 0, 0, DUPLICATE_SAME_ACCESS)
+        };
+        if done == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: made just now, and nobody else's.
+        Ok(Self { id, thread: unsafe { OwnedHandle::from_raw_handle(own) }, before: None })
+    }
+
+    fn raw(&self) -> *mut c_void {
+        std::os::windows::io::AsRawHandle::as_raw_handle(&self.thread)
+    }
+
+    fn ended(&self) -> bool {
+        use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+        // SAFETY: a thread's handle, which lives as long as `self`.
+        unsafe { windows_sys::Win32::System::Threading::WaitForSingleObject(self.raw(), 0) == WAIT_OBJECT_0 }
+    }
+
+    /// On `mask`, or back on what it had. Whether it is where it was to go.
+    fn go(&mut self, on: bool, mask: usize) -> bool {
+        let to = match (on, self.before) {
+            (true, None) => mask,
+            (false, Some(before)) => before,
+            _ => return true,
+        };
+        // SAFETY: a thread's handle, and processors of the process.
+        let had = unsafe { windows_sys::Win32::System::Threading::SetThreadAffinityMask(self.raw(), to) };
+        if had != 0 {
+            self.before = on.then_some(had);
+        }
+        had != 0
+    }
+}
+
+/// The title's job workers, where they have processors of their own ([`job_cores`]).
+struct JobWorkers {
+    /// Whether they are on the processors asked for: always, but for the
+    /// stretches in which `WOOL_AB` has the switch off.
+    on: bool,
+    workers: Vec<JobWorker>,
+    refused: u32,
+    /// How many `WOOL_AB` was last said to move.
+    said: usize,
+}
+
+/// Taken as a job worker asks for its priority, and at a turn of `WOOL_AB`. Never taken
+/// where they stay with the title's other threads.
+static JOB_WORKERS: Mutex<JobWorkers> = Mutex::new(JobWorkers::new());
+
+impl JobWorkers {
+    const fn new() -> Self {
+        Self { on: true, workers: Vec::new(), refused: 0, said: 0 }
+    }
+
+    /// Takes in a job worker by any handle of it, and puts it on `mask` unless they are off it now.
+    fn add(&mut self, thread: *mut c_void, mask: usize) {
+        // SAFETY: a thread's handle; a bad one gives 0.
+        let id = unsafe { windows_sys::Win32::System::Threading::GetThreadId(thread) };
+        // (One that asks for its priority again is there already.)
+        if self.workers.iter().any(|w| w.id == id && !w.ended()) {
+            return;
+        }
+        self.workers.retain(|w| !w.ended());
+        match JobWorker::of(id, thread) {
+            Ok(worker) => self.workers.push(worker),
+            Err(error) => return self.refuse(&error),
+        }
+        self.put(mask);
+        tracing::info!(
+            workers = self.workers.len(),
+            moved = self.moved(),
+            refused = self.refused,
+            processors = listed(mask as u64),
+            "thread placement: one more of the title's job workers (WOOL_JOB_CORES)"
+        );
+    }
+
+    /// All on `mask`, or each back on what it had.
+    fn go(&mut self, on: bool, mask: usize) {
+        self.on = on;
+        self.workers.retain(|w| !w.ended());
+        self.put(mask);
+        let moved = self.moved();
+        if on && moved != self.said {
+            self.said = moved;
+            tracing::info!(
+                workers = self.workers.len(),
+                moved,
+                refused = self.refused,
+                processors = listed(mask as u64),
+                "thread placement: WOOL_AB moves the title's job workers there and back"
+            );
+        }
+    }
+
+    /// Each to where it belongs now; the others are not kept from it by one the host refuses.
+    fn put(&mut self, mask: usize) {
+        for at in 0..self.workers.len() {
+            let worker = &mut self.workers[at];
+            if !worker.go(self.on, mask) {
+                let error = std::io::Error::last_os_error();
+                // (It may have ended since it was looked at.)
+                if !worker.ended() {
+                    self.refuse(&error);
+                }
+            }
+        }
+    }
+
+    fn moved(&self) -> usize {
+        self.workers.iter().filter(|w| w.before.is_some()).count()
+    }
+
+    fn refuse(&mut self, error: &std::io::Error) {
+        self.refused += 1;
+        if self.refused == 1 {
+            tracing::warn!(%error, "thread placement: the host refused to move a job worker; it stays where it is");
+        }
+    }
+}
+
+/// Puts a job worker on processors of its own ([`job_cores`]). In play one to
+/// two of the thirteen workers are awake but wait for one of the title's
+/// processors, while the others are mostly idle. A job takes longer on a slower
+/// core or away from the frame's cache, so it happens by itself only on the kind
+/// of processor that was measured to gain.
+fn widen_job_worker(thread: *mut c_void) {
+    if let Some(mask) = job_cores() {
+        JOB_WORKERS.lock().unwrap_or_else(|e| e.into_inner()).add(thread, mask);
+    }
+}
+
+/// `WOOL_AB` turns `WOOL_JOB_CORES` on or off.
+fn job_workers_go(on: bool) {
+    if let Some(mask) = job_cores() {
+        JOB_WORKERS.lock().unwrap_or_else(|e| e.into_inner()).go(on, mask);
+    }
 }
 
 /// A title image's mask for a thread: in [`Mode::Fast`] not passed on (the
@@ -531,6 +1630,201 @@ pub extern "system" fn SetThreadGroupAffinity(
     }
 }
 
+/// Effective logical processor count available to frame workers
+/// (the layer pool in a split, else the fast or primary pool, or
+/// total logical processors).
+pub fn effective_frame_threads() -> usize {
+    placement()
+        .frame_threads
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(8, |n| n.get()))
+}
+
+/// On a split host, locks and priority requests belong to the title's CCD.
+pub(super) fn effective_title_threads() -> usize {
+    bound_to().map_or_else(effective_frame_threads, |mask| mask.count_ones() as usize)
+}
+
+/// Caps title thread priority requests on 6-core/12-thread and smaller CPUs
+/// (`WOOL_TITLE_PRIORITY_MAX`, default `1` = `THREAD_PRIORITY_ABOVE_NORMAL` on
+/// <=12 logical processors, unclamped on larger CPUs; MiniXS #501).
+fn title_priority_max() -> Option<i32> {
+    static MAX: OnceLock<Option<i32>> = OnceLock::new();
+    *MAX.get_or_init(|| {
+        if let Ok(raw) = std::env::var("WOOL_TITLE_PRIORITY_MAX") {
+            let s = raw.trim();
+            if s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("none") {
+                return None;
+            }
+            if let Ok(v) = s.parse::<i32>() {
+                tracing::info!(max_priority = v, "title thread priority cap set via WOOL_TITLE_PRIORITY_MAX");
+                return Some(v.clamp(-2, 15));
+            }
+        }
+        let logical = effective_title_threads();
+        if logical <= 12 {
+            tracing::info!(
+                max_priority = 1,
+                logical,
+                "title thread priority capped at ABOVE_NORMAL (+1) on <=12T bound/logical pool (MiniXS #501; WOOL_TITLE_PRIORITY_MAX=off disables)"
+            );
+            Some(1)
+        } else {
+            None
+        }
+    })
+}
+
+fn priority_opt_in(value: Option<&str>) -> bool {
+    value.is_some_and(|s| {
+        let s = s.trim();
+        s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true")
+    })
+}
+
+/// Opt-in pending timing on this runtime. Adapted from ka1qux's fork
+/// 9be9ccf (GPL-3.0-or-later). Here list resets can be replayed by helpers,
+/// so the runner scopes the boost to the title's actual render phases.
+pub fn recording_priority_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| priority_opt_in(std::env::var("WOOL_RECORD_PRIORITY").ok().as_deref()))
+}
+
+/// Preserve the title's priority cap and any priority change during a phase.
+/// In particular, a serial phase can run on a thread with other duties.
+pub fn with_recording_priority<T>(record: impl FnOnce() -> T) -> T {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority, SetThreadPriority};
+    if !recording_priority_enabled() {
+        return record();
+    }
+    // SAFETY: the pseudo-handle is used synchronously on the calling thread.
+    let thread = unsafe { GetCurrentThread() };
+    record_at_priority(
+        title_priority_max(),
+        || unsafe { GetThreadPriority(thread) },
+        |priority| unsafe { SetThreadPriority(thread, priority) != 0 },
+        record,
+    )
+}
+
+fn record_at_priority<T>(
+    cap: Option<i32>,
+    get: impl Fn() -> i32,
+    set: impl Fn(i32) -> bool,
+    record: impl FnOnce() -> T,
+) -> T {
+    use windows_sys::Win32::System::Threading::THREAD_PRIORITY_HIGHEST;
+    let target = cap.map_or(THREAD_PRIORITY_HIGHEST, |max| max.min(THREAD_PRIORITY_HIGHEST));
+    let before = get();
+    // GetThreadPriority returns i32::MAX on failure, which also skips the raise.
+    if before >= target || !set(target) {
+        return record();
+    }
+    struct Restore<F: Fn()>(F);
+    impl<F: Fn()> Drop for Restore<F> {
+        fn drop(&mut self) {
+            (self.0)();
+        }
+    }
+    let _restore = Restore(|| {
+        if get() == target && !set(before) {
+            static WARNED: OnceLock<()> = OnceLock::new();
+            WARNED.get_or_init(|| tracing::warn!("thread placement: could not restore priority after recording"));
+        }
+    });
+    record()
+}
+
+/// Clamps non-realtime title `SetThreadPriority` requests to [`title_priority_max`]
+/// so high-priority Xbox worker threads cannot starve D3D12/submit threads on 6C/12T,
+/// while ALWAYS preserving `THREAD_PRIORITY_TIME_CRITICAL` (`>= 15`) so the title's
+/// real-time audio mixer never drops below audio priority (fixes v0.5.0 audio crackle).
+pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
+    let adjusted = if priority >= THREAD_PRIORITY_TIME_CRITICAL {
+        priority
+    } else {
+        let rva = thread_entry_rva(thread);
+        if job_worker(rva, priority) {
+            widen_job_worker(thread);
+        }
+        let adjusted = title_priority_for_entry(rva, priority);
+        if adjusted != priority {
+            tracing::debug!(
+                entry = format_args!("title+{:#x}", rva.unwrap_or_default()),
+                from = priority,
+                to = adjusted,
+                cap = ?title_priority_max(),
+                "thread priority adjusted for PC scheduling"
+            );
+        }
+        adjusted
+    };
+    set_thread_priority(thread, adjusted, audio_mmcss(), register_pro_audio)
+}
+
+fn set_thread_priority(
+    thread: *mut c_void,
+    priority: i32,
+    mmcss: bool,
+    register: impl FnOnce() -> Option<ProAudio>,
+) -> i32 {
+    use windows_sys::Win32::System::Threading::{GetCurrentThreadId, GetThreadId};
+    let clamped = if priority >= THREAD_PRIORITY_TIME_CRITICAL {
+        priority
+    } else {
+        match title_priority_max() {
+            Some(max_p) if priority > max_p => max_p,
+            _ => priority,
+        }
+    };
+    let result = host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32)(thread, clamped);
+    if result == 0 {
+        return result;
+    }
+    if priority == THREAD_PRIORITY_TIME_CRITICAL {
+        let eco_qos_disabled = disable_thread_power_throttling(thread);
+        if AudioCores::get().overrides_title(mode()) {
+            bind_audio(thread, placement().title_primary);
+        }
+        static LOGGED: OnceLock<()> = OnceLock::new();
+        LOGGED.get_or_init(|| {
+            tracing::info!(eco_qos_disabled, mmcss_opt_in = mmcss, "audio: time-critical title thread")
+        });
+    }
+    // Remote raises after title_start and remote lowerings cannot register or
+    // revert MMCSS; both operations must run on the target thread itself.
+    // SAFETY: the host accepted this handle. A failed ID query returns zero.
+    if mmcss && unsafe { GetThreadId(thread) == GetCurrentThreadId() } {
+        if priority < THREAD_PRIORITY_TIME_CRITICAL {
+            if TITLE_ATTEMPTED.replace(false) {
+                if let Some(guard) = TITLE_AUDIO.take() {
+                    drop(guard);
+                    // Re-apply the lowered priority in case MMCSS revert restored TIME_CRITICAL.
+                    let _ = host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32)(
+                        thread, clamped,
+                    );
+                }
+            }
+        } else {
+            ensure_title_audio(priority, register);
+        }
+    }
+    result
+}
+
+/// Keeps Windows wake boosts active when the title tries to disable them.
+pub extern "system" fn SetProcessPriorityBoost(process: *mut c_void, disable: i32) -> i32 {
+    static KEEP: OnceLock<bool> = OnceLock::new();
+    let keep = *KEEP.get_or_init(|| {
+        !std::env::var("WOOL_PRIORITY_BOOST")
+            .is_ok_and(|value| value.trim() == "0" || value.trim().eq_ignore_ascii_case("allow"))
+    });
+    if keep && disable != 0 {
+        tracing::debug!("priority boost: kept Windows wake boosts enabled");
+        return 1;
+    }
+    host!("kernel32.dll", "SetProcessPriorityBoost": extern "system" fn(*mut c_void, i32) -> i32)(process, disable)
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "placement",
@@ -540,13 +1834,836 @@ pub(crate) fn module() -> HleModule {
             "api-ms-win-core-processtopology-*",
             "api-ms-win-core-processthreads-*",
         ],
-        exports: vec![hle_export!(SetThreadGroupAffinity), hle_export!(SetThreadAffinityMask), hle_export!(CreateThread)],
+        exports: vec![
+            hle_export!(SetThreadGroupAffinity),
+            hle_export!(SetThreadAffinityMask),
+            hle_export!(CreateThread),
+            hle_export!(SetThreadPriority),
+            hle_export!(SetProcessPriorityBoost),
+        ],
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{CONSOLE_PROCESSORS, largest_cache_mask};
+pub(crate) mod tests {
+    use super::{AudioCores, CONSOLE_PROCESSORS, Mode, fastest_mask, largest_cache_mask, select_cores};
+
+    pub(crate) fn frame_counts(physical: usize, smt: bool, efficiency: usize) -> (usize, usize) {
+        let width = if smt { 2 } else { 1 };
+        let mut cores = (0..physical)
+            .map(|i| (1, ((1u64 << width) - 1) << (width * i)))
+            .collect::<Vec<_>>();
+        cores.extend((0..efficiency).map(|i| (0, 1 << (width * physical + i))));
+        let allowed = (1 << (width * physical + efficiency)) - 1;
+        let fast = fastest_mask(&cores).unwrap();
+        let selected = select_cores(&cores, allowed, fast, fast, Mode::Fast);
+        (selected.frame_threads.unwrap_or(allowed.count_ones() as usize), selected.physical)
+    }
+
+    #[test]
+    fn fast_mode_hard_binds_only_console_sized_pools() {
+        use super::Placement;
+        // (P cores, SMT, E cores) -> (bound, frame pool).
+        let run = |physical: usize, smt: bool, efficiency: usize, mode: Mode| -> (Placement, u64) {
+            let width = if smt { 2 } else { 1 };
+            let mut cores = (0..physical)
+                .map(|i| (1u8, ((1u64 << width) - 1) << (width * i)))
+                .collect::<Vec<_>>();
+            cores.extend((0..efficiency).map(|i| (0u8, 1u64 << (width * physical + i))));
+            let allowed = (1u64 << (width * physical + efficiency)) - 1;
+            let fast = fastest_mask(&cores).unwrap();
+            (select_cores(&cores, allowed, fast, fast, mode), fast)
+        };
+        // i5-14600K 6P+8E: 12 P processors, not hard-pinned; pool still 12.
+        let (p, _) = run(6, true, 8, Mode::Fast);
+        assert_eq!(p.bound, None);
+        assert_eq!(p.frame_threads, Some(12));
+        // Arrow Lake 8P+16E: 8 P processors, not hard-pinned.
+        let (p, _) = run(8, false, 16, Mode::Fast);
+        assert_eq!(p.bound, None);
+        assert_eq!(p.frame_threads, Some(8));
+        // i9-14900K 8P+16E: 16 P processors, bound to the P-cores.
+        let (p, fast) = run(8, true, 16, Mode::Fast);
+        assert_eq!(p.bound, Some(fast as usize));
+        assert_eq!(p.frame_threads, Some(16));
+        // Exactly the console's 14 binds.
+        let (p, fast) = run(7, true, 4, Mode::Fast);
+        assert_eq!(p.bound, Some(fast as usize));
+        assert_eq!(fast.count_ones() as usize, CONSOLE_PROCESSORS);
+        // free and title never bind and leave the pool to the host.
+        for mode in [Mode::Free, Mode::Title] {
+            let (p, _) = run(8, true, 16, mode);
+            assert_eq!((p.bound, p.frame_threads), (None, None));
+        }
+        // Homogeneous: nothing to prefer.
+        let (p, _) = run(8, true, 0, Mode::Fast);
+        assert_eq!((p.bound, p.frame_threads), (None, None));
+    }
+
+    #[test]
+    fn free_core_mode_leaves_background_workers_unbound_unless_forced() {
+        assert!(!super::background_ecores_allowed(true, None));
+        assert!(!super::background_ecores_allowed(true, Some("0")));
+        assert!(super::background_ecores_allowed(true, Some("1")));
+        assert!(super::background_ecores_allowed(false, None));
+        for value in ["Off", " false ", "NO", "0"] {
+            assert!(!super::background_ecores_allowed(false, Some(value)));
+        }
+    }
+
+    #[test]
+    fn recycled_thread_ids_do_not_inherit_priority_adjustments() {
+        use super::{TITLE_JOB_WORKER_ENTRY, TITLE_SUBRENDER_ENTRY, record_thread_entry, thread_entry_rva};
+        // A dedicated live thread owns this ID throughout the test.
+        std::thread::spawn(|| {
+            // SAFETY: reads only the calling thread's ID.
+            let id = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+            for (role, replacement) in [(TITLE_SUBRENDER_ENTRY, None), (TITLE_JOB_WORKER_ENTRY, Some(1))] {
+                record_thread_entry(id, Some(role));
+                assert_eq!(thread_entry_rva(super::current_thread()), Some(role));
+                record_thread_entry(id, replacement);
+                assert_eq!(thread_entry_rva(super::current_thread()), None);
+            }
+        }).join().unwrap();
+    }
+
+    #[test]
+    fn alder_lake_audio_and_recorders_share_fast_cores_without_background_overlap() {
+        let mut cores = smt_cores(8);
+        cores.extend((16..24).map(|lp| (0, 1 << lp)));
+        let fast = fastest_mask(&cores).unwrap();
+        for allowed in [0xff_ffff, 0x7f_fffd] {
+            let selected = select_cores(&cores, allowed, fast, fast, Mode::Fast);
+            let bg = super::spare_cores(allowed, fast);
+            let audio = AudioCores::Fast.mask(selected).unwrap();
+            assert_eq!(selected.bound, Some(audio));
+            assert_eq!(audio as u64, fast & allowed);
+            assert_eq!(selected.frame_threads, Some(audio.count_ones() as usize));
+            assert_eq!(selected.physical, 8);
+            assert_eq!(bg, allowed & !fast);
+            assert_eq!(bg & audio as u64, 0);
+            assert_eq!(super::recording_pool(selected, allowed, fast, bg), None);
+        }
+    }
+
+    #[test]
+    fn intel_20t_recorders_and_background_workers_use_disjoint_pools() {
+        use super::{recording_pool, spare_cores};
+        use wool_core::thread_policy::{SmtPlan, build_cores_from_masks};
+        // Physical P, LPs per P, E, expected P mask, expected E mask.
+        // Also compare 24T Arrow Lake and 32T 13900K/14900K.
+        for (physical, width, e, p_mask, e_mask) in [
+            (6, 2, 8, 0xfff, 0xf_f000),
+            (8, 1, 12, 0xff, 0xf_ff00),
+            (8, 1, 16, 0xff, 0xff_ff00),
+            (8, 2, 16, 0xffff, 0xffff_0000),
+        ] {
+            let mut cores: Vec<_> = (0..physical)
+                .map(|i| (1, ((1u64 << width) - 1) << (i * width)))
+                .collect();
+            cores.extend((0..e).map(|i| (0, 1u64 << (physical * width + i))));
+            let allowed = p_mask | e_mask;
+            let fast = fastest_mask(&cores).unwrap();
+            let selected = select_cores(&cores, allowed, fast, fast, Mode::Fast);
+            assert_eq!(fast, p_mask);
+            assert_eq!(selected.physical, physical);
+            assert_eq!(selected.frame_threads, Some(physical * width));
+            assert_eq!(selected.layer, None);
+            let caches = [(32 << 20, allowed)];
+            let shared = super::shared_l3_mask(&cores, &caches, fast);
+            let background = spare_cores(allowed & shared, fast);
+            assert_eq!(background, e_mask);
+            // The GPU callback registered before placement uses the soft
+            // SMT plan. DirectStorage uses our hard mask. They must agree.
+            let hardware = build_cores_from_masks(&cores, &caches).unwrap();
+            let plan = SmtPlan::from_cores(&hardware, allowed).unwrap();
+            let soft = plan.background_lps.iter().fold(0u64, |m, lp| m | (1u64 << lp));
+            assert_eq!(soft, background);
+            let recording = recording_pool(selected, allowed, fast, background);
+            if physical * width >= CONSOLE_PROCESSORS {
+                assert_eq!((selected.bound, recording), (Some(p_mask as usize), None));
+            } else {
+                assert_eq!((selected.bound, recording), (None, Some(p_mask)));
+            }
+            assert_eq!(background & p_mask, 0);
+        }
+    }
+
+    #[test]
+    fn background_excludes_unknown_and_non_shared_processors_before_counting_spares() {
+        let cores: Vec<_> = (0..20).map(|i| (u8::from(i < 8), 1u64 << i)).collect();
+        let fast = fastest_mask(&cores).unwrap();
+        let caches = [(32, 0x10_0fff), (8, 0xf_f000)];
+        let shared = super::shared_l3_mask(&cores, &caches, fast);
+        assert_eq!(shared, 0xfff);
+        assert_eq!(super::spare_cores(shared, fast), 0xf00);
+        assert_eq!(super::spare_cores(shared & !0x100, fast), 0);
+        assert_eq!(super::shared_l3_mask(&cores, &[], fast), 0);
+    }
+
+    #[test]
+    fn recording_preference_respects_role_and_restricted_or_small_pools() {
+        use super::{TITLE_JOB_WORKER_ENTRY, TITLE_RENDER_ENTRIES, TITLE_SUBRENDER_ENTRY, recording_entry, recording_pool};
+        for entry in TITLE_RENDER_ENTRIES.into_iter().chain([TITLE_SUBRENDER_ENTRY]) {
+            assert!(recording_entry(Some(entry)));
+        }
+        for entry in [None, Some(0), Some(TITLE_JOB_WORKER_ENTRY)] {
+            assert!(!recording_entry(entry));
+        }
+        // E cores first, P cores last. Masking off P cores cannot promote E cores.
+        let cores: Vec<_> = (0..20).map(|i| (u8::from(i >= 12), 1u64 << i)).collect();
+        let fast = fastest_mask(&cores).unwrap();
+        let choose = |allowed| {
+            let selected = select_cores(&cores, allowed, fast, fast, Mode::Fast);
+            recording_pool(selected, allowed, fast, super::spare_cores(allowed, fast))
+        };
+        assert_eq!(choose(0xf_ffff), Some(0xff000));
+        assert_eq!(choose(0x7_ffff), None);
+        assert_eq!(choose(0xf_f00f), None);
+        assert_eq!(choose(0xfff), None);
+    }
+
+    #[test]
+    fn split_is_automatic_and_respects_explicit_worker_policies() {
+        use super::{auto_translators, parse_mode};
+        for raw in [None, Some(""), Some("auto"), Some(" CCD ")] {
+            assert_eq!(parse_mode(raw), Some(Mode::Ccd));
+        }
+        assert_eq!(parse_mode(Some(" Split ")), Some(Mode::Split));
+        assert_eq!(parse_mode(Some("fast")), Some(Mode::Fast));
+        assert_eq!(parse_mode(Some("PRIMARY")), Some(Mode::Primary));
+        assert_eq!(parse_mode(Some("title")), Some(Mode::Title));
+        assert_eq!(parse_mode(Some("free")), Some(Mode::Free));
+        assert_eq!(parse_mode(Some("unknown")), None);
+        assert!(auto_translators(None));
+        assert!(auto_translators(Some(" AUTO ")));
+        for raw in ["all", "off", "0", "false", "free", "fast"] {
+            assert!(!auto_translators(Some(raw)));
+        }
+    }
+
+    #[test]
+    fn split_partitions_equal_and_asymmetric_ccds_within_process_affinity() {
+        let cores: Vec<_> = (0..16).map(|i| (1, 3u64 << (i * 2))).collect();
+        let fast = fastest_mask(&cores).unwrap();
+        let (first, second) = (0xffff, 0xffff_0000);
+        let equal = largest_cache_mask(&[(32, first), (32, second)], fast);
+        let split = |allowed| select_cores(&cores, allowed, equal, fast, Mode::Split);
+        let both = split(fast);
+        assert_eq!((both.bound, both.layer), (Some(0xffff), Some(0xffff_0000)));
+        assert_eq!((both.physical, both.frame_threads), (8, Some(16)));
+        assert_eq!(AudioCores::Fast.mask(both), both.layer);
+        assert_eq!(AudioCores::Primary.mask(both), Some(0x5555_0000));
+        assert_eq!(both.title_primary, Some(0x5555));
+        assert_eq!(AudioCores::All.mask(both), None);
+        let x3d = largest_cache_mask(&[(32, first), (96, second)], fast);
+        let reversed = select_cores(&cores, fast, x3d, fast, Mode::Split);
+        assert_eq!((reversed.bound, reversed.layer), (both.layer, both.bound));
+
+        // Exactly eight spare threads suffice. Seven fall back to fast.
+        let partial = split(0xff_ffff);
+        assert_eq!(partial.layer, Some(0xff_0000));
+        assert_eq!((partial.physical, partial.frame_threads), (4, Some(8)));
+        assert_eq!(split(0x7f_ffff).layer, None);
+        let restricted = split(second | 1);
+        assert_eq!((restricted.bound, restricted.layer), (None, None));
+        assert_eq!(split(second).bound, None);
+        assert_eq!(split(second).layer, None);
+        for mode in [Mode::Fast, Mode::Primary, Mode::Free, Mode::Title] {
+            assert_eq!(select_cores(&cores, fast, equal, fast, mode).layer, None);
+        }
+
+        // 7900X3D: six cores per CCD, only one with the larger cache.
+        let fast = 0xff_ffff;
+        let preferred = largest_cache_mask(&[(96, 0xfff), (32, 0xff_f000)], fast);
+        let six = select_cores(&cores[..12], fast, preferred, fast, Mode::Split);
+        assert_eq!((six.bound, six.layer), (Some(0xfff), Some(0xff_f000)));
+        assert_eq!((six.physical, six.frame_threads), (6, Some(12)));
+        // 7900X: two small equal domains still keep their existing union.
+        let equal = largest_cache_mask(&[(32, 0xfff), (32, 0xff_f000)], fast);
+        let all = select_cores(&cores[..12], fast, equal, fast, Mode::Split);
+        assert_eq!((all.bound, all.layer), (None, None));
+    }
+
+    #[test]
+    fn split_leaves_single_ccd_and_hybrid_frame_pools_unchanged() {
+        let mut cores: Vec<_> = (0..8).map(|i| (1, 3u64 << (i * 2))).collect();
+        let single = select_cores(&cores, 0xffff, 0xffff, 0xffff, Mode::Split);
+        assert_eq!((single.bound, single.layer, single.frame_threads), (None, None, None));
+        cores.extend((16..24).map(|i| (0, 1 << i)));
+        let fast = fastest_mask(&cores).unwrap();
+        let hybrid = select_cores(&cores, 0xff_ffff, fast, fast, Mode::Split);
+        assert_eq!((hybrid.bound, hybrid.layer, hybrid.frame_threads), (Some(0xffff), None, Some(16)));
+        assert_eq!(super::spare_cores(0xff_ffff, fast), 0xff_0000);
+        let small = select_cores(&cores, 0xff_0fff, fast, fast, Mode::Split);
+        assert_eq!((small.bound, small.layer, small.frame_threads), (None, None, Some(12)));
+    }
+
+    #[test]
+    fn background_ecores_are_decoupled_from_binding() {
+        // A 6P+8E host is not hard-bound but still has spare E-cores.
+        assert_eq!(super::spare_cores(0xf_ffff, 0x0fff), 0xf_f000);
+        // Arrow Lake 8P (no SMT) + 16E.
+        assert_eq!(super::spare_cores(0xff_ffff, 0xff), 0xff_ff00);
+    }
+
+    #[test]
+    fn title_entry_priorities_fix_the_console_inversion() {
+        use super::{TITLE_JOB_WORKER_ENTRY, TITLE_RENDER_ENTRIES, TITLE_SUBRENDER_ENTRY, title_priority_for_entry};
+        assert_eq!(title_priority_for_entry(Some(TITLE_SUBRENDER_ENTRY), 0), 2);
+        assert_eq!(title_priority_for_entry(Some(TITLE_SUBRENDER_ENTRY), 2), 2);
+        for render in TITLE_RENDER_ENTRIES {
+            assert_eq!(title_priority_for_entry(Some(render), 1), 2);
+        }
+        // SysDependency jobs drop below recording; other job requests pass.
+        assert_eq!(title_priority_for_entry(Some(TITLE_JOB_WORKER_ENTRY), 2), 0);
+        assert_eq!(title_priority_for_entry(Some(TITLE_JOB_WORKER_ENTRY), 1), 1);
+        assert_eq!(title_priority_for_entry(Some(TITLE_JOB_WORKER_ENTRY), 15), 15);
+        // Unknown threads and lowerings below the request are untouched.
+        assert_eq!(title_priority_for_entry(None, 2), 2);
+        assert_eq!(title_priority_for_entry(Some(0x1234), 2), 2);
+        assert_eq!(title_priority_for_entry(Some(TITLE_SUBRENDER_ENTRY), 15), 15);
+        assert_eq!(super::title_entry_rva(std::ptr::null(), std::ptr::null_mut()), None);
+    }
+
+    #[test]
+    fn job_workers_use_the_spare_cores_only_when_asked() {
+        use super::{JobCores, Placement, TITLE_JOB_WORKER_ENTRY, TITLE_SUBRENDER_ENTRY, job_mask, job_worker};
+        let job_mask = |asked, selected, spare| {
+            job_mask(JobCores::parse(asked).unwrap_or(JobCores::Auto), selected, spare)
+        };
+        let hybrid = Placement { bound: Some(0xffff), ..Default::default() };
+        let spare = 0xff_0000;
+        assert_eq!(job_mask(None, hybrid, spare), None);
+        assert_eq!(job_mask(Some("auto"), hybrid, spare), None);
+        assert_eq!(job_mask(Some("0"), hybrid, spare), None);
+        assert_eq!(job_mask(Some(" All "), hybrid, spare), Some(0xff_ffff));
+        // No spare cores, nothing bound, or the spare ones are another CCD's.
+        assert_eq!(job_mask(Some("all"), hybrid, 0), None);
+        assert_eq!(job_mask(Some("all"), Placement::default(), spare), None);
+        for ccd in [Placement { layer: Some(spare), ..hybrid }, Placement { offload: Some(spare as u64), ..hybrid }] {
+            assert_eq!(job_mask(Some("all"), ccd, spare), None);
+            // The other half, with the title's or without; not asked for, nothing.
+            assert_eq!(job_mask(Some(" Both "), ccd, spare), Some(0xff_ffff));
+            assert_eq!(job_mask(Some("OTHER"), ccd, spare), Some(spare));
+            for not in [None, Some(""), Some("0"), Some("off"), Some("title"), Some("1"), Some("others")] {
+                assert_eq!(job_mask(not, ccd, spare), None, "{not:?}");
+            }
+        }
+        // Too small a half to be alone on.
+        let small = Placement { offload: Some(0x7f_0000), ..hybrid };
+        assert_eq!(job_mask(None, Placement { job_half: Some(spare as u64), ..small }, 0), Some(spare));
+        assert_eq!(job_mask(Some("title"), Placement { job_half: Some(spare as u64), ..small }, 0), None);
+        assert_eq!(job_mask(Some("other"), small, 0), None);
+        assert_eq!(job_mask(Some("both"), small, 0), Some(0x7f_ffff));
+        // The mixer shares the entry, but asks for time critical.
+        assert!(job_worker(Some(TITLE_JOB_WORKER_ENTRY), 2));
+        assert!(!job_worker(Some(TITLE_JOB_WORKER_ENTRY), 15));
+        assert!(!job_worker(Some(TITLE_SUBRENDER_ENTRY), 2));
+        assert!(!job_worker(None, 2));
+    }
+
+    /// Each way on each kind of processor, as it is placed.
+    #[test]
+    fn job_workers_go_to_the_other_half_of_a_sixteen_core_processor_alone() {
+        use super::{JobCores, cache_mask_for_process, job_mask, like_half, shared_l3_mask, spare_cores};
+        // The processors by itself; then with `title`, `all`, `both` and `other`.
+        let ways = |cores: &[(u8, u64)], caches: &[(u64, u64)], mode: Mode| {
+            let fast = fastest_mask(cores).unwrap();
+            let all = cores.iter().fold(0, |all, core| all | core.1);
+            let mut p = select_cores(cores, all, cache_mask_for_process(caches, fast, all), fast, mode);
+            p.job_half = like_half(cores, caches, fast & all, p);
+            // As `chosen` finds the background's processors.
+            let background = match (p.layer, p.offload) {
+                (Some(layer), _) => layer as u64,
+                (None, Some(offload)) => offload,
+                (None, None) => spare_cores(all & shared_l3_mask(cores, caches, fast), fast),
+            };
+            [JobCores::Auto, JobCores::Title, JobCores::All, JobCores::Both, JobCores::Other]
+                .map(|asked| job_mask(asked, p, background as usize))
+        };
+        let (first, second) = (0xffffu64, 0xffff_0000u64);
+        let asked = [None, None, None, Some(0xffff_ffff), Some(second as usize)];
+        let itself = [Some(second as usize), None, None, Some(0xffff_ffff), Some(second as usize)];
+        // 5950X, 7950X, 9950X: by itself. With the layer's own threads on the other half (`split`), only when asked for.
+        let alike = [(32 * MIB, first), (32 * MIB, second)];
+        assert_eq!(ways(&smt_cores(16), &alike, Mode::Ccd), itself);
+        assert_eq!(ways(&smt_cores(16), &alike, Mode::Split), asked);
+        // 9950X3D, 7950X3D: only when asked for, whichever half has the cache.
+        for mode in [Mode::Ccd, Mode::Split] {
+            assert_eq!(ways(&smt_cores(16), &[(96 * MIB, first), (32 * MIB, second)], mode), asked, "{mode:?}");
+        }
+        assert_eq!(
+            ways(&smt_cores(16), &[(32 * MIB, first), (96 * MIB, second)], Mode::Ccd),
+            [None, None, None, Some(0xffff_ffff), Some(first as usize)]
+        );
+        // The host says nothing of its caches: nothing is known to be alike.
+        assert_eq!(ways(&smt_cores(16), &[], Mode::Ccd)[0], None);
+        // Placed any other way there is no half set apart.
+        for mode in [Mode::Fast, Mode::Title, Mode::Free] {
+            let got = ways(&smt_cores(16), &[(32 * MIB, first), (32 * MIB, second)], mode);
+            assert_eq!(got, [None; 5], "{mode:?}");
+        }
+        for mode in [Mode::Ccd, Mode::Split] {
+            // 9800X3D, 7800X3D, 9700X: one half.
+            for size in [96, 32] {
+                assert_eq!(ways(&smt_cores(8), &[(size * MIB, first)], mode), [None; 5], "{mode:?}");
+            }
+            // 7900X3D and 7900X: two halves of six cores.
+            for size in [96, 32] {
+                let caches = [(size * MIB, 0xfff), (32 * MIB, 0xff_f000)];
+                assert_eq!(ways(&smt_cores(12), &caches, mode), [None; 5], "{mode:?}");
+            }
+        }
+        // Intel's hybrids, 8P+16E, 8P+8E and 6P+8E (where nothing is bound): `all` as before, no halves.
+        for (fast, slow, all) in [(8, 16, Some(0xffff_ffff)), (8, 8, Some(0xff_ffff)), (6, 8, None)] {
+            let mut cores = smt_cores(fast);
+            cores.extend((2 * fast..2 * fast + slow).map(|n| (0u8, 1u64 << n)));
+            let under = cores.iter().fold(0, |all, core| all | core.1);
+            assert_eq!(ways(&cores, &[(36 * MIB, under)], Mode::Fast), [None, None, all, None, None], "{fast}P+{slow}E");
+        }
+    }
+
+    /// The other half by itself needs two halves that are alike, with eight cores of the process's in each.
+    #[test]
+    fn a_half_is_the_job_workers_by_itself_only_beside_one_like_it() {
+        use super::{cache_mask_for_process, like_half};
+        let half = |cores: usize, caches: &[(u64, u64)], allowed: u64| {
+            let (cores, all) = (smt_cores(cores), if cores == 32 { u64::MAX } else { (1 << (2 * cores)) - 1 });
+            let usable = all & allowed;
+            let p = select_cores(&cores, usable, cache_mask_for_process(caches, all, usable), all, Mode::Ccd);
+            (p.offload, like_half(&cores, caches, usable, p))
+        };
+        let two = [(32 * MIB, 0xffffu64), (32 * MIB, 0xffff_0000)];
+        assert_eq!(half(16, &two, u64::MAX), (Some(0xffff_0000), Some(0xffff_0000)));
+        // One hardware thread less leaves eight cores, a whole core less does not: on the other half, and on the title's.
+        assert_eq!(half(16, &two, !(1 << 31)), (Some(0x7fff_0000), Some(0x7fff_0000)));
+        assert_eq!(half(16, &two, !(3 << 30)), (Some(0x3fff_0000), None));
+        assert_eq!(half(16, &two, !(1 << 1)), (Some(0xffff_0000), Some(0xffff_0000)));
+        assert_eq!(half(16, &two, !3), (Some(0xffff_0000), None));
+        // Four times eight cores (a workstation's): never measured.
+        let four: Vec<_> = (0..4).map(|n| (32 * MIB, 0xffffu64 << (16 * n))).collect();
+        assert_eq!(half(32, &four, u64::MAX), (Some(!0xffff), None));
+        // A cache size that differs by however little is another kind of half.
+        assert_eq!(half(16, &[(32 * MIB, 0xffff), (31 * MIB, 0xffff_0000)], u64::MAX), (Some(0xffff_0000), None));
+    }
+
+    #[test]
+    fn a_word_job_cores_does_not_know_is_not_taken_for_another() {
+        use super::JobCores;
+        for (word, asked) in [
+            (None, Some(JobCores::Auto)),
+            (Some(" "), Some(JobCores::Auto)),
+            (Some("Auto"), Some(JobCores::Auto)),
+            (Some("0"), Some(JobCores::Title)),
+            (Some("off"), Some(JobCores::Title)),
+            (Some(" Title "), Some(JobCores::Title)),
+            (Some("ALL"), Some(JobCores::All)),
+            (Some(" both"), Some(JobCores::Both)),
+            (Some("Other"), Some(JobCores::Other)),
+            (Some("1"), None),
+            (Some("both,other"), None),
+        ] {
+            assert_eq!(JobCores::parse(word), asked, "{word:?}");
+        }
+    }
+
+    /// A thread's mask, as the host has it.
+    fn mask_of(thread: *mut std::ffi::c_void) -> usize {
+        use super::{GroupAffinity, host};
+        let get = host!("kernel32.dll", "GetThreadGroupAffinity": extern "system" fn(*mut std::ffi::c_void, *mut GroupAffinity) -> i32);
+        let mut has = GroupAffinity { mask: 0, group: 0, reserved: [0; 3] };
+        assert_ne!(get(thread, &mut has), 0, "{}", std::io::Error::last_os_error());
+        has.mask
+    }
+
+    /// Real threads there and back: each to the very mask it had, one that has ended in no one's way.
+    #[test]
+    fn job_workers_go_there_and_back_by_handles_of_our_own() {
+        use super::{JobWorkers, current_thread};
+        use std::os::windows::io::AsRawHandle;
+        use std::sync::mpsc::{Sender, channel};
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessAffinityMask, SetThreadAffinityMask};
+
+        fn waits() -> (Sender<()>, std::thread::JoinHandle<()>) {
+            let (end, ends) = channel();
+            let thread = std::thread::spawn(move || {
+                let _ = ends.recv();
+            });
+            (end, thread)
+        }
+        let (mut all, mut system) = (0usize, 0usize);
+        // SAFETY: two places for the answer.
+        assert_ne!(unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut all, &mut system) }, 0);
+        let one = all & all.wrapping_neg();
+        // (On a host of one processor they are the same, and the test still holds.)
+        let there = if all == one { one } else { all & !one };
+
+        let (first, second, third) = (waits(), waits(), waits());
+        let raw = |w: &(Sender<()>, std::thread::JoinHandle<()>)| w.1.as_raw_handle();
+        // SAFETY: a live thread's handle and a processor of the process.
+        assert_ne!(unsafe { SetThreadAffinityMask(raw(&first), one) }, 0);
+
+        let mut jobs = JobWorkers::new();
+        for _ in 0..2 {
+            // Taken in once, however often it asks for its priority.
+            jobs.add(raw(&first), there);
+            jobs.add(raw(&second), there);
+            assert_eq!((jobs.workers.len(), jobs.moved(), jobs.refused), (2, 2, 0));
+        }
+        assert_eq!((mask_of(raw(&first)), mask_of(raw(&second))), (there, there));
+        for _ in 0..2 {
+            jobs.go(false, there);
+            assert_eq!((mask_of(raw(&first)), mask_of(raw(&second)), jobs.moved()), (one, all, 0));
+            jobs.go(false, there);
+            assert_eq!((mask_of(raw(&first)), mask_of(raw(&second))), (one, all));
+            jobs.go(true, there);
+            assert_eq!((mask_of(raw(&first)), mask_of(raw(&second)), jobs.moved()), (there, there, 2));
+        }
+
+        // One that comes while they are off it stays where it is until they go.
+        jobs.go(false, there);
+        jobs.add(raw(&third), there);
+        assert_eq!((mask_of(raw(&third)), jobs.workers.len(), jobs.moved()), (all, 3, 0));
+
+        // The first ends and its handle is closed: the others go on, with no refusal.
+        drop(first.0);
+        first.1.join().unwrap();
+        jobs.go(true, there);
+        assert_eq!((jobs.workers.len(), jobs.moved(), jobs.refused), (2, 2, 0));
+        assert_eq!((mask_of(raw(&second)), mask_of(raw(&third))), (there, there));
+        jobs.go(false, there);
+        assert_eq!((mask_of(raw(&second)), mask_of(raw(&third))), (all, all));
+        jobs.go(true, there);
+
+        // One that asks for itself does so by a handle that means another thread elsewhere.
+        let jobs = std::sync::Mutex::new(jobs);
+        std::thread::scope(|scope| {
+            let own = scope.spawn(|| {
+                jobs.lock().unwrap().add(current_thread(), there);
+                mask_of(current_thread())
+            });
+            assert_eq!(own.join().unwrap(), there);
+        });
+        assert_eq!(mask_of(current_thread()), all);
+
+        // What is no thread is refused, and said.
+        let mut jobs = jobs.into_inner().unwrap();
+        jobs.add(std::ptr::null_mut(), there);
+        assert_eq!((jobs.workers.len(), jobs.refused), (2, 1));
+        for (end, thread) in [second, third] {
+            drop(end);
+            thread.join().unwrap();
+        }
+        jobs.go(false, there);
+        assert_eq!((jobs.workers.len(), jobs.refused), (0, 1));
+    }
+
+    /// A mask the host will not take leaves the worker where it was, to go on from there.
+    #[test]
+    fn a_refused_job_worker_stays_where_it_is() {
+        use super::{JobWorkers, current_thread};
+        std::thread::spawn(|| {
+            let before = mask_of(current_thread());
+            let mut jobs = JobWorkers::new();
+            // No processor at all is never taken.
+            jobs.add(current_thread(), 0);
+            assert_eq!((jobs.workers.len(), jobs.moved(), jobs.refused), (1, 0, 1));
+            jobs.go(false, 0);
+            assert_eq!((mask_of(current_thread()), jobs.refused), (before, 1));
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn audio_cores_mode_parsing_defaults_to_fast() {
+        for value in [None, Some("fast"), Some("invalid")] {
+            assert_eq!(AudioCores::parse(value), AudioCores::Fast);
+        }
+        assert_eq!(AudioCores::parse(Some(" primary ")), AudioCores::Primary);
+        assert_eq!(AudioCores::parse(Some("all")), AudioCores::All);
+    }
+
+    #[test]
+    fn unknown_topology_estimates_smt_without_overriding_known_core_counts() {
+        assert_eq!(super::physical_or_estimate(0, 16), 8);
+        assert_eq!(super::physical_or_estimate(0, 1), 1);
+        assert_eq!(super::physical_or_estimate(0, 0), 1);
+        assert_eq!(super::physical_or_estimate(16, 16), 16);
+    }
+
+    #[test]
+    fn primary_audio_preserves_translated_title_masks() {
+        assert!(!AudioCores::Primary.overrides_title(Mode::Title));
+        assert!(AudioCores::Primary.overrides_title(Mode::Fast));
+        assert!(!AudioCores::All.overrides_title(Mode::Fast));
+    }
+
+    #[test]
+    fn primary_mask_extracts_one_logical_cpu_per_physical_fast_core() {
+        let uniform: Vec<_> = (0..8).map(|i| (1, 3u64 << (2 * i))).collect();
+        let mut hybrid = uniform[..6].to_vec();
+        hybrid.extend((12..20).map(|i| (0, 1 << i)));
+        let plain: Vec<_> = (0..8).map(|i| (0, 1 << i)).collect();
+        for (cores, allowed, fast, primary, physical) in [
+            (&uniform, 0xffff, None, Some(0x5555), 8),
+            (&hybrid, 0xfffff, None, Some(0x0555), 6),
+            (&plain, 0xff, None, None, 8),
+            (&uniform, 0x0002, None, None, 1),
+            (&uniform, 0x000e, None, Some(0x0006), 2),
+            (&hybrid, 0xff002, None, Some(2), 1),
+        ] {
+            let mask = fastest_mask(cores).unwrap();
+            let selected = select_cores(cores, allowed, mask, mask, Mode::Fast);
+            assert_eq!(selected.physical, physical);
+            assert_eq!(AudioCores::Fast.mask(selected), fast);
+            assert_eq!(AudioCores::Primary.mask(selected), primary);
+            assert_eq!(AudioCores::All.mask(selected), None);
+            let global = select_cores(cores, allowed, mask, mask, Mode::Primary);
+            assert_eq!(global.bound, primary);
+            assert_eq!(AudioCores::Fast.mask(global), primary);
+            assert_eq!(AudioCores::All.mask(global), None);
+        }
+        assert_eq!(AudioCores::Primary.mask(Default::default()), None);
+    }
+
+    #[test]
+    fn title_audio_registers_once_and_reverts_only_successful_registrations() {
+        use super::{ProAudio, TITLE_AUDIO, ensure_title_audio};
+        use std::ffi::c_void;
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        static REVERTS: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "system" fn revert(_: *mut c_void) -> i32 {
+            REVERTS.fetch_add(1, Relaxed);
+            1
+        }
+        for success in [false, true] {
+            std::thread::spawn(move || {
+                for priority in [2, i32::MAX] {
+                    ensure_title_audio(priority, || panic!("unexpected registration"));
+                }
+                let mut attempts = 0;
+                for _ in 0..3 {
+                    ensure_title_audio(15, || {
+                        attempts += 1;
+                        success.then(|| ProAudio { handle: std::ptr::dangling_mut(), revert })
+                    });
+                }
+                assert_eq!(attempts, 1);
+                assert_eq!(REVERTS.load(Relaxed), 0);
+                drop(TITLE_AUDIO.take());
+            }).join().unwrap();
+            assert_eq!(REVERTS.load(Relaxed), usize::from(success));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn title_audio_mmcss_reverts_on_self_demotion_and_can_register_again() {
+        use super::{ProAudio, THREAD_PRIORITY_TIME_CRITICAL, TITLE_ATTEMPTED, current_thread, set_thread_priority};
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+        static REVERTS: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "system" fn revert(_: *mut std::ffi::c_void) -> i32 {
+            REVERTS.fetch_add(1, Relaxed);
+            1
+        }
+
+        // Use real Windows priority changes on a disposable thread. Only the
+        // AVRT calls are simulated so the test also runs without the service.
+        std::thread::spawn(|| {
+            let thread = current_thread();
+            let set = |priority, enabled| {
+                set_thread_priority(thread, priority, enabled, || {
+                    assert!(enabled);
+                    assert_eq!(priority, THREAD_PRIORITY_TIME_CRITICAL);
+                    Some(ProAudio { handle: std::ptr::dangling_mut(), revert })
+                })
+            };
+            for (enabled, before) in [(false, 0), (true, 0), (true, 1)] {
+                assert_ne!(set(THREAD_PRIORITY_TIME_CRITICAL, enabled), 0);
+                assert_eq!(TITLE_ATTEMPTED.get(), enabled);
+                assert_eq!(REVERTS.load(Relaxed), before);
+                assert_ne!(set(0, enabled), 0);
+                assert!(!TITLE_ATTEMPTED.get());
+                assert_eq!(REVERTS.load(Relaxed), before + usize::from(enabled));
+            }
+        }).join().unwrap();
+        assert_eq!(REVERTS.load(Relaxed), 2);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn suspended_title_audio_registers_on_the_target_before_its_first_instruction() {
+        use std::ptr::{null, null_mut};
+        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+        use windows_sys::Win32::System::Threading::{GetExitCodeThread, ResumeThread, WaitForSingleObject};
+
+        extern "system" fn entry(_: *mut std::ffi::c_void) -> u32 {
+            u32::from(super::TITLE_ATTEMPTED.get())
+        }
+
+        // Each process reads the opt-in once. Exercise all settings without
+        // changing the environment under other tests.
+        let Ok(expected) = std::env::var("WOOL_TEST_AUDIO_MMCSS") else {
+            for value in [None, Some("0"), Some("1")] {
+                let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+                child.args(["--exact", std::thread::current().name().unwrap()])
+                    .env("WOOL_TEST_AUDIO_MMCSS", value.unwrap_or("0"))
+                    .env_remove("WOOL_AUDIO_MMCSS");
+                if let Some(value) = value {
+                    child.env("WOOL_AUDIO_MMCSS", value);
+                }
+                let output = child.output().unwrap();
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                assert!(
+                    output.status.success() && stdout.contains("1 passed;"),
+                    "{stdout}{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            return;
+        };
+        for priority in [0, super::THREAD_PRIORITY_TIME_CRITICAL] {
+            let thread = super::CreateThread(
+                null(), 0, entry as *const _, null_mut(), super::CREATE_SUSPENDED, null_mut(),
+            );
+            assert!(!thread.is_null());
+            let set = super::SetThreadPriority(thread, priority);
+            let mut attempted = 0;
+            // SAFETY: this test owns the handle. The entry uses no borrowed data
+            // and returns whether it attempted MMCSS, independent of OS support.
+            let (resumed, wait, read) = unsafe {
+                let resumed = ResumeThread(thread);
+                let wait = WaitForSingleObject(thread, 5000);
+                let read = GetExitCodeThread(thread, &mut attempted);
+                CloseHandle(thread);
+                (resumed, wait, read)
+            };
+            assert_ne!(set, 0);
+            assert_eq!(resumed, 1);
+            assert_eq!(wait, WAIT_OBJECT_0);
+            assert_ne!(read, 0);
+            assert_eq!(attempted, u32::from(expected == "1" && priority == super::THREAD_PRIORITY_TIME_CRITICAL));
+            assert!(!super::TITLE_ATTEMPTED.get());
+        }
+    }
+
+    #[test]
+    fn recording_priority_and_audio_mmcss_require_explicit_opt_in() {
+        for value in [None, Some("0"), Some("off"), Some("false"), Some("other")] {
+            assert!(!super::priority_opt_in(value));
+        }
+        for value in [" 1 ", "ON", "true"] {
+            assert!(super::priority_opt_in(Some(value)));
+        }
+    }
+
+    #[test]
+    fn recording_priority_respects_title_cap_and_restores_after_nested_phases() {
+        use std::cell::Cell;
+        for (cap, expected) in [(None, 2), (Some(15), 2), (Some(1), 1), (Some(0), 0), (Some(-2), -2)] {
+            let priority = Cell::new(-2);
+            let writes = Cell::new(0);
+            let get = || priority.get();
+            let set = |p| {
+                priority.set(p);
+                writes.set(writes.get() + 1);
+                true
+            };
+            let result = super::record_at_priority(cap, get, set, || {
+                assert_eq!(get(), expected);
+                let nested = super::record_at_priority(cap, get, set, get);
+                assert_eq!(get(), expected);
+                nested
+            });
+            assert_eq!(result, expected);
+            assert_eq!(get(), -2);
+            assert_eq!(writes.get(), if expected == -2 { 0 } else { 2 });
+        }
+    }
+
+    #[test]
+    fn recording_priority_leaves_higher_priorities_and_failed_calls_alone() {
+        for existing in [2, 15, i32::MAX] {
+            let result = super::record_at_priority(None, || existing, |_| panic!("unexpected write"), || 42);
+            assert_eq!(result, 42);
+        }
+        let result = super::record_at_priority(
+            None,
+            || 0,
+            |p| {
+                assert_eq!(p, 2);
+                false
+            },
+            || 42,
+        );
+        assert_eq!(result, 42);
+    }
+
+    #[test]
+    fn recording_priority_preserves_a_change_during_the_phase() {
+        use std::cell::Cell;
+        for changed in [-1, 1, 15, i32::MAX] {
+            let priority = Cell::new(0);
+            super::record_at_priority(
+                None,
+                || priority.get(),
+                |p| {
+                    priority.set(p);
+                    true
+                },
+                || {
+                    assert_eq!(priority.get(), 2);
+                    priority.set(changed);
+                },
+            );
+            assert_eq!(priority.get(), changed);
+        }
+    }
+
+    #[test]
+    fn ecoqos_opt_out_is_default_on_with_an_off_switch() {
+        for value in [None, Some(""), Some("1"), Some("on"), Some("TRUE")] {
+            assert!(super::ecoqos_opt_out(value));
+        }
+        for value in ["0", "off", "OFF", "false", "no", " allow "] {
+            assert!(!super::ecoqos_opt_out(Some(value)));
+        }
+    }
+
+    #[test]
+    fn full_speed_opt_out_succeeds_on_this_thread() {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, GetThreadInformation, THREAD_POWER_THROTTLING_CURRENT_VERSION,
+            THREAD_POWER_THROTTLING_EXECUTION_SPEED, THREAD_POWER_THROTTLING_STATE, ThreadPowerThrottling,
+        };
+        // SAFETY: the calling thread's pseudo-handle, used synchronously.
+        let thread = unsafe { GetCurrentThread() };
+        super::full_speed(thread);
+        let mut state = THREAD_POWER_THROTTLING_STATE {
+            Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: 0,
+            StateMask: 0,
+        };
+        // SAFETY: `state` outlives the call.
+        let ok = unsafe {
+            GetThreadInformation(thread, ThreadPowerThrottling, (&raw mut state).cast(), size_of_val(&state) as u32)
+        };
+        if ok != 0 {
+            assert_eq!(state.ControlMask & THREAD_POWER_THROTTLING_EXECUTION_SPEED, THREAD_POWER_THROTTLING_EXECUTION_SPEED);
+            assert_eq!(state.StateMask & THREAD_POWER_THROTTLING_EXECUTION_SPEED, 0);
+        }
+    }
+
+    #[test]
+    fn background_affinity_respects_classes_and_process_restrictions() {
+        assert_eq!(super::spare_cores(0xffff, 0x0fff), 0xf000);
+        assert_eq!(super::spare_cores(0x7fff, 0x0fff), 0);
+        assert_eq!(super::spare_cores(0xffff, 0xffff), 0);
+        assert_eq!(super::spare_cores(0xf001, 0x0fff), 0);
+    }
 
     #[test]
     fn symmetric_l3_domains_choose_one_console_sized_domain() {
@@ -624,5 +2741,206 @@ mod tests {
     #[test]
     fn no_l3_cache_data_returns_an_empty_mask() {
         assert_eq!(largest_cache_mask(&[], u64::MAX), 0);
+    }
+
+    // Wave 13B: after LMB v0.7.0, GPL-3.0-or-later.
+    #[test]
+    fn no_lpe_is_opt_in_and_excludes_only_soc_lpe_cores() {
+        use super::{no_lpe_mask, parse_mode};
+        for raw in ["no-lpe", " NoLpe ", "no_lpe"] {
+            assert_eq!(parse_mode(Some(raw)), Some(Mode::NoLpe));
+        }
+        // The default stays ccd (AMD) / fast (others): no-lpe is never automatic.
+        assert_eq!(parse_mode(None), Some(Mode::Ccd));
+
+        // Core Ultra 9 185H: 6P/12T + 8 ring E (shared L3) + 2 LP-E (no L3).
+        let allowed = (1u64 << 22) - 1;
+        let p_l3 = (1u64 << 20) - 1;
+        let lpe = allowed & !p_l3;
+        assert_eq!(no_lpe_mask(true, p_l3, lpe, true, allowed), Some(p_l3));
+        // Core Ultra 9 285H: 6P/6T + 8 ring E + 2 LP-E keeps exactly 14.
+        let allowed = (1u64 << 16) - 1;
+        let p_l3 = (1u64 << 14) - 1;
+        assert_eq!(no_lpe_mask(true, p_l3, allowed & !p_l3, true, allowed), Some(p_l3));
+        // 2-tier i9-12900K (8P/16T + 8E, no LP-E): nothing to exclude.
+        let allowed = (1u64 << 24) - 1;
+        assert_eq!(no_lpe_mask(true, allowed, 0, true, allowed), None);
+        // Lunar Lake 4P + 4 LP-E: too few others for the console's processors.
+        let allowed = 0xff;
+        assert_eq!(no_lpe_mask(true, 0x0f, 0xf0, false, allowed), None);
+        // Uniform Ryzen: never hybrid.
+        let allowed = u64::from(u32::MAX);
+        assert_eq!(no_lpe_mask(false, allowed, 0, false, allowed), None);
+        // A process mask without the LP-E cores leaves nothing to do.
+        let allowed = (1u64 << 20) - 1;
+        assert_eq!(no_lpe_mask(true, allowed, 0x30_0000, true, allowed), None);
+    }
+
+    #[test]
+    fn no_lpe_places_like_fast() {
+        use super::{fastest_mask, select_cores};
+        // 185H: 12 P-core LPs (< 14) are not hard-bound in either mode.
+        let mut cores: Vec<(u8, u64)> = (0..6).map(|i| (1u8, 3u64 << (i * 2))).collect();
+        cores.extend((12..22).map(|lp| (0u8, 1u64 << lp)));
+        let fast = fastest_mask(&cores).unwrap();
+        let allowed = (1u64 << 22) - 1;
+        let a = select_cores(&cores, allowed, fast, fast, Mode::Fast);
+        let b = select_cores(&cores, allowed, fast, fast, Mode::NoLpe);
+        assert_eq!((a.bound, a.layer, a.frame_threads), (b.bound, b.layer, b.frame_threads));
+        assert_eq!(b.bound, None);
+        assert_eq!(b.no_lpe, None);
+    }
+
+    /// `cores` of `n` SMT cores (two siblings each) from processor 0, fast class.
+    fn smt_cores(n: usize) -> Vec<(u8, u64)> {
+        (0..n).map(|i| (1u8, 3u64 << (i * 2))).collect()
+    }
+
+    const MIB: u64 = 1024 * 1024;
+
+    #[test]
+    fn ccd_keeps_9950x3d_frame_threads_on_the_vcache_ccd_and_offloads_background() {
+        use wool_core::thread_policy::{CcdLayout, classify_ccd_layout};
+        // Ryzen 9 9950X3D / 7950X3D: CCD0 (0..16) has 96 MiB, CCD1 (16..32) 32 MiB.
+        let cores = smt_cores(16);
+        let fast = fastest_mask(&cores).unwrap();
+        let (ccd0, ccd1) = (0xffffu64, 0xffff_0000u64);
+        let caches = [(96 * MIB, ccd0), (32 * MIB, ccd1)];
+        let preferred = largest_cache_mask(&caches, fast);
+        assert_eq!(preferred, ccd0);
+        assert!(matches!(
+            classify_ccd_layout(&caches, fast),
+            Some(CcdLayout::Asymmetric { vcache, other, .. }) if vcache == ccd0 && other == ccd1
+        ));
+
+        let p = select_cores(&cores, fast, preferred, fast, Mode::Ccd);
+        // Title and every layer frame thread share the V-Cache CCD (no split).
+        assert_eq!((p.bound, p.layer), (Some(ccd0 as usize), None));
+        assert_eq!((p.physical, p.frame_threads), (8, Some(16)));
+        assert_eq!(p.title_primary, Some(0x5555));
+        // Only background work moves to the frequency CCD.
+        assert_eq!(p.offload, Some(ccd1));
+        assert_eq!(p.offload.unwrap() & preferred, 0);
+        // Audio follows the frame threads onto the V-Cache CCD.
+        assert_eq!(AudioCores::Fast.mask(p), Some(ccd0 as usize));
+        assert_eq!(AudioCores::Primary.mask(p), Some(0x5555));
+
+        // V-Cache die reported second: everything mirrors onto CCD1.
+        let caches = [(32 * MIB, ccd0), (96 * MIB, ccd1)];
+        let preferred = largest_cache_mask(&caches, fast);
+        let mirrored = select_cores(&cores, fast, preferred, fast, Mode::Ccd);
+        assert_eq!((mirrored.bound, mirrored.layer, mirrored.offload), (Some(ccd1 as usize), None, Some(ccd0)));
+
+        // Explicit `split` keeps the hard frame split onto the other CCD.
+        let split = select_cores(&cores, fast, ccd0, fast, Mode::Split);
+        assert_eq!((split.bound, split.layer, split.offload), (Some(ccd0 as usize), Some(ccd1 as usize), None));
+        // `fast` matches 0.3.0: frame threads on the V-Cache CCD, background free.
+        let fast_mode = select_cores(&cores, fast, ccd0, fast, Mode::Fast);
+        assert_eq!((fast_mode.bound, fast_mode.layer, fast_mode.offload), (p.bound, None, None));
+        assert_eq!(fast_mode.frame_threads, p.frame_threads);
+    }
+
+    #[test]
+    fn ccd_keeps_symmetric_16_core_frame_threads_on_one_ccd() {
+        use wool_core::thread_policy::{CcdLayout, classify_ccd_layout};
+        // Ryzen 9 9950X / 7950X: two equal 32 MiB CCDs.
+        let cores = smt_cores(16);
+        let fast = fastest_mask(&cores).unwrap();
+        let caches = [(32 * MIB, 0xffff), (32 * MIB, 0xffff_0000)];
+        assert!(matches!(classify_ccd_layout(&caches, fast), Some(CcdLayout::Symmetric { domains: 2, .. })));
+        let preferred = largest_cache_mask(&caches, fast);
+        let p = select_cores(&cores, fast, preferred, fast, Mode::Ccd);
+        assert_eq!((p.bound, p.layer, p.offload), (Some(0xffff), None, Some(0xffff_0000)));
+        assert_eq!(p.frame_threads, Some(16));
+    }
+
+    #[test]
+    fn ryzen_5950x_uses_second_equal_ccd_when_first_is_clipped() {
+        let cores = smt_cores(16);
+        let fast = fastest_mask(&cores).unwrap();
+        let caches = [(32 * MIB, 0xffff), (32 * MIB, 0xffff_0000)];
+        let allowed = fast & !7;
+        let preferred = super::cache_mask_for_process(&caches, fast, allowed);
+        let p = select_cores(&cores, allowed, preferred, fast, Mode::Ccd);
+        assert_eq!(p.bound, Some(0xffff_0000));
+        assert_eq!(p.offload, Some(0xfff8));
+        assert_eq!(AudioCores::Fast.mask(p), p.bound);
+        assert_eq!(super::cache_mask_for_process(&caches, fast, fast & !3), 0xffff);
+        let x3d = [(96 * MIB, 0xffff), caches[1]];
+        assert_eq!(super::cache_mask_for_process(&x3d, fast, allowed), 0xffff);
+    }
+
+    #[test]
+    fn alder_lake_12900k_keeps_frame_and_audio_on_p_cores() {
+        let mut cores = smt_cores(8);
+        cores.extend((16..24).map(|lp| (0, 1u64 << lp)));
+        let fast = fastest_mask(&cores).unwrap();
+        let all = 0xff_ffff;
+        let preferred = super::cache_mask_for_process(&[(30 * MIB, all)], fast, all);
+        let p = select_cores(&cores, all, preferred, fast, Mode::Ccd);
+        assert_eq!((p.bound, p.layer, p.offload), (Some(0xffff), None, None));
+        assert_eq!(AudioCores::Fast.mask(p), p.bound);
+        assert_eq!(AudioCores::Primary.mask(p), Some(0x5555));
+        assert_eq!(super::spare_cores(all, fast), 0xff_0000);
+    }
+
+    #[test]
+    fn ccd_respects_process_affinity_and_small_ccds() {
+        let cores = smt_cores(16);
+        let fast = fastest_mask(&cores).unwrap();
+        let (ccd0, ccd1) = (0xffffu64, 0xffff_0000u64);
+        // One CCD0 sibling masked off still leaves 15 >= 14 frame processors.
+        let p = select_cores(&cores, fast & !2, ccd0, fast, Mode::Ccd);
+        assert_eq!((p.bound, p.layer, p.offload), (Some((ccd0 & !2) as usize), None, Some(ccd1)));
+        // Fewer than eight other processors: no offload pool, placed as fast.
+        let p = select_cores(&cores, 0x7f_ffff, ccd0, fast, Mode::Ccd);
+        assert_eq!((p.bound, p.layer, p.offload), (Some(ccd0 as usize), None, None));
+        // Process limited to the frequency CCD: nothing to partition.
+        let p = select_cores(&cores, ccd1, ccd0, fast, Mode::Ccd);
+        assert_eq!((p.bound, p.layer, p.offload), (None, None, None));
+        // A remnant of the preferred CCD keeps neither colocation nor split.
+        let p = select_cores(&cores, ccd1 | 1, ccd0, fast, Mode::Ccd);
+        assert_eq!((p.bound, p.layer, p.offload), (None, None, None));
+
+        // 7900X3D (6+6): the V-Cache CCD gives only twelve processors, so the
+        // existing split stays (title on 96 MiB, frame threads on the other).
+        let six = smt_cores(12);
+        let fast = 0xff_ffff;
+        let preferred = largest_cache_mask(&[(96 * MIB, 0xfff), (32 * MIB, 0xff_f000)], fast);
+        let p = select_cores(&six, fast, preferred, fast, Mode::Ccd);
+        assert_eq!((p.bound, p.layer, p.offload), (Some(0xfff), Some(0xff_f000), None));
+        assert_eq!(p, select_cores(&six, fast, preferred, fast, Mode::Split));
+        // 7900X: two equal 12-processor CCDs keep their union, unbound.
+        let equal = largest_cache_mask(&[(32 * MIB, 0xfff), (32 * MIB, 0xff_f000)], fast);
+        let p = select_cores(&six, fast, equal, fast, Mode::Ccd);
+        assert_eq!((p.bound, p.layer, p.offload), (None, None, None));
+    }
+
+    #[test]
+    fn ccd_leaves_single_ccd_x3d_and_intel_hybrid_placement_unchanged() {
+        use wool_core::thread_policy::{CcdLayout, classify_ccd_layout};
+        // 9800X3D / 7800X3D: one 96 MiB CCD of 8C/16T. Same as fast and split.
+        let cores = smt_cores(8);
+        let fast = fastest_mask(&cores).unwrap();
+        assert_eq!(classify_ccd_layout(&[(96 * MIB, 0xffff)], fast), Some(CcdLayout::Single));
+        let preferred = largest_cache_mask(&[(96 * MIB, 0xffff)], fast);
+        for mode in [Mode::Ccd, Mode::Split, Mode::Fast] {
+            let p = select_cores(&cores, 0xffff, preferred, fast, mode);
+            assert_eq!((p.bound, p.layer, p.offload, p.frame_threads), (None, None, None, None), "{mode:?}");
+        }
+
+        // i9-13900K class 8P/16T + 16E, one ring L3: E-cores are never a CCD.
+        let mut cores = smt_cores(8);
+        cores.extend((16..32).map(|lp| (0u8, 1u64 << lp)));
+        let fast = fastest_mask(&cores).unwrap();
+        assert_eq!(fast, 0xffff);
+        let all = 0xffff_ffffu64;
+        assert_eq!(classify_ccd_layout(&[(36 * MIB, all)], fast), Some(CcdLayout::Single));
+        let ccd = select_cores(&cores, all, fast, fast, Mode::Ccd);
+        let fast_mode = select_cores(&cores, all, fast, fast, Mode::Fast);
+        assert_eq!(ccd, fast_mode);
+        assert_eq!((ccd.bound, ccd.layer, ccd.offload, ccd.frame_threads), (Some(0xffff), None, None, Some(16)));
+        // Spare ring E-cores still take background work as before.
+        assert_eq!(super::spare_cores(all & super::shared_l3_mask(&cores, &[(36 * MIB, all)], fast), fast), 0xffff_0000);
     }
 }

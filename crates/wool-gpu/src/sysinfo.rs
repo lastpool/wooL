@@ -43,15 +43,9 @@ pub fn parts() -> Option<&'static Parts> {
         return Some(p);
     }
     let host = crate::host::host()?;
-    let desc = host.adapter_desc()?;
+    let desc = host.nr_adapter()?;
     let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
-    let driver = match host.nvidia_driver_version() {
-        Some(v) => format!("{}.{:02}", v / 100, v % 100),
-        None => host
-            .umd_version()
-            .map(|v| format!("{}.{}.{}.{}", v >> 48, (v >> 32) & 0xffff, (v >> 16) & 0xffff, v & 0xffff))
-            .unwrap_or_default(),
-    };
+    let driver = host.umd_version().map(|v| driver_name(desc.VendorId, v)).unwrap_or_default();
     Some(PARTS.get_or_init(|| Parts {
         cpu: cpu_name(),
         ram: ram(),
@@ -65,8 +59,29 @@ pub fn parts() -> Option<&'static Parts> {
 pub fn usage() -> Option<Use> {
     let host = crate::host::host()?;
     let [own, _] = host.video_memory_groups()?;
-    let luid = host.adapter_desc().map(|d| (d.AdapterLuid.HighPart as u32, d.AdapterLuid.LowPart));
+    let luid = host.nr_adapter().map(|d| (d.AdapterLuid.HighPart as u32, d.AdapterLuid.LowPart));
     Some(Use { ours: own[1], all: luid.and_then(all_in_use), busy: crate::overlay::perf::busy() })
+}
+
+/// A driver's version as its maker writes it: NVIDIA's is the last five digits
+/// of the whole (32.0.15.8180 is 581.80), others' the four parts.
+fn driver_name(vendor: u32, version: u64) -> String {
+    let [a, b, c, d] = [48, 32, 16, 0].map(|at| (version >> at) & 0xffff);
+    if vendor == 0x10de {
+        let v = (c % 10) * 10_000 + d;
+        format!("{}.{:02}", v / 100, v % 100)
+    } else {
+        format!("{a}.{b}.{c}.{d}")
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_drivers_version_is_its_makers() {
+    let version = |p: [u64; 4]| p.iter().fold(0, |v, x| v << 16 | x);
+    assert_eq!(driver_name(0x10de, version([32, 0, 15, 8180])), "581.80");
+    assert_eq!(driver_name(0x10de, version([32, 0, 16, 2140])), "621.40");
+    assert_eq!(driver_name(0x1002, version([32, 0, 21025, 1024])), "32.0.21025.1024");
 }
 
 /// The processor's brand string, without "(R)", "(TM)", "CPU" and a trailing

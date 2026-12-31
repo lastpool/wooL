@@ -4,6 +4,7 @@
 //! processor's use, the process's and the shared memory, and the pipelines. With frame
 //! generation on, the rate gauge shows the screen's rate (generated frames included) marked with
 //! the factor and the title's own rate; the line, the lows and the frame time stay the title's.
+//! While it stands still, a line under the gauges says why (`crate::fgstill`).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -22,6 +23,8 @@ pub(crate) struct Medium {
     pub shown: Option<f32>,
     /// Frame generation: frames shown for each of the title's (0 or 1: off).
     pub generation: u32,
+    /// Why it stands still, once it does for longer than a moment.
+    pub still: Option<crate::fgstill::Why>,
     /// The last frames' times, milliseconds, oldest first.
     pub times: Vec<f32>,
     /// The last minute's 1 % low, 0.1 % low and longest frame, as times.
@@ -71,6 +74,9 @@ const GRAPH_TOP_MS: f32 = 34.0;
 const BARS: usize = 48;
 /// The lows' height, a row's height, and the footer's content with and without the pill.
 const LOWS: f32 = 41.95;
+/// The line why frame generation stands still, with the room under it.
+const STILL: f32 = 22.0;
+const STILL_ROOM: f32 = 12.0;
 const ROW: f32 = 26.0;
 const FOOT_PILL: f32 = 22.0;
 const FOOT_PLAIN: f32 = 18.84;
@@ -86,6 +92,7 @@ const UNIT: Type = Type(11.0, 500, 0.0);
 const ROW_LABEL: Type = Type(12.5, 400, 0.0);
 const ROW_VALUE: Type = Type(13.0, 600, 0.0);
 const PILL: Type = Type(10.5, 600, 0.0);
+const NOTE: Type = Type(12.0, 600, 0.0);
 
 /// The gauges' colours, from their start to their end.
 const RATE_GAUGE: ([u8; 3], [u8; 3]) = (WARM, PINK);
@@ -112,10 +119,15 @@ fn rows(m: &Medium) -> f32 {
     4.0 + if m.shared.is_some() { 1.0 } else { 0.0 }
 }
 
+/// The height the line under the gauges takes.
+fn still_high(m: &Medium) -> f32 {
+    if m.still.is_some() { STILL + STILL_ROOM } else { 0.0 }
+}
+
 /// The card's size in reference units.
 pub(super) fn units(m: &Medium) -> (f32, f32) {
     let foot = if m.compiling.is_some() { FOOT_PILL } else { FOOT_PLAIN };
-    let high = PAD + GAUGE + 16.0 + GRAPH + 16.0 + LOWS + 14.0 + rows(m) * ROW + 4.0 + 12.0 + foot + PAD;
+    let high = PAD + GAUGE + 16.0 + still_high(m) + GRAPH + 16.0 + LOWS + 14.0 + rows(m) * ROW + 4.0 + 12.0 + foot + PAD;
     (WIDE, high)
 }
 
@@ -171,8 +183,16 @@ fn contents(c: &mut Canvas, m: &Medium, fill: f32) {
     let colours = if m.vram.is_some_and(|v| v.used > v.target) { VRAM_OVER } else { VRAM_GAUGE };
     gauge(c, at(gauge_at(2), PAD), share, fill, colours, &used, (&of, UNDER, FAINT));
 
+    // Why frame generation stands still.
+    if let Some(why) = m.still {
+        let top = PAD + GAUGE + 10.0;
+        let (bx, by) = at(left, top);
+        c.rounded((bx, by, inner * k, STILL * k), STILL * k / 2.0, |_, _| (GOLD, 0.12));
+        line(top + 15.3).put_centred(c, px + (left + right) / 2.0 * k, NOTE, GENERATED, why.text());
+    }
+
     // The frames' times as bars, over the 30 and 60 fps lines.
-    let gy = PAD + GAUGE + 16.0;
+    let gy = PAD + GAUGE + 16.0 + still_high(m);
     let (bx, by) = at(left + GRAPH_IN, gy);
     let lines = style::bars(c, &m.times, (bx, by, (inner - GRAPH_IN) * k, GRAPH * k), BARS, GRAPH_TOP_MS, true);
     for (fps, ly) in lines {
@@ -359,6 +379,25 @@ mod tests {
         assert_eq!((r.figure.as_str(), r.under.as_str(), r.colour), ("58", "FPS", FAINT));
         assert!((r.share.unwrap() - 58.0 / 60.0).abs() < 1e-6);
         assert_eq!(rate_gauge(&Medium::default()).figure, "--");
+    }
+
+    /// The line fits across the card in every language, and the card is higher by it alone.
+    #[test]
+    fn the_reason_it_stands_still_fits_the_card() {
+        use crate::fgstill::Why;
+        for lang in ["en", "de", "es", "fr", "pl", "pt-BR", "ru", "tr", "zh-CN", "zh-TW"] {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../locales/{lang}.json"));
+            let words = std::fs::read_to_string(path).expect("the language's words");
+            for key in ["perf.fg_window", "perf.fg_nothing"] {
+                let from = words.split_once(&format!("\"{key}\": \"")).unwrap_or_else(|| panic!("{lang}: {key}")).1;
+                let text = from.split_once('"').expect("a whole text").0;
+                let wide = style::width(NOTE, 4.0, text) / 4.0;
+                assert!(wide <= WIDE - 2.0 * PAD - 16.0, "{lang}: {text} is {wide} wide");
+            }
+        }
+        let still = Medium { still: Some(Why::Window), ..medium(54.0, Some(54.0), 2) };
+        let (w, h) = units(&medium(54.0, Some(54.0), 2));
+        assert_eq!(units(&still), (w, h + STILL + STILL_ROOM));
     }
 
     #[test]

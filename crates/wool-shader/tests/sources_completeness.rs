@@ -24,12 +24,18 @@ fn relative(path: &Path) -> String {
         .join("/")
 }
 
-/// Whether `sources()` leaves this file out: the data tables of the rules
-/// by hash and of the sites, which the registered code beside them reads
-/// (`wool_shader::emit::rules_for`).
+/// Whether `sources()` leaves this file out: the rules by hash and the tables
+/// of the sites, which key the programs they are for
+/// (`wool_shader::emit::rules_for`), and the files only tests compile.
 fn exempt(relative: &str) -> bool {
     relative == "emit/sites/table.rs"
-        || (relative.starts_with("emit/by_hash/") && relative.ends_with(".rs"))
+        || relative.starts_with("emit/sites/table/")
+        || (relative.starts_with("emit/by_hash/")
+            && relative.ends_with(".rs")
+            // This one is in every translation's key.
+            && relative != "emit/by_hash/rounded_point_samples.rs")
+        || relative.ends_with("_tests.rs")
+        || relative.ends_with("/tests.rs")
 }
 
 /// The files `sources()` should list, with their bytes, sorted by path.
@@ -69,15 +75,11 @@ fn check(files: &[(String, Vec<u8>)], registered: &[&str]) -> Result<(), String>
     Ok(())
 }
 
-/// Every registered source, whichever key it goes to: the core sources
-/// (every translation's key), the scoped ones (the key of the programs that
-/// reach them, `emit::rules_for`) and the auxiliary ones (no key: not run by
-/// `emit::translate`). Since #3683/#3875 a file is in exactly one of them.
+/// Every registered source: here all of them go to the one key of every
+/// translation (`emit::rules_for` has the rules by hash, whose files are the
+/// exempt data tables).
 fn registered() -> Vec<&'static str> {
-    let mut all = wool_shader::sources().to_vec();
-    all.extend_from_slice(wool_shader::scoped_sources());
-    all.extend_from_slice(wool_shader::aux_sources());
-    all
+    wool_shader::sources().to_vec()
 }
 
 /// Every source file of the crate but the exempt data tables is registered

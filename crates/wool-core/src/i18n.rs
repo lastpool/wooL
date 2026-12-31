@@ -280,6 +280,23 @@ mod tests {
         set
     }
 
+    /// The player's file and options go by the names the player sees.
+    #[test]
+    fn no_text_names_the_engines_file_or_a_line_of_it() {
+        for locale in CATALOGS {
+            for (key, text) in locale.messages {
+                for inside in ["bindings.ini", "keyboard_driving"] {
+                    assert!(!text.contains(inside), "{} {key}: {text}", locale.tag);
+                }
+            }
+            assert!(locale.message("look.controls.not_saved").is_some_and(|t| t.contains("controls.ini")), "{}", locale.tag);
+            // The side buttons are the weapon wheel and taking cover; any can be given to a row.
+            let focus = locale.message("controls.bind.focus.about").unwrap();
+            assert!(!focus.contains(['4', '5']), "{}: {focus}", locale.tag);
+            assert!(!locale.message("look.bind.prompt").unwrap().contains(['3', '4', '5']), "{}", locale.tag);
+        }
+    }
+
     #[test]
     fn every_catalog_is_sorted_unique_complete_and_keeps_english_placeholders() {
         let english = &CATALOGS[ENGLISH];

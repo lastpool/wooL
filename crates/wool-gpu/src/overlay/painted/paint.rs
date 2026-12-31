@@ -1,4 +1,4 @@
-// Ported from the author's own panels for VIctory and Darner (their `hud.rs`): the palette.
+// Ported from the author's own panels for two earlier loaders (their `hud.rs`): the palette.
 //! What a painted panel is drawn from: the figures of the moment ([`Snapshot`]) and the palette.
 
 /// The figures a painted panel is drawn from, taken every half second.
@@ -10,6 +10,8 @@ pub(super) struct Snapshot {
     pub(super) low1_fps: f64,
     /// Frame generation: frames shown for each of the title's (0: off), and whether it is AMD's.
     pub(super) generation: (u32, bool),
+    /// Why frame generation stands still, once it does for longer than a moment.
+    pub(super) still: Option<crate::fgstill::Why>,
     /// The frames a second the screen shows (generated ones included).
     pub(super) screen_fps: f64,
     /// Whether any frame counts yet (until then the figures show "--").

@@ -7,15 +7,15 @@ Console titles expect a 16 GB **Unified Memory Architecture (UMA)** where CPU an
 1. **Direct Graphics Heap Feed (`heapfeed.rs`):** Feeds the title's graphics heap (`0x10340000+0xae00000`) into a single GPU buffer over the async copy queue at title announcements — no page guards, no byte-by-byte CPU diffing, and no readbacks.
 2. **D3D12 Tiled / Reserved Resources (`sparse.rs`):** Ray-tracing acceleration structures (BVH), triangle position pools, and streamed geometry use hardware tiled resources (`Tier 2+`), mapping physical VRAM tiles only where used.
 3. **Pooled Placed Textures (`texheap.rs`):** Cuts textures from 64 MB `D3D12MemAlloc` heaps within your GPU's VRAM budget.
-4. **Disk-Backed PSO Release + Hot Drawn-Pipeline Residency (`pipeline/make.rs`):** Unasked graphics pipelines are compiled once to disk blobs and immediately freed from host RAM — saving **~11.7 GB of system RAM** compared to keeping all ~95,000 PSOs resident. `wooL` records only the graphics pipelines actual draws use (`drawn-pipelines.txt`) and keeps that hot subset resident from your 2nd launch onward (with an automatic 4 GiB Windows commit-headroom guard for 16–32 GB PCs; opt-out via `WOOL_KEEP_DRAWN_PIPELINES=0`).
+4. **Disk-Backed PSO Release + Hot Drawn-Pipeline Residency (`pipeline/make.rs`):** Unasked graphics pipelines are compiled once to disk blobs and immediately freed from host RAM — saving **~11.7 GB of system RAM** compared to keeping all ~95,000 PSOs resident. `wooL` records only the graphics pipelines actual draws use (`drawn-pipelines.txt`) and keeps that hot subset resident from your 2nd launch onward (with an automatic 4 GiB Windows commit-headroom guard for 16–32 GB PCs).
 
 ---
 
 ### 2. Is ray tracing on by default? What resolution do High and Light run at?
 - **Ray tracing:** **Yes.** Hardware ray tracing (DXR `Tier 1.1+` via `bvh.rs` / `rt.rs`) is **enabled automatically** in both modes whenever your GPU supports it.
 - **Resolution:**
-  - **`series-s.cmd`** outputs a `1920x1080` picture (upscaled via DLSS or FSR from internal render scale, e.g. 720p at Quality or 540p at Performance).
-  - **`series-x.cmd`** defaults to `3840x2160` (4K) output (upscaled via DLSS or FSR from internal render scale, e.g. 1440p at Quality or 1080p at Performance).
+  - **Light (Series S)** outputs a `1920x1080` picture (upscaled via DLSS or FSR from internal render scale, e.g. 720p at Quality or 540p at Performance).
+  - **High (Series X)** defaults to `3840x2160` (4K) output (upscaled via DLSS or FSR from internal render scale, e.g. 1440p at Quality or 1080p at Performance).
   - **Playing Series X below 4K (to reduce VRAM usage):** You can set output resolution to `2560x1440` (`1440p`), `1920x1080` (`1080p`), `1664x936` (`936p`), or `1280x720` (`720p`) via **`F1` → Display → `Resolution`** (requires restart), `settings.ini` (`resolution = 1440p`), or `$env:WOOL_RESOLUTION = '1440p'`. The retail UI pool (`+0x247AD4A`) is patched automatically so HUD/menus stay scaled properly while render-target/G-buffer VRAM drops substantially. Combine with **`--card-budget <MB>`** / **`--stream-budget <MB>`** or **`Texture detail`** (`F1` → Memory) if needed.
   - When you press **`Alt + Enter`** for Borderless Fullscreen, the window stretches cleanly to fill your monitor.
 
@@ -48,7 +48,7 @@ Console titles expect a 16 GB **Unified Memory Architecture (UMA)** where CPU an
 ### 6. Why does my game crash after 5–10 minutes on an 8 GB GPU (e.g., RTX 3070 Laptop / 4060), or have random frame drops while driving?
 - **Crashes after 5–10 minutes:**
   1. Verify the NVIDIA shader heap (`0x001ABC0F`) is actually applied to **`wool.exe`** (`& "C:\path\to\wooL\bin\wool.exe" nv-profile` should say `1024 MiB` or `2048 MiB`, not `512 MiB`).
-  2. Open `wooL\options.ini` and set **`stream_budget = 2000`** (or `2200`) so streamed textures don't exceed 8 GB VRAM as you drive across the map.
+  2. Set **F1 → Memory → Streaming budget** to **2000 MB** so streamed textures don't exceed 8 GB VRAM as you drive across the map.
   3. Press **`F1`** in-game and set **Memory → Texture detail** to **`1 level down`** if VRAM still hits 100%.
   4. On 16 GB RAM PCs, make sure your Windows **Pagefile (Virtual Memory)** is enabled on an SSD (System Managed or 16–32 GB).
 - **Stutters / frame drops in new areas:**
@@ -59,8 +59,8 @@ Console titles expect a 16 GB **Unified Memory Architecture (UMA)** where CPU an
 ---
 
 ### 7. How do I switch between Gamepad and Keyboard/Mouse?
-- **Automatic (default, `WOOL_CONTROLS=auto`):** Both controller and keyboard/mouse work at the same time — just press a button on your controller or move the mouse. Direct 1:1 mouse camera (`WOOL_MOUSE_CAMERA=direct`) is on by default in `v1.1.10+` (set `WOOL_MOUSE_CAMERA=stick` to restore emulated right-stick).
-- **Force Gamepad-only or KBM-only:** Pick **Controls** (`Auto` / `Keyboard & mouse` / `Controller`) under **`F1` → Controls → Controller** (takes effect on next start), or set `$env:WOOL_CONTROLS = 'pad'` (or `'mnk'`) in `wooL\bin\launch.ps1`. You can also choose button prompt icons (`Auto`, `Xbox`, `PlayStation`, `Keys`) right beside it in `F1`.
+- **Automatic (default, `WOOL_CONTROLS=auto`):** Both controller and keyboard/mouse work at the same time — just press a button on your controller or move the mouse.
+- **Force Gamepad-only or KBM-only:** Pick **Controls** (`Auto` / `Keyboard & mouse` / `Controller`) under **`F1` → Controls → Controller** (takes effect on next start), or set `WOOL_CONTROLS=pad` (or `mnk`) (see [how to set a variable](environment-variables.md#2-environment-variables-wool_)). You can also choose button prompt icons (`Auto`, `Xbox`, `PlayStation`, `Keys`) right beside it in `F1`.
 
 ---
 
@@ -73,7 +73,7 @@ See [Moving saves](setup-and-quickstart.md#6-moving-saves-from-another-layer-dar
 ---
 
 ### 9. Where does the source come from, and can I build it myself?
-- wooL is a fork of [larp](https://github.com/gamingwithhomie/larp), under `GPL-3.0-or-later`. The full source of every release is in [lastpool/wooL](https://github.com/lastpool/wooL), under the same version number.
+- Its engine is the one of Tequila v0.6.0 since December 2026, and it began as a fork of larp, both under `GPL-3.0-or-later`: see [Credits](../README.md#credits). The full source of every release is in [lastpool/wooL](https://github.com/lastpool/wooL), under the same version number.
 - If you'd rather not run prebuilt `.exe` files, install Rust, the Visual Studio 2022 C++ Build Tools and the Windows SDK, and run `cargo build --release` yourself (see [Building](../README.md#building)).
 
 ---

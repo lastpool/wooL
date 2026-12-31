@@ -10,9 +10,9 @@ use std::time::{Duration, Instant};
 use wool_game::settings::{Target, When};
 use wool_gpu::overlay;
 
-use crate::modules::gameinput::mouse;
+use crate::console::Console;
 
-use super::{Pick, QUEUED, State, save, share, state};
+use super::{Pick, QUEUED, State, keys as mouse, save, save_choices, share, state};
 
 /// The menu's actions, as bits of what is held.
 pub const UP: u32 = 1;
@@ -31,13 +31,39 @@ pub const RESET: u32 = 0x400;
 /// Every option of the tab back to its default, asked first (Y on a pad, F).
 pub const RESET_ALL: u32 = 0x800;
 
+// Keep physical devices distinct while closing, then normalize them to one
+// Back action here. The last source is a synthetic script press.
+pub(crate) const PAD_BACK: u32 = 0x1000;
+pub(crate) const BACK_PADS: usize = 5;
+pub(crate) const SCRIPT_BACK: u32 = PAD_BACK << BACK_PADS;
+const BACK_SOURCES: u32 = BACK | SCRIPT_BACK | (((1 << BACK_PADS) - 1) * PAD_BACK);
+
+/// The pads whose back button is held, and which pad is in each place.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct BackPads {
+    pub held: u32,
+    pub ids: [u64; BACK_PADS],
+}
+
+/// Closed: what was held then goes no further than the menu, and the title gets
+/// nothing at all until everything is let go, but no longer than to `until` (a
+/// stick that does not rest would else keep it from the title).
+#[derive(Clone, Copy)]
+struct CloseHold {
+    sources: u32,
+    until: Instant,
+}
+
+const SWALLOW_MOST: Duration = Duration::from_secs(2);
+
 /// The menu asked to open from elsewhere than a key or a pad (the title's
 /// pause menu rows, `crate::pauseentry`), taken at the next poll of the
-/// input: [`OPEN`], or [`OPEN_TO_QUIT`] (asking whether to quit, and no
-/// more).
+/// input: [`OPEN`], [`OPEN_TO_QUIT`] (asking whether to quit, and no more)
+/// or [`OPEN_TO_ADDONS`] (the page of the add-ons owned, and no more).
 static OPEN_ASKED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 const OPEN: u8 = 1;
 const OPEN_TO_QUIT: u8 = 2;
+const OPEN_TO_ADDONS: u8 = 3;
 
 /// Opens the menu at the next poll of the input, as its key does (from any thread).
 pub fn ask_open() {
@@ -45,10 +71,15 @@ pub fn ask_open() {
 }
 
 /// Opens the menu at the next poll of the input on its question whether to
-/// quit the game: yes quits as the menu's Quit row does, no closes the
-/// menu again (from any thread).
+/// quit the game: yes quits it, no closes the menu again (from any thread).
 pub fn ask_quit() {
     OPEN_ASKED.store(OPEN_TO_QUIT, std::sync::atomic::Ordering::Release);
+}
+
+/// Opens the page of the add-ons owned (`super::addons`) at the next poll of
+/// the input; back closes it again (from any thread).
+pub fn ask_addons() {
+    OPEN_ASKED.store(OPEN_TO_ADDONS, std::sync::atomic::Ordering::Release);
 }
 
 /// Whether the last press came from a pad (the new look shows its buttons).
@@ -87,20 +118,38 @@ pub(super) struct Menu {
     held: u32,
     /// The direction repeating and when it repeats next.
     repeat: Option<(u32, Instant)>,
-    /// Closed, and the title gets nothing until all is let go.
-    swallow: bool,
+    /// Closed a moment ago.
+    swallow: Option<CloseHold>,
+    /// The pads of the last poll.
+    back_ids: [u64; BACK_PADS],
     /// A line for the next panel (a confirmation or refused change).
     pub(super) note: Option<String>,
     /// The menu's own file (text size, console and the start options), as key and value; `None` until read.
     values: Option<std::collections::BTreeMap<String, String>>,
+    /// Those values as this run started with them, once one was changed.
+    started: Option<std::collections::BTreeMap<String, String>>,
     /// Where the cursor is in the new look.
     pub(super) look: super::look::Place,
+    /// The options as they were when the menu opened.
+    pub(super) visit: Option<super::leave::Visit>,
+    /// The page shown over the rows as the menu is left (`super::leave`).
+    pub(super) leaving: Option<super::leave::Page>,
+    /// The options that were waiting for the next start when the player said no to starting the
+    /// game again, with their values (`super::restart`).
+    pub(super) refused: std::collections::BTreeMap<&'static str, String>,
     /// When the System section's figures are next read again, while it is in sight.
     system_at: Option<Instant>,
 }
 
+impl Menu {
+    #[cfg(test)]
+    pub(super) fn is_open(&self) -> bool {
+        self.open
+    }
+}
+
 /// The menu's own file as it stands: read once, then as changed.
-fn values(s: &State) -> std::collections::BTreeMap<String, String> {
+pub(super) fn values(s: &State) -> std::collections::BTreeMap<String, String> {
     s.menu.values.clone().unwrap_or_else(|| super::menu_values(&s.path))
 }
 
@@ -112,9 +161,17 @@ pub(super) fn value(s: &State, key: &str) -> Option<String> {
     }
 }
 
+/// The value this run started with; none where nothing was changed since.
+pub(super) fn started_value(s: &State, key: &str) -> Option<Option<String>> {
+    s.menu.started.as_ref().map(|v| v.get(key).cloned())
+}
+
 /// A value of the menu's own file set (`None`: taken out) and the file written.
 pub(super) fn set_value(s: &mut State, key: &str, to: Option<&str>) {
     let mut v = values(s);
+    if s.menu.started.is_none() {
+        s.menu.started = Some(v.clone());
+    }
     match to {
         Some(to) => v.insert(key.to_owned(), to.to_owned()),
         None => v.remove(key),
@@ -126,13 +183,9 @@ pub(super) fn set_value(s: &mut State, key: &str, to: Option<&str>) {
     }
 }
 
-/// The console chosen for the next start (true: Series S).
-pub(super) fn series_s(s: &State) -> bool {
-    match value(s, "console").as_deref() {
-        Some("series-s") => true,
-        Some("series-x") => false,
-        _ => crate::console::current() == crate::console::Console::SeriesS,
-    }
+/// The console chosen for the next start.
+pub(super) fn console(s: &State) -> Console {
+    value(s, "console").and_then(|v| Console::of_key(&v)).unwrap_or_else(crate::console::current)
 }
 
 /// Whether the command line fixed the console.
@@ -140,11 +193,10 @@ pub(super) fn console_fixed() -> bool {
     super::CONSOLE_FROM_COMMAND_LINE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// The other console for the next start.
-pub(super) fn switch_console(s: &mut State) {
-    let to = !series_s(s);
-    set_value(s, "console", Some(if to { "series-s" } else { "series-x" }));
-    println!("settings       menu: console at the next start -> {}", if to { "Series S" } else { "Series X" });
+/// The console for the next start.
+pub(super) fn set_console(s: &mut State, to: Console) {
+    set_value(s, "console", Some(to.key()));
+    println!("settings       menu: console at the next start -> {}", to.name());
 }
 
 /// Where `pick` stands in an option's picks: the default first.
@@ -187,10 +239,34 @@ pub fn input(held: u32, anything: bool) -> bool {
 /// and `raw_vks` (currently held keyboard virtual keys for live key rebinding).
 /// Returns true if the title is to get no input from this poll.
 pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
+    input_with_pad_ids(held, anything, raw_vks, [0; BACK_PADS]).0
+}
+
+/// [`input_with_keys`] with the pads whose back buttons `held` has
+/// ([`BackPads`]): also which of the presses that closed the menu are still held
+/// and to be kept from the title.
+pub(crate) fn input_with_pad_ids(held: u32, anything: bool, raw_vks: &[u8], ids: [u64; BACK_PADS]) -> (bool, u32) {
     let mut guard = state();
-    let Some(s) = guard.as_mut() else {
-        return false;
-    };
+    let Some(s) = guard.as_mut() else { return (false, 0) };
+    let taken = poll_with_pad_ids(s, held, anything, raw_vks, ids);
+    (taken, s.menu.swallow.as_ref().map_or(0, |hold| hold.sources))
+}
+
+fn poll_with_pad_ids(s: &mut State, held: u32, anything: bool, raw_vks: &[u8], ids: [u64; BACK_PADS]) -> bool {
+    // Another pad in a place: its press is a new one.
+    if let Some(hold) = &mut s.menu.swallow {
+        for (slot, (&old, &new)) in s.menu.back_ids.iter().zip(&ids).enumerate() {
+            if old != new {
+                hold.sources &= !(PAD_BACK << slot);
+            }
+        }
+    }
+    s.menu.back_ids = ids;
+    poll(s, held, anything, raw_vks)
+}
+
+/// [`input_with_keys`] on the menu's state.
+pub(super) fn poll(s: &mut State, held: u32, anything: bool, raw_vks: &[u8]) -> bool {
     // The settings import's file dialog ran on a thread of its own: take its
     // result, and give the title and the menu nothing while it is open.
     if let Some(result) = share::take_picked() {
@@ -199,6 +275,11 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
         s.menu.held = held;
         s.menu.dialog_release = Some(Instant::now() + DIALOG_RELEASE);
         if s.menu.open {
+            show(s);
+        } else if super::leave::ask(s) {
+            // The menu closed under the dialog: what the import left waiting is still asked about.
+            s.menu.open = true;
+            super::set_menu_open(true);
             show(s);
         }
         return true;
@@ -248,10 +329,15 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
             if vk == 0x1B {
                 s.menu.note = Some(t("look.bind.cancelled").to_owned());
             } else if vk == 0x2E {
-                let saved = mouse::clear_control(meta.key);
-                saved_note(s, &format!("{} cleared", meta.key), saved);
+                let cleared = mouse::clear_control(meta.key);
+                let left = cleared.as_ref().map(|c| c.0.clone()).unwrap_or_default();
+                saved_note(s, &format!("{} cleared", meta.key), cleared.map(|c| c.1));
                 if s.menu.note.is_none() {
-                    s.menu.note = Some(wool_core::i18n::format("look.bind.cleared", &[&bind_label(rb.control_idx)]));
+                    let label = bind_label(rb.control_idx);
+                    s.menu.note = Some(match left.as_str() {
+                        "none" | "" => wool_core::i18n::format("look.bind.cleared", &[&label]),
+                        _ => wool_core::i18n::format("look.bind.bound", &[&label, &left]),
+                    });
                 }
             } else {
                 match mouse::rebind_control(meta.key, vk) {
@@ -277,12 +363,24 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
         return true;
     }
 
-    let mut pressed = held & !s.menu.held;
+    // (Escape and a pad's button one after the other, without a moment of
+    // neither, are one press.)
+    let mut pressed = held & !s.menu.held & !BACK_SOURCES;
+    if held & BACK_SOURCES != 0 && s.menu.held & BACK_SOURCES == 0 {
+        pressed |= BACK;
+    }
     s.menu.held = held;
     // Asked to open: as the key's press, only when closed. A button still down
     // from choosing the row was down before, so it presses nothing in the menu.
     let asked = OPEN_ASKED.swap(0, std::sync::atomic::Ordering::AcqRel);
-    let quit_only = asked == OPEN_TO_QUIT && !s.menu.open;
+    // A page shown as the menu is left takes every press until it is over.
+    if s.menu.open && s.menu.leaving.is_some() {
+        if super::leave::poll(s, pressed, Instant::now()) {
+            show(s);
+        }
+        return true;
+    }
+    let quitting = asked == OPEN_TO_QUIT && !s.menu.open;
     if asked != 0 && !s.menu.open {
         pressed |= TOGGLE;
     }
@@ -297,24 +395,34 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
     }
     if pressed & TOGGLE != 0 {
         if s.menu.open {
-            close(s);
+            leave(s);
+            if s.menu.open {
+                show(s);
+            }
         } else {
+            super::leave::opened(s);
             s.menu.open = true;
             super::set_menu_open(true);
-            s.menu.swallow = false;
-            if quit_only {
+            s.menu.swallow = None;
+            if quitting {
                 s.menu.look.ask_quit = true;
-                s.menu.look.quit_only = true;
             }
+            s.menu.look.addons = (asked == OPEN_TO_ADDONS).then_some(0);
             show(s);
+            super::addons::opened(s);
         }
         return true;
     }
     if !s.menu.open {
-        if s.menu.swallow && anything {
-            return true;
+        if let Some(hold) = &mut s.menu.swallow {
+            hold.sources &= held;
+            if anything && Instant::now() < hold.until {
+                return true;
+            }
+            if hold.sources == 0 {
+                s.menu.swallow = None;
+            }
         }
-        s.menu.swallow = false;
         return false;
     }
     let now = Instant::now();
@@ -351,11 +459,25 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
     true
 }
 
+/// The player leaves the menu: it closes, or asks first about the changes that wait for it.
+pub(super) fn leave(s: &mut State) {
+    if super::leave::ask(s) {
+        s.menu.look.ask_reset = false;
+        s.menu.look.reset_everything = false;
+        s.menu.repeat = None;
+        s.menu.note = None;
+    } else {
+        close(s);
+    }
+}
+
+/// Closes the menu, whatever it shows.
 pub(super) fn close(s: &mut State) {
+    super::leave::closed(s);
     s.menu.open = false;
-    s.menu.look.choosing = None;
     s.menu.look.ask_quit = false;
-    s.menu.look.quit_only = false;
+    s.menu.look.addons = None;
+    s.menu.look.pictures = None;
     s.menu.look.reset_everything = false;
     super::set_menu_open(false);
     s.menu.rebind = None;
@@ -364,7 +486,12 @@ pub(super) fn close(s: &mut State) {
     mouse::set_capturing_rebind(false);
     s.menu.repeat = None;
     s.menu.note = None;
-    s.menu.swallow = true;
+    // The menu's key closes it whatever back button is held with it.
+    let by = if s.menu.held & TOGGLE != 0 { TOGGLE } else { BACK_SOURCES };
+    s.menu.swallow = Some(CloseHold {
+        sources: s.menu.held & by,
+        until: Instant::now() + SWALLOW_MOST,
+    });
     overlay::hide();
 }
 
@@ -372,7 +499,7 @@ fn act_on(s: &mut State, act: u32) {
     super::look::act_on(s, act);
 }
 
-/// The note after a change of `controls.ini` (`what` for the log): none
+/// The note after a change of the bindings file (`what` for the log): none
 /// when it was written, else that the change holds but was not kept.
 fn saved_note(s: &mut State, what: &str, saved: Result<std::path::PathBuf, String>) {
     match saved {
@@ -384,8 +511,7 @@ fn saved_note(s: &mut State, what: &str, saved: Result<std::path::PathBuf, Strin
     }
 }
 
-/// Keyboard driving kept in `controls.ini`; the hook reads it at the
-/// title's start, so it takes effect after a restart.
+/// Keyboard driving, at once and kept in the bindings file.
 pub(super) fn set_keyboard_driving(s: &mut State, on: bool) {
     match mouse::set_keyboard_driving(on) {
         Ok(p) => {
@@ -398,23 +524,31 @@ pub(super) fn set_keyboard_driving(s: &mut State, on: bool) {
     }
 }
 
-/// Mouse and keyboard on or off, at once.
+/// Mouse and keyboard on or off, at once and kept.
 pub(super) fn set_mnk(s: &mut State, on: bool) {
-    let saved = mouse::set_live_enabled(on);
-    saved_note(s, &format!("mouse & keyboard -> {on}"), saved);
+    let saved = mouse::set_enabled(on);
+    saved_note(s, &format!("mouse and keyboard -> {}", if on { "on" } else { "off" }), saved);
 }
 
-/// The controls profile `p`: a preset replaces every binding, Custom keeps them.
-pub(super) fn set_profile(s: &mut State, p: mouse::Profile) {
-    let saved = mouse::set_profile(p);
-    saved_note(s, &format!("profile -> {}", p.as_str()), saved);
+/// One of the fixed key layouts in place of every key.
+pub(super) fn set_profile(s: &mut State, to: mouse::Profile) {
+    let saved = mouse::set_profile(to);
+    saved_note(s, &format!("key layout -> {}", to.word()), saved);
 }
 
-/// Every control back to Standard PC, or to the Standard FPS preset
-/// (crouch on Shift, sprint on Ctrl).
-pub(super) fn apply_preset(s: &mut State, fps: bool) {
-    let saved = if fps { mouse::reset_standard_fps() } else { mouse::reset_defaults() };
-    saved_note(s, if fps { "Standard FPS preset" } else { "Standard PC defaults" }, saved);
+/// Every control back to its default.
+pub(super) fn reset_controls(s: &mut State) {
+    let saved = mouse::reset_defaults();
+    saved_note(s, "every control -> default", saved);
+    if s.menu.note.is_none() {
+        s.menu.note = Some(wool_core::i18n::text("look.preset.done").to_owned());
+    }
+}
+
+/// The rows of the Controls tab back to their defaults, the rest of its file kept.
+pub(super) fn reset_control_rows(s: &mut State) {
+    let saved = mouse::reset_rows();
+    saved_note(s, "every row of the controls -> default", saved);
     if s.menu.note.is_none() {
         s.menu.note = Some(wool_core::i18n::text("look.preset.done").to_owned());
     }
@@ -430,16 +564,16 @@ pub(super) fn reset_binding(s: &mut State, i: usize) {
 /// The name of `mouse::CONTROLS[i]` in the language shown.
 pub(super) fn bind_label(i: usize) -> &'static str {
     let meta = mouse::CONTROLS[i];
-    wool_core::i18n::lookup(&format!("controls.bind.{}.label", meta.key)).unwrap_or(meta.label)
+    wool_core::i18n::lookup(&format!("controls.bind.{}.label", meta.key)).unwrap_or(meta.key)
 }
 
 /// What `mouse::CONTROLS[i]` does, in the language shown.
 pub(super) fn bind_about(i: usize) -> &'static str {
     let meta = mouse::CONTROLS[i];
-    wool_core::i18n::lookup(&format!("controls.bind.{}.about", meta.key)).unwrap_or(meta.about)
+    wool_core::i18n::lookup(&format!("controls.bind.{}.about", meta.key)).unwrap_or_default()
 }
 
-/// Waits for the next key (or Mouse3/4/5) to bind to `mouse::CONTROLS[i]`.
+/// Waits for the next key or mouse button to bind to `mouse::CONTROLS[i]`.
 pub(super) fn start_rebind(s: &mut State, i: usize) {
     mouse::set_capturing_rebind(true);
     s.menu.rebind = Some(Rebind { control_idx: i, wait_release: true });
@@ -450,8 +584,9 @@ pub(super) fn start_rebind(s: &mut State, i: usize) {
 pub(super) fn rebinding(s: &State) -> Option<usize> {
     s.menu.rebind.map(|r| r.control_idx)
 }
-/// The file's value of option `o` becomes `to`: written to the file at
-/// once, and given to the title at once or at the next start.
+/// The value of option `o` becomes `to`: written to the file at once, and
+/// given to the title at once or at the next start; one the title takes at its
+/// frame reset changes in the menu alone, until the menu is left (`super::leave`).
 pub(super) fn change(s: &mut State, o: usize, to: Pick) {
     let opt = &mut s.opts[o];
     if opt.wanted == to {
@@ -459,33 +594,28 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
     }
     let (was, def) = (opt.text(opt.wanted), opt.def);
     opt.wanted = to;
+    let when = opt.when(s.live);
+    if when == When::Reset {
+        println!("settings       menu: {} {was} -> {}, when the menu is left and it is saved", def.key, opt.text(to));
+        return;
+    }
+    opt.saved = to;
     let text = to.map_or("default", |i| def.choices[i].text);
-    s.file.set(def.key, text, def.page);
-    let saved = match save(&s.path, &s.file.text()) {
+    let saved = match save_choices(&s.path, &mut s.file, &[(def, text)]) {
         Ok(()) => format!("written to {}", s.path.display()),
         Err(e) => format!("not written to {} ({e})", s.path.display()),
     };
     let opt = &mut s.opts[o];
-    let when = match opt.when(s.live) {
-        w @ (When::Now | When::Reset) if !def.target.in_block() => {
+    let when = match when {
+        When::Now | When::Reset if !def.target.in_block() => {
             opt.running = to;
             super::ours(def.target, to.map(|i| def.choices[i].value));
-            if w == When::Now {
-                "at once, by the layer"
-            } else {
-                "at the title's frame reset, which the layer asks for"
-            }
-            .to_owned()
+            "at once, by the layer".to_owned()
         }
-        w @ (When::Now | When::Reset) => {
+        When::Now | When::Reset => {
             opt.queued = Some(to);
             QUEUED.store(true, std::sync::atomic::Ordering::Release);
-            if w == When::Now {
-                "at once"
-            } else {
-                "at once, by the title's frame reset"
-            }
-            .to_owned()
+            "at once".to_owned()
         }
         When::Start(why) => format!("at the next start ({why})"),
     };
@@ -515,6 +645,22 @@ fn show(s: &mut State) {
         close(s);
     }
 }
+
+/// The menu listening for the first control's new key, as by a press on its row.
+#[cfg(test)]
+pub(crate) fn rebind_first_key() {
+    let mut guard = state();
+    let s = guard.as_mut().expect("the settings are loaded");
+    start_rebind(s, 0);
+    s.menu.rebind.as_mut().expect("listening").wait_release = false;
+}
+
+/// The first control, by its line in the file.
+#[cfg(test)]
+pub(crate) fn first_key() -> &'static str {
+    mouse::CONTROLS[0].key
+}
+
 #[cfg(test)]
 mod release_tests {
     use super::*;
@@ -542,5 +688,188 @@ mod release_tests {
                 assert!(wool_core::i18n::lookup(&key).is_some(), "{key}");
             }
         }
+    }
+}
+
+/// The menu closed by a held button: nothing of the press reaches the title.
+#[cfg(test)]
+mod closing_tests {
+    use wool_game::settings::SETTINGS;
+
+    use super::super::{Opt, file};
+    use super::*;
+
+    fn open_menu() -> State {
+        State {
+            path: Default::default(),
+            file: file::File::parse(""),
+            // (With none there is nothing to paint, and the menu closes.)
+            opts: SETTINGS
+                .iter()
+                .map(|def| Opt { def, wanted: None, saved: None, running: None, queued: None, title: None, env: None })
+                .collect(),
+            menu: Menu { open: true, ..Menu::default() },
+            manager: None,
+            live: false,
+            applied: false,
+        }
+    }
+
+    #[test]
+    fn close_returns_gameplay_at_the_deadline_and_tracks_only_the_original_press() {
+        for (action, keys) in [(TOGGLE, &[0x70][..]), (BACK, &[0x1b][..]), (PAD_BACK, &[][..])] {
+            let mut s = open_menu();
+            assert!(poll(&mut s, action, true, keys));
+            assert!(!s.menu.open);
+            assert!(poll(&mut s, action, true, keys));
+            s.menu.swallow.as_mut().unwrap().until = Instant::now();
+            let mut moving = keys.to_vec();
+            moving.push(b'W');
+            assert!(!poll(&mut s, action | UP, true, &moving));
+            assert_eq!(s.menu.swallow.as_ref().unwrap().sources, action);
+            assert!(!poll(&mut s, UP, true, b"W"));
+            assert!(s.menu.swallow.is_none());
+            assert!(!poll(&mut s, 0, false, &[]));
+            assert!(!poll(&mut s, BACK, true, &[0x1b]));
+        }
+    }
+
+    #[test]
+    fn closing_back_follows_only_continuous_visible_connections() {
+        use crate::modules::gameinput::back_sample;
+        let sample = |reports: &[(u64, bool)]| back_sample(true, Some((1, true)), true, reports);
+        let hid = sample(&[(8, true)]);
+        let replaced = sample(&[(7, true), (8, false)]);
+        let disconnected = sample(&[(7, true)]);
+        let overlap = back_sample(false, Some((1, true)), false, &[(8, true)]);
+        let host = back_sample(false, Some((1, true)), false, &[]);
+        let script = back_sample(false, None, true, &[]);
+        let script_on_idle_pad = back_sample(false, Some((1, false)), true, &[]);
+        assert_eq!(script_on_idle_pad.held, SCRIPT_BACK);
+        let both = back_sample(false, Some((1, true)), true, &[]);
+        assert_eq!(hid.held, PAD_BACK << 4);
+        assert_eq!(sample(&[(7, false), (8, true)]).held, 0);
+        assert_eq!(both.held, PAD_BACK | SCRIPT_BACK);
+        assert_eq!(overlap.held, PAD_BACK | (PAD_BACK << 4));
+        let read = |s: &mut State, b: BackPads| poll_with_pad_ids(s, b.held, b.held != 0, &[], b.ids);
+        for (first, next, last, taken) in [
+            (hid, hid, hid, true),
+            (hid, replaced, replaced, false),
+            (hid, replaced, hid, false),
+            (hid, disconnected, disconnected, false),
+            (overlap, host, host, true),
+            (overlap, hid, hid, true),
+            (host, both, script, false),
+            (script, both, host, false),
+            (script_on_idle_pad, both, host, false),
+            (both, script, script, true),
+            (host, host, back_sample(false, Some((2, true)), false, &[]), false),
+            (both, hid, hid, false),
+        ] {
+            let mut s = open_menu();
+            assert!(read(&mut s, first));
+            assert!(!s.menu.open);
+            s.menu.swallow.as_mut().unwrap().until = Instant::now() + Duration::from_secs(3600);
+            assert!(read(&mut s, next));
+            s.menu.swallow.as_mut().unwrap().until = Instant::now();
+            assert!(!read(&mut s, last));
+            assert_eq!(s.menu.swallow.is_some(), taken, "{first:?} -> {next:?} -> {last:?}");
+        }
+    }
+
+    fn poll_back(s: &mut State, sources: u32) -> bool {
+        let keys: &[u8] = if sources & BACK != 0 { &[0x1b] } else { &[] };
+        poll(s, sources, sources != 0, keys)
+    }
+
+    #[test]
+    fn back_handoff_without_a_neutral_poll_keeps_only_the_grace_period() {
+        for (first, second) in [(BACK, PAD_BACK), (PAD_BACK, BACK), (PAD_BACK, PAD_BACK << 1)] {
+            let mut s = open_menu();
+            assert!(poll_back(&mut s, first));
+            assert!(!s.menu.open);
+            assert!(poll_back(&mut s, second));
+            s.menu.swallow.as_mut().unwrap().until = Instant::now();
+            assert!(!poll_back(&mut s, second));
+            assert!(s.menu.swallow.is_none());
+        }
+    }
+
+    #[test]
+    fn back_handoff_during_overlap_waits_only_for_continuous_closing_presses() {
+        for (first, second) in [(BACK, PAD_BACK), (PAD_BACK, BACK), (PAD_BACK << 4, PAD_BACK << 1)] {
+            let mut s = open_menu();
+            assert!(poll_back(&mut s, first));
+            s.menu.swallow.as_mut().unwrap().until = Instant::now();
+            assert!(!poll_back(&mut s, first | second));
+            assert_eq!(s.menu.swallow.as_ref().unwrap().sources, first);
+            assert!(!poll_back(&mut s, second));
+            assert!(s.menu.swallow.is_none());
+
+            // Both closed together. Once released, the first button cannot
+            // take over again when the second is finally released.
+            let mut s = open_menu();
+            assert!(poll_back(&mut s, first | second));
+            s.menu.swallow.as_mut().unwrap().until = Instant::now();
+            assert!(!poll_back(&mut s, second));
+            assert!(!poll_back(&mut s, first | second));
+            assert_eq!(s.menu.swallow.as_ref().unwrap().sources, second);
+            assert!(!poll_back(&mut s, first));
+            assert!(s.menu.swallow.is_none());
+        }
+    }
+
+    #[test]
+    fn a_neutral_poll_releases_immediately_but_drift_and_unrelated_holds_are_bounded() {
+        let mut s = open_menu();
+        assert!(poll(&mut s, TOGGLE, true, &[0x70]));
+        assert!(!poll(&mut s, 0, false, &[]));
+        assert!(!poll(&mut s, 0, true, b"W"));
+
+        // A trigger or mild drift contributes only to "anything". Larger
+        // left-stick drift also contributes a menu direction.
+        for (held, keys) in [(0, &[][..]), (UP, &[][..]), (0, &b"W"[..]), (BACK, &[0x1b][..])] {
+            let mut s = open_menu();
+            assert!(poll(&mut s, TOGGLE | held, true, &[0x70]));
+            assert!(poll(&mut s, held, true, keys));
+            s.menu.swallow.as_mut().unwrap().until = Instant::now();
+            assert!(!poll(&mut s, held, true, keys));
+            assert!(s.menu.swallow.is_none());
+            assert!(!poll(&mut s, held, true, keys));
+        }
+    }
+
+    #[test]
+    fn reopening_cancels_the_previous_hold_and_a_new_back_press_is_not_the_old_one() {
+        let mut s = open_menu();
+        assert!(poll(&mut s, TOGGLE, true, &[0x70]));
+        assert!(poll(&mut s, 0, true, &[]));
+        assert!(poll(&mut s, TOGGLE, true, &[0x70]));
+        assert!(s.menu.open && s.menu.swallow.is_none());
+        assert!(poll(&mut s, 0, false, &[]));
+        assert!(poll(&mut s, PAD_BACK, true, &[]));
+        assert!(poll(&mut s, 0, true, &[]));
+        s.menu.swallow.as_mut().unwrap().until = Instant::now();
+        assert!(!poll(&mut s, PAD_BACK, true, &[]));
+    }
+
+    /// Back on the question whether to reset takes the question away; the same
+    /// press handed to another button does not close the menu too.
+    #[test]
+    fn back_handoff_does_not_turn_an_answer_into_a_second_press() {
+        let mut s = open_menu();
+        s.menu.look.ask_reset = true;
+        assert!(poll_back(&mut s, PAD_BACK));
+        assert!(s.menu.open && !s.menu.look.ask_reset);
+        let mut ids = [0; BACK_PADS];
+        ids[0] = 7;
+        assert!(poll_with_pad_ids(&mut s, PAD_BACK, true, &[], ids));
+        assert!(s.menu.open);
+        assert!(poll_back(&mut s, PAD_BACK | BACK));
+        assert!(poll_back(&mut s, BACK));
+        assert!(s.menu.open);
+        assert!(poll_back(&mut s, 0));
+        assert!(poll_back(&mut s, BACK));
+        assert!(!s.menu.open);
     }
 }

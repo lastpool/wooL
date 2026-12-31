@@ -1,6 +1,6 @@
 //! The title's first-person view, which no control of its reaches
 //! (`wool_game::hooks::FirstPerson`): the settings' `first_person`, its
-//! row of the menu, or F3.
+//! row of the menu, or F7.
 //!
 //! The title's own test for that view is true when its view mode is 2; its
 //! camera selector then picks the first-person camera. While the option is
@@ -14,17 +14,27 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 const FIRST_PERSON: u32 = 2;
 
 static ON: AtomicBool = AtomicBool::new(false);
+/// How often the option has changed in this run.
+static SWITCHED: AtomicU32 = AtomicU32::new(0);
 /// The mode is ours, and what the title's was.
 static HELD: AtomicBool = AtomicBool::new(false);
 static SAVED: AtomicU32 = AtomicU32::new(0);
 
 /// The option's value (`crate::settings`).
 pub fn set(on: bool) {
-    ON.store(on, Ordering::Release);
+    if ON.swap(on, Ordering::AcqRel) != on {
+        SWITCHED.fetch_add(1, Ordering::Relaxed);
+    }
+    wool_gpu::framewarp::set_first_person(on);
 }
 
 pub fn on() -> bool {
     ON.load(Ordering::Acquire)
+}
+
+/// For a report.
+pub fn said() -> String {
+    format!("first person: {}, switched {} times in this run", if on() { "on" } else { "off" }, SWITCHED.load(Ordering::Relaxed))
 }
 
 /// At the entry of the title's camera selector: the view mode at `mode`

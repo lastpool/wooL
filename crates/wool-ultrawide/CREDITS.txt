@@ -1,0 +1,11 @@
+VI-Ultrawide
+============
+
+wooL's ultrawide support (WOOL_ULTRAWIDE=1, or a Resolution the title does not
+list) is VI-Ultrawide v0.1.9 by outcome, built in from its source (commit
+2368fc4) by way of VODKA and Tequila, with their changes and ours.
+
+Project: https://github.com/outcome/VI-Ultrawide (its changelog is there)
+Licence: MIT, LICENSE.txt in this folder.
+
+Thanks to outcome for the mod.

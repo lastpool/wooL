@@ -5,11 +5,26 @@
 //! it is written: functions, then constants (all at module level), then the
 //! instructions of `main` in block order.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 
+pub(crate) mod d2;
+pub(crate) mod lds_preload;
+pub(crate) mod load_vec;
+pub mod loops;
+pub(crate) mod mesh_fold;
 pub mod opt;
 mod pairs;
+#[allow(dead_code)]
+pub(crate) mod pass;
+pub(crate) mod reuse;
+pub(crate) mod structural;
+#[allow(dead_code)]
+pub(crate) mod uniform_analysis;
+#[allow(dead_code)]
+pub(crate) mod uniformity;
+#[allow(dead_code)]
+pub(crate) mod verify;
 
 /// Fast, deterministic non-cryptographic hasher (FxHash) for internal lookup
 /// tables that are never iterated (so output ordering never depends on hashes).
@@ -96,6 +111,7 @@ enum TypeDef {
     Ptr(Ty, u32),
     Struct(Option<String>, Vec<Ty>),
     Array(u32, Ty),
+    Vector(u32, Ty),
     Func(Ty, Vec<Ty>),
 }
 
@@ -118,6 +134,8 @@ struct Global {
     space: u32,
     /// An internal constant with this initialiser (a constant table).
     init: Option<u32>,
+    /// Internal and written: a per-invocation variable (`init` is undef).
+    private: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -143,6 +161,21 @@ pub(crate) enum Bin {
     And = 10,
     Or = 11,
     Xor = 12,
+    /// Never fused or given `fast` flags.
+    #[allow(dead_code)]
+    ExactAdd = 16,
+    #[allow(dead_code)]
+    ExactMul = 18,
+}
+
+impl Bin {
+    fn code(self) -> u64 {
+        match self {
+            Bin::ExactAdd => Bin::Add as u64,
+            Bin::ExactMul => Bin::Mul as u64,
+            op => op as u64,
+        }
+    }
 }
 
 /// `atomicrmw` operations.
@@ -249,6 +282,19 @@ struct Block {
     term: Option<Term>,
 }
 
+/// One Wave64-on-Wave32 LDS half-wave exchange site, emitted by
+/// `exchange_halves` (`pairs = 1`, 1 store) or `exchange_halves_2` (`pairs = 2`, 2 stores).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ExchangeSite {
+    pub block: usize,
+    pub bank_add: u32,
+    pub stores: [u32; 2],
+    pub store_count: u8,
+    pub raw_sync: u32,
+    pub trailing_sync: u32,
+    pub pairs: u8,
+}
+
 /// Function attributes of a `dx.op` declaration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Attr {
@@ -296,6 +342,35 @@ pub(crate) struct Module {
     blocks: Vec<Block>,
     mds: Vec<MdDef>,
     named: Vec<(String, Vec<Md>)>,
+    fast_fp: bool,
+    /// Output signature IDs whose arithmetic must stay strictly IEEE-exact
+    /// (`SV_Position`, `SV_Depth*`, `SV_ClipDistance`, `SV_CullDistance`) so
+    /// depth prepass and G-buffer passes match bit-for-bit (`DepthFunc = EQUAL`).
+    strict_outputs: Vec<u32>,
+    /// Allows contracting single-use same-block non-strict `fmul + fadd` into
+    /// `dx.op.tertiary.f32(FMad)` during optimisation (enabled by `Shader::finish`).
+    allow_fmad_contract: bool,
+    /// Pixel blocks where the lowerer proved the quad executes together.
+    whole_quad: HashSet<usize>,
+    /// A pixel program ([`Self::set_pixel_stage`]): what the passes of
+    /// `WOOL_GFX_REG_OPT` are for.
+    pixel_stage: bool,
+    /// `WOOL_ABI_WIDE_LOADS` and `WOOL_GFX_REG_OPT` as this module takes
+    /// them (`None`: as the environment says); tests set both ways.
+    abi_wide: Option<bool>,
+    gfx_reg: Option<bool>,
+    /// `WOOL_WAVE_UNIFORM_OPT` as this module takes it, and whether the
+    /// host is NVIDIA's for it (`None`: as the process says).
+    wave_uniform: Option<(bool, bool)>,
+    /// Legacy products made in their exact form (`0 x anything = 0`) only
+    /// because the program holds a float class check somewhere: the select
+    /// of each ([`Self::note_class_product`], `opt`'s
+    /// `relax_class_products`).
+    class_products: Vec<u32>,
+    /// The values the program's float class checks test
+    /// ([`Self::note_class_input`]): a check on the bits is integer code, which
+    /// [`Self::strict_fp_insts`] does not see.
+    class_inputs: Vec<V>,
 }
 
 impl Module {
@@ -362,6 +437,9 @@ impl Module {
     pub fn array(&mut self, n: u32, of: Ty) -> Ty {
         self.ty(TypeDef::Array(n, of))
     }
+    pub fn vector(&mut self, n: u32, of: Ty) -> Ty {
+        self.ty(TypeDef::Vector(n, of))
+    }
     pub fn named_struct(&mut self, name: &str, fields: Vec<Ty>) -> Ty {
         self.ty(TypeDef::Struct(Some(name.into()), fields))
     }
@@ -418,6 +496,29 @@ impl Module {
         self.constant(ty, Const::Aggregate(ids))
     }
 
+    /// Rewrite pixel signature IDs before metadata and PSV0 are emitted.
+    /// Keep the original row, column and vertex operands of each read.
+    pub(super) fn remap_pixel_inputs(&mut self, map: &[(u32, u8)]) -> Option<()> {
+        for i in 0..self.insts.len() {
+            let Op::Call(f, args) = &self.insts[i].op else { continue };
+            let name = &self.funcs[*f as usize].name;
+            if !name.starts_with("dx.op.loadInput.") && !name.starts_with("dx.op.attributeAtVertex.") {
+                continue;
+            }
+            let old = usize::try_from(self.int_value(*args.get(1)?)?).ok()?;
+            let col = u8::try_from(self.int_value(*args.get(3)?)?).ok()?;
+            let &(id, width) = map.get(old)?;
+            if col >= width {
+                return None;
+            }
+            let value = self.i32(id);
+            if let Op::Call(_, args) = &mut self.insts[i].op {
+                args[1] = value;
+            }
+        }
+        Some(())
+    }
+
     /// The value of an integer constant; `None` for anything else.
     pub fn int_value(&self, v: V) -> Option<i64> {
         match v {
@@ -429,8 +530,18 @@ impl Module {
         }
     }
 
-    /// The value of an f32 constant (through `bitcast`s, from an `i32` constant too); `None`
-    /// for anything else.
+    /// The value of an f32 constant; `None` for anything else.
+    pub fn f32_value(&self, v: V) -> Option<f32> {
+        match v {
+            V::Const(i) => match self.consts[i as usize].1 {
+                Const::Float(bits) => Some(f32::from_bits(bits)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The value of an f32 constant (unwrapping `bitcast` from `i32`); `None` for anything else.
     pub fn float_k(&self, mut v: V) -> Option<f32> {
         loop {
             match v {
@@ -454,46 +565,803 @@ impl Module {
         }
     }
 
-    #[cfg(all(test, windows))]
-    pub(super) fn typed_buffer_accesses(&self) -> impl Iterator<Item = (&str, [i64; 2], Option<i64>)> {
-        self.insts.iter().filter_map(move |inst| {
-            let Op::Call(func, args) = &inst.op else { return None };
-            let name = self.funcs[*func as usize].name.as_str();
-            let store = name.starts_with("dx.op.bufferStore.");
-            if !store && !name.starts_with("dx.op.bufferLoad.") {
+    /// Enables LLVM/DXIL `fast` math flags on non-position/non-depth f32 binary
+    /// instructions and fast-math algebraic folding in [`Module::optimise`].
+    pub fn set_fast_fp(&mut self, on: bool) {
+        self.fast_fp = on;
+    }
+
+    /// Marks output signature IDs whose backward dataflow cone must stay
+    /// strictly IEEE-exact (no LLVM `fast` flags and no `FMad` contraction).
+    pub fn set_strict_outputs(&mut self, ids: Vec<u32>) {
+        self.strict_outputs = ids;
+    }
+
+    /// `select` is the select of an exact legacy product whose factors pass
+    /// the host-multiply test, made exact only for a float class check
+    /// elsewhere in the program: [`Module::optimise`] takes the plain product
+    /// for it where no class check (or strict output) reads it.
+    pub fn note_class_product(&mut self, select: V) {
+        if let V::Inst(i) = select {
+            self.class_products.push(i);
+        }
+    }
+
+    /// `v` is tested by a float class check of the program.
+    pub fn note_class_input(&mut self, v: V) {
+        self.class_inputs.push(v);
+    }
+
+    /// Marks in `cone` every instruction `seeds` are computed from, through
+    /// joins, and through the program's stores once a load is among them
+    /// (as [`Self::strict_fp_insts`] follows its seeds).
+    pub(super) fn backward_cone(&self, seeds: &[V], cone: &mut [bool]) {
+        let mut work: Vec<u32> = Vec::new();
+        let mark = |v: V, cone: &mut [bool], work: &mut Vec<u32>| {
+            if let V::Inst(idx) = v
+                && !cone[idx as usize]
+            {
+                cone[idx as usize] = true;
+                work.push(idx);
+            }
+        };
+        for &v in seeds {
+            mark(v, cone, &mut work);
+        }
+        let mut seeded_stores = false;
+        while let Some(i) = work.pop() {
+            if matches!(self.insts[i as usize].op, Op::Load(..)) && !seeded_stores {
+                seeded_stores = true;
+                for blk in &self.blocks {
+                    for &s in &blk.body {
+                        if let Op::Store(_, val) = self.insts[s as usize].op {
+                            mark(val, cone, &mut work);
+                        }
+                    }
+                }
+            }
+            for_each_operand(&self.insts[i as usize].op, |v| {
+                mark(v, cone, &mut work);
+            });
+        }
+    }
+
+    /// Enables safe non-strict `fmul + fadd -> FMad` contraction in
+    /// [`Module::optimise`] (always skipping [`Self::strict_fp_insts`]).
+    pub fn set_allow_fmad_contract(&mut self, on: bool) {
+        self.allow_fmad_contract = on;
+    }
+
+    pub fn set_pixel_stage(&mut self) {
+        self.pixel_stage = true;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_abi_wide(&mut self, on: bool) {
+        self.abi_wide = Some(on);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_gfx_reg(&mut self, on: bool) {
+        self.gfx_reg = Some(on);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_wave_uniform(&mut self, on: bool, nvidia: bool) {
+        self.wave_uniform = Some((on, nvidia));
+    }
+
+    /// Proves `v >= 0.0` (possibly `+Inf`, never negative and never `NaN`).
+    pub(crate) fn is_nonneg_not_nan(&self, v: V, depth: u32) -> bool {
+        if let Some(x) = self.f32_value(v) {
+            return x.is_finite() && x >= 0.0;
+        }
+        let V::Inst(idx) = v else { return false };
+        let Some(next) = depth.checked_sub(1) else { return false };
+        let inst = &self.insts[idx as usize];
+        match &inst.op {
+            Op::Cast(Cast::UiToFp, _) => true,
+            Op::Bin(Bin::Mul, a, b) if matches!(self.types[inst.ty.0 as usize], TypeDef::Float) => {
+                (*a == *b && !self.may_be_non_finite(*a, next))
+                    || (self.is_nonneg_not_nan(*a, next) && self.is_nonneg_not_nan(*b, next))
+            }
+            Op::Bin(Bin::Add, a, b) if matches!(self.types[inst.ty.0 as usize], TypeDef::Float) => {
+                self.is_nonneg_not_nan(*a, next) && self.is_nonneg_not_nan(*b, next)
+            }
+            Op::Select(_, t, f) => self.is_nonneg_not_nan(*t, next) && self.is_nonneg_not_nan(*f, next),
+            Op::Call(f, args) => {
+                let name = self.funcs[*f as usize].name.as_str();
+                match (name, args.first().and_then(|&op| self.int_value(op))) {
+                    ("dx.op.unary.f32", Some(7)) => true,
+                    ("dx.op.unary.f32", Some(6 | 21 | 22)) => {
+                        args.get(1).is_some_and(|&a| !self.may_be_non_finite(a, next))
+                    }
+                    ("dx.op.unary.f32", Some(24 | 25)) => {
+                        args.get(1).is_some_and(|&a| self.is_nonneg_not_nan(a, next))
+                    }
+                    ("dx.op.binary.f32", Some(35)) => {
+                        args.get(1).is_some_and(|&a| self.is_nonneg_not_nan(a, next))
+                            || args.get(2).is_some_and(|&b| self.is_nonneg_not_nan(b, next))
+                    }
+                    ("dx.op.tertiary.f32", Some(46)) => {
+                        if let [_, a, b, c] = args.as_slice() {
+                            let prod_nonneg = (*a == *b && !self.may_be_non_finite(*a, next))
+                                || (self.is_nonneg_not_nan(*a, next)
+                                    && self.is_nonneg_not_nan(*b, next));
+                            prod_nonneg && self.is_nonneg_not_nan(*c, next)
+                        } else {
+                            false
+                        }
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// Proves `v <= 0.0` (possibly `-Inf`, never positive and never `NaN`).
+    pub(crate) fn is_nonpos_not_nan(&self, v: V, depth: u32) -> bool {
+        if let Some(x) = self.f32_value(v) {
+            return x.is_finite() && x <= 0.0;
+        }
+        let V::Inst(idx) = v else { return false };
+        let Some(next) = depth.checked_sub(1) else { return false };
+        let inst = &self.insts[idx as usize];
+        match &inst.op {
+            Op::Bin(Bin::Sub, a, b)
+                if matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
+                    && self.f32_value(*a) == Some(0.0) =>
+            {
+                self.is_nonneg_not_nan(*b, next)
+            }
+            Op::Bin(Bin::Mul, a, b) if matches!(self.types[inst.ty.0 as usize], TypeDef::Float) => {
+                (self.f32_value(*a).is_some_and(|k| k.is_finite() && k <= 0.0)
+                    && self.is_nonneg_not_nan(*b, next))
+                    || (self.f32_value(*b).is_some_and(|k| k.is_finite() && k <= 0.0)
+                        && self.is_nonneg_not_nan(*a, next))
+            }
+            Op::Select(_, t, f) => self.is_nonpos_not_nan(*t, next) && self.is_nonpos_not_nan(*f, next),
+            Op::Call(f, args)
+                if self.funcs[*f as usize].name == "dx.op.binary.f32"
+                    && args.first().and_then(|&op| self.int_value(op)) == Some(36) =>
+            {
+                args.get(1).is_some_and(|&a| self.is_nonpos_not_nan(a, next))
+                    || args.get(2).is_some_and(|&b| self.is_nonpos_not_nan(b, next))
+            }
+            _ => false,
+        }
+    }
+
+    /// Conservative guaranteed-finite interval `[lo, hi]` (`lo <= hi`, no NaN,
+    /// no ±Inf) for f32 SSA value `v`.
+    pub(crate) fn float_bounds(&self, v: V, depth: u32) -> Option<(f32, f32)> {
+        if let Some(x) = self.f32_value(v) {
+            return x.is_finite().then_some((x, x));
+        }
+        let V::Inst(idx) = v else { return None };
+        let next = depth.checked_sub(1)?;
+        let inst = &self.insts[idx as usize];
+        let mul_iv = |l1: f32, h1: f32, l2: f32, h2: f32| -> Option<(f32, f32)> {
+            let p = [l1 * l2, l1 * h2, h1 * l2, h1 * h2];
+            if !p.iter().all(|x| x.is_finite()) {
                 return None;
             }
-            let V::Inst(handle) = *args.get(1)? else { return None };
-            let Op::Call(annotate, props) = &self.insts[handle as usize].op else { return None };
-            if self.funcs[*annotate as usize].name != "dx.op.annotateHandle" {
+            let lo = p.iter().copied().fold(f32::INFINITY, f32::min);
+            let hi = p.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            (lo.is_finite() && hi.is_finite() && lo <= hi).then_some((lo, hi))
+        };
+        let sq_iv = |l: f32, h: f32| -> Option<(f32, f32)> {
+            let a = l * l;
+            let b = h * h;
+            if !a.is_finite() || !b.is_finite() {
                 return None;
             }
-            let V::Const(props) = *props.get(2)? else { return None };
-            let Const::Aggregate(values) = &self.consts[props as usize].1 else { return None };
-            let [kind, format] = values.as_slice() else { return None };
-            let props = [self.int_value(V::Const(*kind))?, self.int_value(V::Const(*format))?];
-            let mask = if store { self.int_value(*args.last()?) } else { None };
-            Some((name, props, mask))
+            let lo = if l <= 0.0 && h >= 0.0 { 0.0 } else { a.min(b) };
+            Some((lo, a.max(b)))
+        };
+        match &inst.op {
+            Op::Bin(Bin::Add, a, b) if matches!(self.types[inst.ty.0 as usize], TypeDef::Float) => {
+                let (l1, h1) = self.float_bounds(*a, next)?;
+                let (l2, h2) = self.float_bounds(*b, next)?;
+                let (lo, hi) = (l1 + l2, h1 + h2);
+                (lo.is_finite() && hi.is_finite()).then_some((lo, hi))
+            }
+            Op::Bin(Bin::Sub, a, b) if matches!(self.types[inst.ty.0 as usize], TypeDef::Float) => {
+                let (l1, h1) = self.float_bounds(*a, next)?;
+                let (l2, h2) = self.float_bounds(*b, next)?;
+                let (lo, hi) = (l1 - h2, h1 - l2);
+                (lo.is_finite() && hi.is_finite()).then_some((lo, hi))
+            }
+            Op::Bin(Bin::Mul, a, b) if matches!(self.types[inst.ty.0 as usize], TypeDef::Float) => {
+                if a == b {
+                    let (l, h) = self.float_bounds(*a, next)?;
+                    sq_iv(l, h)
+                } else {
+                    let (l1, h1) = self.float_bounds(*a, next)?;
+                    let (l2, h2) = self.float_bounds(*b, next)?;
+                    mul_iv(l1, h1, l2, h2)
+                }
+            }
+            Op::Cast(Cast::UiToFp, x) if matches!(self.types[inst.ty.0 as usize], TypeDef::Float) => {
+                let TypeDef::Int(bits) = self.types[self.type_of(*x).0 as usize] else {
+                    return None;
+                };
+                let hi = if bits >= 32 { 4_294_967_296.0f32 } else { ((1u64 << bits) - 1) as f32 };
+                let lo = if let V::Inst(xi) = *x
+                    && let Op::Bin(Bin::Or, oa, ob) = self.insts[xi as usize].op
+                    && (self.int_k(oa).is_some_and(|(_, k)| k != 0)
+                        || self.int_k(ob).is_some_and(|(_, k)| k != 0))
+                {
+                    1.0f32
+                } else {
+                    0.0f32
+                };
+                Some((lo, hi))
+            }
+            Op::Cast(Cast::SiToFp, x) if matches!(self.types[inst.ty.0 as usize], TypeDef::Float) => {
+                let TypeDef::Int(bits) = self.types[self.type_of(*x).0 as usize] else {
+                    return None;
+                };
+                let hi = if bits >= 32 { 2_147_483_648.0f32 } else { (1u64 << (bits - 1)) as f32 };
+                Some((-hi, hi))
+            }
+            Op::Select(_, t, f) if matches!(self.types[inst.ty.0 as usize], TypeDef::Float) => {
+                let (l1, h1) = self.float_bounds(*t, next)?;
+                let (l2, h2) = self.float_bounds(*f, next)?;
+                Some((l1.min(l2), h1.max(h2)))
+            }
+            Op::Phi(arms)
+                if matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
+                    && !arms.is_empty()
+                    && arms.len() <= 4 =>
+            {
+                let mut lo = f32::INFINITY;
+                let mut hi = f32::NEG_INFINITY;
+                for &(a, _) in arms {
+                    let (al, ah) = self.float_bounds(a, next)?;
+                    lo = lo.min(al);
+                    hi = hi.max(ah);
+                }
+                (lo.is_finite() && hi.is_finite() && lo <= hi).then_some((lo, hi))
+            }
+            Op::Call(f, args) => {
+                let name = self.funcs[*f as usize].name.as_str();
+                match (name, args.first().and_then(|&op| self.int_value(op))) {
+                    ("dx.op.unary.f32", Some(7)) => Some((0.0, 1.0)),
+                    ("dx.op.unary.f32", Some(6)) => {
+                        let (l, h) = self.float_bounds(*args.get(1)?, next)?;
+                        let lo = if l <= 0.0 && h >= 0.0 { 0.0 } else { l.abs().min(h.abs()) };
+                        Some((lo, l.abs().max(h.abs())))
+                    }
+                    ("dx.op.unary.f32", Some(12 | 13)) => {
+                        let _ = self.float_bounds(*args.get(1)?, next)?;
+                        Some((-1.0, 1.0))
+                    }
+                    ("dx.op.unary.f32", Some(21)) => {
+                        let (l, h) = self.float_bounds(*args.get(1)?, next)?;
+                        if h <= 120.0 {
+                            let lo = if l < -150.0 { 0.0 } else { l.exp2() };
+                            let hi = h.exp2();
+                            (lo.is_finite() && hi.is_finite()).then_some((lo, hi))
+                        } else {
+                            None
+                        }
+                    }
+                    ("dx.op.unary.f32", Some(24)) => {
+                        let (l, h) = self.float_bounds(*args.get(1)?, next)?;
+                        (l >= 0.0).then(|| (l.sqrt(), h.sqrt()))
+                    }
+                    ("dx.op.binary.f32", Some(35)) => {
+                        let both = || {
+                            let (l1, h1) = self.float_bounds(*args.get(1)?, next)?;
+                            let (l2, h2) = self.float_bounds(*args.get(2)?, next)?;
+                            Some((l1.max(l2), h1.max(h2)))
+                        };
+                        both().or_else(|| self.constant_clamp(args, true))
+                    }
+                    ("dx.op.binary.f32", Some(36)) => {
+                        let both = || {
+                            let (l1, h1) = self.float_bounds(*args.get(1)?, next)?;
+                            let (l2, h2) = self.float_bounds(*args.get(2)?, next)?;
+                            Some((l1.min(l2), h1.min(h2)))
+                        };
+                        both().or_else(|| self.constant_clamp(args, false))
+                    }
+                    ("dx.op.tertiary.f32", Some(46)) => {
+                        let [_, a, b, c] = args.as_slice() else { return None };
+                        let (pl, ph) = if a == b {
+                            let (l, h) = self.float_bounds(*a, next)?;
+                            sq_iv(l, h)?
+                        } else {
+                            let (l1, h1) = self.float_bounds(*a, next)?;
+                            let (l2, h2) = self.float_bounds(*b, next)?;
+                            mul_iv(l1, h1, l2, h2)?
+                        };
+                        let (cl, ch) = self.float_bounds(*c, next)?;
+                        let (lo, hi) = (pl + cl, ph + ch);
+                        (lo.is_finite() && hi.is_finite()).then_some((lo, hi))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// The interval of a clamp of any value to finite constants, `FMin(FMax(x, lo), hi)`
+    /// (`max`: false) or `FMax(FMin(x, hi), lo)` (`max`: true), by the outer call's
+    /// `[opcode, a, b]`. `FMax` and `FMin` give their other operand for a NaN (IEEE
+    /// `maxNum`/`minNum`, as DXIL specifies), so the inner call is never NaN and lies on
+    /// one side of its constant; the outer constant closes the other side.
+    fn constant_clamp(&self, args: &[V], max: bool) -> Option<(f32, f32)> {
+        let finite_k = |x: V| self.f32_value(x).filter(|k| k.is_finite());
+        let (&a, &b) = (args.get(1)?, args.get(2)?);
+        let (inner, outer) = match (finite_k(a), finite_k(b)) {
+            (_, Some(k)) => (a, k),
+            (Some(k), None) => (b, k),
+            (None, None) => return None,
+        };
+        let V::Inst(i) = inner else { return None };
+        let Op::Call(f, inner_args) = &self.insts[i as usize].op else { return None };
+        if self.funcs[*f as usize].name != "dx.op.binary.f32" {
+            return None;
+        }
+        let code = inner_args.first().and_then(|&op| self.int_value(op))?;
+        if code != if max { 36 } else { 35 } {
+            return None;
+        }
+        let k = [inner_args.get(1)?, inner_args.get(2)?].into_iter().find_map(|&x| finite_k(x))?;
+        Some(if max {
+            // inner = FMin(x, k) in [-Inf, k]; outer = FMax(inner, outer) in [outer, max(outer, k)]
+            (outer, outer.max(k))
+        } else {
+            // inner = FMax(x, k) in [k, +Inf]; outer = FMin(inner, outer) in [min(k, outer), outer]
+            (k.min(outer), outer)
         })
     }
 
-    /// Each `cbufferLoadLegacy` on `handle`, before any clean-up: its constant row, and the
-    /// value added to that row if the row is `row + value` (`None` for a constant row).
-    #[cfg(test)]
-    pub(super) fn cbuffer_rows(&self, handle: V) -> Vec<(i64, Option<V>)> {
-        self.insts.iter().filter_map(|inst| {
-            let Op::Call(func, args) = &inst.op else { return None };
-            if !self.funcs[*func as usize].name.starts_with("dx.op.cbufferLoadLegacy.") || args.get(1) != Some(&handle) {
-                return None;
+    /// Proves float `v` is strictly positive (`>= eps > 0.0`,
+    /// never `0.0`, negative, or `NaN`) for every possible input.
+    pub(crate) fn min_positive_bound(&self, v: V, depth: u32) -> Option<f32> {
+        if let Some(x) = self.f32_value(v) {
+            return (x.is_finite() && x > 0.0).then_some(x);
+        }
+        let V::Inst(idx) = v else { return None };
+        let next = depth.checked_sub(1)?;
+        let inst = &self.insts[idx as usize];
+        match &inst.op {
+            Op::Bin(Bin::Add, a, b) if matches!(self.types[inst.ty.0 as usize], TypeDef::Float) => {
+                if let Some(e) = self.min_positive_bound(*a, next)
+                    && self.is_nonneg_not_nan(*b, next)
+                {
+                    return Some(e);
+                }
+                if let Some(e) = self.min_positive_bound(*b, next)
+                    && self.is_nonneg_not_nan(*a, next)
+                {
+                    return Some(e);
+                }
             }
-            let row = *args.get(2)?;
-            if let Some(r) = self.int_value(row) {
-                return Some((r, None));
+            Op::Select(_, t, f) => {
+                if let (Some(a), Some(b)) = (self.min_positive_bound(*t, next), self.min_positive_bound(*f, next)) {
+                    return Some(a.min(b));
+                }
             }
-            let V::Inst(i) = row else { return None };
-            let Op::Bin(Bin::Add, a, b) = self.insts[i as usize].op else { return None };
-            Some((self.int_value(a)?, Some(b)))
-        }).collect()
+            Op::Phi(arms) if !arms.is_empty() && arms.len() <= 4 => {
+                let mut best = f32::INFINITY;
+                let mut ok = true;
+                for &(a, _) in arms {
+                    if let Some(e) = self.min_positive_bound(a, next) {
+                        best = best.min(e);
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok && best.is_finite() && best > 0.0 {
+                    return Some(best);
+                }
+            }
+            Op::Call(f, args) => {
+                let name = self.funcs[*f as usize].name.as_str();
+                match (name, args.first().and_then(|&op| self.int_value(op))) {
+                    ("dx.op.binary.f32", Some(35)) => {
+                        let a = args.get(1).and_then(|&x| self.min_positive_bound(x, next));
+                        let b = args.get(2).and_then(|&x| self.min_positive_bound(x, next));
+                        match (a, b) {
+                            (Some(x), Some(y)) => return Some(x.max(y)),
+                            (Some(x), None) | (None, Some(x)) => return Some(x),
+                            (None, None) => {}
+                        }
+                    }
+                    ("dx.op.tertiary.f32", Some(46)) => {
+                        if let [_, a, b, c] = args.as_slice()
+                            && let Some(e) = self.min_positive_bound(*c, next)
+                        {
+                            let prod_nonneg = (*a == *b && !self.may_be_non_finite(*a, next))
+                                || (self.is_nonneg_not_nan(*a, next)
+                                    && self.is_nonneg_not_nan(*b, next));
+                            if prod_nonneg {
+                                return Some(e);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        self.float_bounds(v, depth).and_then(|(lo, _)| (lo > 0.0).then_some(lo))
+    }
+
+    /// Proves float `v` can never be `±0.0` (so `fcmp oeq v, 0.0` is always false).
+    pub(crate) fn is_provably_nonzero_float(&self, v: V, depth: u32) -> bool {
+        if let Some(x) = self.f32_value(v) {
+            return x.is_finite() && x != 0.0;
+        }
+        if self.min_positive_bound(v, depth).is_some() {
+            return true;
+        }
+        if self.float_bounds(v, depth).is_some_and(|(lo, hi)| lo > 0.0 || hi < 0.0) {
+            return true;
+        }
+        let V::Inst(idx) = v else { return false };
+        let Some(next) = depth.checked_sub(1) else { return false };
+        let inst = &self.insts[idx as usize];
+        match &inst.op {
+            Op::Select(_, t, f) => {
+                self.is_provably_nonzero_float(*t, next) && self.is_provably_nonzero_float(*f, next)
+            }
+            Op::Bin(Bin::Sub, a, b)
+                if matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
+                    && self.f32_value(*a) == Some(0.0) =>
+            {
+                self.is_provably_nonzero_float(*b, next)
+            }
+            Op::Call(f, args)
+                if self.funcs[*f as usize].name == "dx.op.binary.f32"
+                    && args.first().and_then(|&op| self.int_value(op)) == Some(36) =>
+            {
+                args.get(1)
+                    .and_then(|&a| self.f32_value(a))
+                    .is_some_and(|k| k.is_finite() && k < 0.0)
+                    || args
+                        .get(2)
+                        .and_then(|&b| self.f32_value(b))
+                        .is_some_and(|k| k.is_finite() && k < 0.0)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether `v` may hold a non-finite float (`±Inf` or `NaN`): `false` only where every
+    /// value it can take is proved finite, traced up to `depth` hops. Unknown values are
+    /// conservatively non-finite: reads (`Op::Extract` of a texture, buffer or
+    /// constant-buffer load, `Op::Load` of group-shared or other memory, interpolated
+    /// inputs), `legacyF16ToF32` (a half holds `±Inf` and `NaN` too), and arithmetic that
+    /// may overflow (`fadd`, `fsub`, `fmul`, `FMad`, dot products) unless
+    /// [`Self::float_bounds`] bounds it. A legacy multiply (`0 × anything = 0`) whose
+    /// guard is stripped on this answer must not meet a non-finite factor: the title's
+    /// HDR passes (night sky, interiors, bloom) read `±Inf` and `NaN` from their targets,
+    /// and `0 × Inf` is the `NaN` the guard exists for. Provably finite forms: finite
+    /// constants, integer conversions, `saturate`, clamps to finite constants, `sin`/`cos`/
+    /// rounding/`frac`/`abs`/negation of finite values, `sqrt` of finite non-negative
+    /// values, bounded `exp2`/`log2`/`rsqrt`/divisions, and selects and joins of finite
+    /// values.
+    pub(crate) fn may_be_non_finite(&self, v: V, depth: u32) -> bool {
+        match v {
+            V::Const(_) => self.f32_value(v).is_none_or(|x| !x.is_finite()),
+            V::Inst(idx) => {
+                let inst = &self.insts[idx as usize];
+                if !matches!(self.types[inst.ty.0 as usize], TypeDef::Float) {
+                    return true;
+                }
+                if self.float_bounds(v, depth).is_some() {
+                    return false;
+                }
+                let Some(next) = depth.checked_sub(1) else { return true };
+                // A finite constant (`FMax(x, k)` never `-Inf` nor `NaN`; `FMin(x, k)` never
+                // `+Inf` nor `NaN`).
+                let finite_k = |x: V| self.f32_value(x).is_some_and(f32::is_finite);
+                let max_min_k = |x: V, max: bool| -> bool {
+                    let V::Inst(xi) = x else { return false };
+                    let Op::Call(f, args) = &self.insts[xi as usize].op else { return false };
+                    if self.funcs[*f as usize].name != "dx.op.binary.f32" {
+                        return false;
+                    }
+                    let code = args.first().and_then(|&op| self.int_value(op));
+                    code == Some(if max { 35 } else { 36 })
+                        && (args.get(1).is_some_and(|&a| finite_k(a))
+                            || args.get(2).is_some_and(|&b| finite_k(b)))
+                };
+                match &inst.op {
+                    Op::Bin(Bin::SDiv, a, b) => {
+                        !(!self.may_be_non_finite(*a, next)
+                            && (self.min_positive_bound(*b, next).is_some()
+                                || self.float_bounds(*b, next).is_some_and(|(_, hi)| hi < 0.0)))
+                    }
+                    // Negation (`0 - b`) is exact.
+                    Op::Bin(Bin::Sub, a, b) if self.f32_value(*a) == Some(0.0) => {
+                        self.may_be_non_finite(*b, next)
+                    }
+                    Op::Cast(Cast::UiToFp | Cast::SiToFp, _) => false,
+                    Op::Cast(Cast::Bitcast, x) => match *x {
+                        V::Const(_) => match self.int_value(*x) {
+                            Some(bits) => !f32::from_bits(bits as u32).is_finite(),
+                            None => self.may_be_non_finite(*x, next),
+                        },
+                        _ if matches!(self.types[self.type_of(*x).0 as usize], TypeDef::Float) => {
+                            self.may_be_non_finite(*x, next)
+                        }
+                        _ => true,
+                    },
+                    Op::Select(_, t, f) => {
+                        self.may_be_non_finite(*t, next) || self.may_be_non_finite(*f, next)
+                    }
+                    Op::Phi(arms) => arms.iter().any(|&(a, _)| self.may_be_non_finite(a, next)),
+                    Op::Call(f, args) => {
+                        let name = self.funcs[*f as usize].name.as_str();
+                        let code = args.first().and_then(|&op| self.int_value(op));
+                        let arg = |k: usize| args.get(k).copied();
+                        let finite = |k: usize| arg(k).is_some_and(|a| !self.may_be_non_finite(a, next));
+                        match (name, code) {
+                            // 7 = Saturate: NaN gives 0.
+                            ("dx.op.unary.f32", Some(7)) => false,
+                            // 6 = FAbs, 12/13 = Cos/Sin, 22 = Frc, 26..=29 = rounding.
+                            ("dx.op.unary.f32", Some(6 | 12 | 13 | 22 | 26..=29)) => !finite(1),
+                            // 21 = Exp: exp2(<= 120.0) is always finite (even for -Inf).
+                            ("dx.op.unary.f32", Some(21)) => !arg(1).is_some_and(|a| {
+                                self.is_nonpos_not_nan(a, next)
+                                    || self.float_bounds(a, next).is_some_and(|(_, hi)| hi <= 120.0)
+                            }),
+                            // 23 = Log: log2(>= eps > 0) of a finite value is strictly finite.
+                            ("dx.op.unary.f32", Some(23)) => !arg(1).is_some_and(|a| {
+                                !self.may_be_non_finite(a, next) && self.min_positive_bound(a, next).is_some()
+                            }),
+                            // 24 = Sqrt: of a finite value >= 0.
+                            ("dx.op.unary.f32", Some(24)) => {
+                                !(finite(1) && arg(1).is_some_and(|a| self.is_nonneg_not_nan(a, next)))
+                            }
+                            // 25 = Rsqrt: rsqrt(>= eps > 0) is always finite.
+                            ("dx.op.unary.f32", Some(25)) => {
+                                !arg(1).is_some_and(|a| self.min_positive_bound(a, next).is_some())
+                            }
+                            // 35 = FMax, 36 = FMin (IEEE maxNum/minNum: a NaN operand gives the
+                            // other). Finite with both operands finite, or as a clamp to finite
+                            // constants: `FMin(FMax(x, lo), hi)` and `FMax(FMin(x, hi), lo)`.
+                            ("dx.op.binary.f32", Some(c @ (35 | 36))) => {
+                                let max = c == 35;
+                                let (Some(a), Some(b)) = (arg(1), arg(2)) else { return true };
+                                let side = |x: V, k: V| finite_k(k) && max_min_k(x, !max);
+                                !((finite(1) && finite(2)) || side(a, b) || side(b, a))
+                            }
+                            _ => true,
+                        }
+                    }
+                    _ => true,
+                }
+            }
+            _ => true,
+        }
+    }
+
+    /// Whether `v` may hold a non-finite float (`±Inf` or `NaN`) that the module
+    /// itself *produces* (`fdiv`/`v_rcp_f32`, `log2`, `rsqrt`, `exp2`, or a non-finite
+    /// constant), traced up to `depth` hops through selects, phis, bitcasts,
+    /// negations, and `fabs`. Reads, conversions and overflowing arithmetic count as
+    /// finite here: this is not a proof of finiteness ([`Self::may_be_non_finite`] is),
+    /// only the heuristic by which [`Self::strict_fp_insts`] keeps the expected
+    /// infinities of a few programs out of `fast` math and contraction.
+    pub(crate) fn may_produce_non_finite(&self, v: V, depth: u32) -> bool {
+        match v {
+            V::Const(_) => self.f32_value(v).is_some_and(|x| !x.is_finite()),
+            V::Inst(idx) => {
+                let inst = &self.insts[idx as usize];
+                match &inst.op {
+                    Op::Bin(Bin::SDiv, a, b) => {
+                        if !matches!(self.types[inst.ty.0 as usize], TypeDef::Float) {
+                            return false;
+                        }
+                        !(depth > 0
+                            && !self.may_produce_non_finite(*a, depth - 1)
+                            && (self.min_positive_bound(*b, depth - 1).is_some()
+                                || self
+                                    .float_bounds(*b, depth - 1)
+                                    .is_some_and(|(_, hi)| hi < 0.0)))
+                    }
+                    Op::Call(f, args) => {
+                        let name = self.funcs[*f as usize].name.as_str();
+                        if name == "dx.op.unary.f32" {
+                            match args.first().and_then(|&op| self.int_value(op)) {
+                                // 21 = Exp: exp2(<= 120.0) is always finite (even for -Inf).
+                                Some(21) => {
+                                    !(depth > 0
+                                        && args.get(1).is_some_and(|&a| {
+                                            self.is_nonpos_not_nan(a, depth - 1)
+                                                || self
+                                                    .float_bounds(a, depth - 1)
+                                                    .is_some_and(|(_, hi)| hi <= 120.0)
+                                        }))
+                                }
+                                // 23 = Log: log2(>= eps > 0) of a finite value is strictly finite.
+                                Some(23) => {
+                                    !(depth > 0
+                                        && args.get(1).is_some_and(|&a| {
+                                            !self.may_produce_non_finite(a, depth - 1)
+                                                && self.min_positive_bound(a, depth - 1).is_some()
+                                        }))
+                                }
+                                // 25 = Rsqrt: rsqrt(>= eps > 0) is always finite.
+                                Some(25) => {
+                                    !(depth > 0
+                                        && args
+                                            .get(1)
+                                            .and_then(|&a| self.min_positive_bound(a, depth - 1))
+                                            .is_some())
+                                }
+                                // 6 = FAbs
+                                Some(6) if depth > 0 => {
+                                    args.get(1).is_some_and(|&a| self.may_produce_non_finite(a, depth - 1))
+                                }
+                                _ => false,
+                            }
+                        } else {
+                            false
+                        }
+                    }
+                    Op::Bin(Bin::Sub, a, b)
+                        if depth > 0
+                            && matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
+                            && self.f32_value(*a) == Some(0.0) =>
+                    {
+                        self.may_produce_non_finite(*b, depth - 1)
+                    }
+                    Op::Select(_, t, f) if depth > 0 => {
+                        self.may_produce_non_finite(*t, depth - 1)
+                            || self.may_produce_non_finite(*f, depth - 1)
+                    }
+                    Op::Phi(arms) if depth > 0 => {
+                        arms.iter().any(|&(a, _)| self.may_produce_non_finite(a, depth - 1))
+                    }
+                    Op::Cast(Cast::Bitcast, x) if depth > 0 => {
+                        self.may_produce_non_finite(*x, depth - 1)
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// The part of `v` that is `saturate(1 - max(..))`, what the largest of some values leaves of
+    /// 1: `v` itself, or where a lane guard makes a register the pick of a new value and its old
+    /// one, the new one, with the guard and the old one.
+    pub(crate) fn rest_of_max(&self, v: V) -> Option<(V, Option<(V, V)>)> {
+        let written = |v: V| match v {
+            V::Inst(i) => match self.insts[i as usize].op {
+                Op::Select(guard, new, old) => (new, Some((guard, old))),
+                _ => (v, None),
+            },
+            _ => (v, None),
+        };
+        // The operands of `v` where it is operation `code` of the call `name`.
+        let call = |v: V, name: &str, code: i64| -> Option<&[V]> {
+            let V::Inst(i) = v else { return None };
+            let Op::Call(f, args) = &self.insts[i as usize].op else { return None };
+            let (&op, rest) = args.split_first()?;
+            (self.funcs[*f as usize].name == name && self.int_value(op) == Some(code)).then_some(rest)
+        };
+        let (rest, guard) = written(v);
+        // 7 = Saturate, 35 = FMax
+        let &[V::Inst(whole)] = call(rest, "dx.op.unary.f32", 7)? else { return None };
+        let Op::Bin(Bin::Sub, one, max) = self.insts[whole as usize].op else { return None };
+        let max = call(written(max).0, "dx.op.binary.f32", 35);
+        (self.float_k(one) == Some(1.0) && max.is_some()).then_some((rest, guard))
+    }
+
+    /// Protect both the strict dataflow cone and local operations that can
+    /// produce or consume non-finite values from `fast` and `FMad` contraction.
+    pub(super) fn strict_fp_insts(&self) -> Vec<bool> {
+        // Cone split adapted from Arkenoz, base PR #1141 (1dad346e).
+        // The walk uses the strict bit as its visited marker. Setting it for
+        // local guards first would stop the walk before their operands.
+        let mut strict = self.strict_fp_cone();
+        // Even outside the cone, keep expected infinities such as 1.0 / 0.0
+        // in ShallowWaterSim and log2(0.0) * 0.25 in PS_FoamIntensity.
+        for blk in &self.blocks {
+            for &i in &blk.body {
+                let inst = &self.insts[i as usize];
+                if strict[i as usize] || !matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
+                {
+                    continue;
+                }
+                strict[i as usize] = match &inst.op {
+                    Op::Bin(Bin::SDiv, _, _) => true,
+                    // The module's own producers of infinities only: a proof of finiteness
+                    // here would keep nearly every float operation out of contraction.
+                    Op::Bin(Bin::Add | Bin::Sub | Bin::Mul, a, b) => {
+                        self.may_produce_non_finite(*a, 2) || self.may_produce_non_finite(*b, 2)
+                    }
+                    _ => false,
+                };
+            }
+        }
+        strict
+    }
+
+    /// Instructions contributing to outputs and checks that require strict math:
+    /// - The full backward dataflow cone of every `storeOutput` /
+    ///   `storeVertexOutput` targeting `self.strict_outputs` (`SV_Position`,
+    ///   `SV_Depth*`, `SV_ClipDistance`, `SV_CullDistance`), including through
+    ///   LDS loads/stores.
+    /// - The full backward dataflow cone of `dx.op.isSpecialFloat.*` and
+    ///   `fcmp ord` / `uno` so `nnan`/`ninf` never eliminates NaN/Inf checks
+    ///   in iterative simulations (`ShallowWaterSim`, `PS_InteractionFoam`).
+    fn strict_fp_cone(&self) -> Vec<bool> {
+        let mut strict = vec![false; self.insts.len()];
+        let mut work: Vec<u32> = Vec::new();
+        let mark = |v: V, strict: &mut [bool], work: &mut Vec<u32>| {
+            if let V::Inst(idx) = v
+                && !strict[idx as usize]
+            {
+                strict[idx as usize] = true;
+                work.push(idx);
+            }
+        };
+        let mut has_stores = false;
+        for blk in &self.blocks {
+            for &i in &blk.body {
+                match &self.insts[i as usize].op {
+                    Op::Store(..) => has_stores = true,
+                    Op::Cmp(p, a, b) if matches!(*p, pred::ORD | pred::UNO) => {
+                        mark(*a, &mut strict, &mut work);
+                        mark(*b, &mut strict, &mut work);
+                    }
+                    Op::Call(f, args) => {
+                        let name = self.funcs[*f as usize].name.as_str();
+                        if !self.strict_outputs.is_empty()
+                            && (name.starts_with("dx.op.storeOutput.")
+                                || name.starts_with("dx.op.storeVertexOutput."))
+                            && let Some(&sig_v) = args.get(1)
+                            && let Some(sig_id) = self.int_value(sig_v)
+                            && u32::try_from(sig_id)
+                                .ok()
+                                .is_some_and(|id| self.strict_outputs.contains(&id))
+                            && let Some(&val) = args.get(4)
+                        {
+                            mark(val, &mut strict, &mut work);
+                        } else if name.starts_with("dx.op.isSpecialFloat.")
+                            && let Some(&val) = args.get(1)
+                        {
+                            mark(val, &mut strict, &mut work);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut seeded_lds = false;
+        while let Some(i) = work.pop() {
+            if matches!(self.insts[i as usize].op, Op::Load(..)) && has_stores && !seeded_lds {
+                seeded_lds = true;
+                for blk in &self.blocks {
+                    for &s in &blk.body {
+                        if let Op::Store(_, val) = self.insts[s as usize].op {
+                            mark(val, &mut strict, &mut work);
+                        }
+                    }
+                }
+            }
+            for_each_operand(&self.insts[i as usize].op, |v| {
+                mark(v, &mut strict, &mut work);
+            });
+        }
+        strict
+    }
+
+    pub fn mark_whole_quad(&mut self, block: usize) {
+        self.whole_quad.insert(block);
     }
 
     /// Gives constant `old` the content of `new` (both stay valid).
@@ -565,8 +1433,30 @@ impl Module {
             ptr,
             space,
             init: None,
+            private: false,
         });
         V::Global(self.globals.len() as u32 - 1)
+    }
+
+    /// Whether an external global `name` in address space `space` is declared already ([`Self::global`]):
+    /// the group's LDS array (`lds`, space 3) is sized once declared, so no dwords may be added
+    /// behind it then (`Lower::scan_through_lds_past_aborting_loops`, LMB v0.7.0,
+    /// GPL-3.0-or-later).
+    pub(crate) fn declares_global(&self, name: &str, space: u32) -> bool {
+        self.globals.iter().any(|g| g.space == space && g.init.is_none() && !g.private && g.name == name)
+    }
+
+    /// A per-invocation variable (an internal, written global, `static` in
+    /// HLSL terms), first undefined.
+    pub fn private_global(&mut self, name: &str, ty: Ty) -> V {
+        let undef = self.undef(ty);
+        let V::Const(u) = undef else { unreachable!() };
+        let g = self.global(name, ty, 0);
+        if let V::Global(n) = g {
+            self.globals[n as usize].init = Some(u);
+            self.globals[n as usize].private = true;
+        }
+        g
     }
 
     /// An internal constant global initialised with the constant `init`.
@@ -585,6 +1475,16 @@ impl Module {
     pub fn new_block(&mut self) -> usize {
         self.blocks.push(Block::default());
         self.blocks.len() - 1
+    }
+
+    /// Blocks made so far.
+    pub fn block_count(&self) -> usize {
+        self.blocks.len()
+    }
+
+    /// Instructions made so far (`WOOL_F16_NATIVE`'s operation counts).
+    pub fn inst_count(&self) -> usize {
+        self.insts.len()
     }
 
     pub fn type_of(&self, v: V) -> Ty {
@@ -676,6 +1576,13 @@ impl Module {
         let void = self.void();
         self.push(block, void, Op::Store(ptr, value));
     }
+    pub fn store_id(&mut self, block: usize, ptr: V, value: V) -> u32 {
+        let void = self.void();
+        let V::Inst(id) = self.push(block, void, Op::Store(ptr, value)) else {
+            unreachable!()
+        };
+        id
+    }
     pub fn atomic(&mut self, block: usize, op: Rmw, ptr: V, value: V) -> V {
         let ty = self.type_of(value);
         self.push(block, ty, Op::AtomicRmw(op, ptr, value))
@@ -760,6 +1667,9 @@ impl Module {
     /// the NVIDIA Linux driver crashed compiling what it made of them; the
     /// module is not reshaped for those builds.
     pub fn single_latches(&mut self) {
+        if join_edges_enabled() {
+            self.skip_empty_edges();
+        }
         let analysis = self.analyze();
         let split = self.split_shared_latches(&analysis.0, &analysis.2);
         if split {
@@ -865,6 +1775,87 @@ impl Module {
 
     /// Reverse postorder from the entry, predecessors, immediate dominators
     /// (Cooper, Harvey and Kennedy; `usize::MAX` for unreachable blocks).
+    /// VGLALALA, RDNA fork #164 (cool_fox), via base v0.7.7 (`WOOL_JOIN_EDGES=1`):
+    /// bypass empty join edges before repairing latches. A second edge from the same block
+    /// could carry a different phi value, so leave that triangle intact.
+    pub fn skip_empty_edges(&mut self) {
+        if self.blocks.is_empty() {
+            return;
+        }
+        let (rpo, mut preds) = self.reachable_graph();
+        for edge in rpo.into_iter().skip(1) {
+            let block = &self.blocks[edge];
+            if !block.phis.is_empty() || !block.body.is_empty() {
+                continue;
+            }
+            let Some(Term::Br(target)) = block.term else { continue };
+            let [from] = preds[edge][..] else { continue };
+            if target == edge || from == edge || target == from || preds[target].contains(&from) {
+                continue;
+            }
+            let term = match self.blocks[from].term {
+                Some(Term::Br(t)) => {
+                    debug_assert_eq!(t, edge);
+                    Term::Br(target)
+                }
+                Some(Term::CondBr(c, t, f)) => {
+                    debug_assert_ne!(t == edge, f == edge);
+                    if t == edge { Term::CondBr(c, target, f) } else { Term::CondBr(c, t, target) }
+                }
+                Some(Term::Ret) | None => unreachable!("predecessor must branch"),
+            };
+            self.blocks[from].term = Some(term);
+            for &id in &self.blocks[target].phis {
+                let Op::Phi(incoming) = &mut self.insts[id as usize].op else { unreachable!() };
+                for (_, source) in incoming {
+                    if *source == edge {
+                        *source = from;
+                    }
+                }
+            }
+            let source = preds[target].iter_mut().find(|q| **q == edge).expect("edge into target");
+            *source = from;
+            preds[edge].clear();
+            debug_assert!(!successors(self.blocks[from].term).contains(&edge));
+            self.blocks[edge].term = Some(Term::Ret);
+        }
+    }
+
+    /// Reverse postorder from the entry and the predecessors of each block over the
+    /// reachable edges.
+    fn reachable_graph(&self) -> (Vec<usize>, Vec<Vec<usize>>) {
+        let n = self.blocks.len();
+        let succs = |b: usize| successors(self.blocks[b].term);
+        let mut seen = vec![false; n];
+        let mut post = Vec::new();
+        let mut stack = vec![(0usize, 0usize)];
+        seen[0] = true;
+        while let Some(top) = stack.last_mut() {
+            let (b, k) = *top;
+            top.1 += 1;
+            match succs(b).get(k) {
+                Some(&s) if !seen[s] => {
+                    seen[s] = true;
+                    stack.push((s, 0));
+                }
+                Some(_) => {}
+                None => {
+                    post.push(b);
+                    stack.pop();
+                }
+            }
+        }
+        post.reverse();
+        let rpo = post;
+        let mut preds = vec![Vec::new(); n];
+        for &b in &rpo {
+            for &s in succs(b).iter() {
+                preds[s].push(b);
+            }
+        }
+        (rpo, preds)
+    }
+
     fn analyze(&self) -> (Vec<usize>, Vec<Vec<usize>>, Vec<usize>) {
         let n = self.blocks.len();
         let succs = |b: usize| successors(self.blocks[b].term);
@@ -934,378 +1925,292 @@ impl Module {
         (rpo, preds, idom)
     }
 
-    /// Waves of 32 (`Shader::try_fold_mesh_wave32`, `WOOL_MESH_FOLD=1`): folds a
-    /// `32 * passes`-thread mesh shader (`passes in 2..=4`) into a single 32-lane warp
-    /// (`[32, 1, 1]`) executing `passes` iterations (`flat = lane + iter * 32`), hoisting
-    /// `setMeshOutputCounts`, `lane`, and loop-invariant pure setup/handles out of the loop
-    /// into block `0`. From #773 and `daa8e617`.
-    ///
-    /// Safety preconditions verified strictly before mutating anything:
-    /// - Zero uninitialized globals (no LDS / TGSM).
-    /// - Entry block `0` has no phis and no predecessors.
-    /// - Reachable blocks contain zero `Store` / `AtomicRmw` / `CmpXchg`, zero `dx.op.barrier`,
-    ///   zero UAV stores or atomics, zero non-mesh-output `Effect::Writes` intrinsics
-    ///   (strict whitelist: `setMeshOutputCounts`, `emitIndices`, `storeVertexOutput*`,
-    ///   `storePrimitiveOutput*`), zero `quad*` ops, zero cross-lane `wave*` ops other than
-    ///   `waveReadLaneFirst` (already per-32-lane-warp on Wave32 hardware), zero `threadId`
-    ///   (93), and zero non-x `threadIdInGroup` (95).
-    /// - Exactly one `dx.op.setMeshOutputCounts` (168) call, in entry block `0`, with constant
-    ///   vertex and primitive counts.
-    /// - At least one reachable `Term::Ret`, and only one if the shader reads
-    ///   `waveReadLaneFirst` (an early return could start a lane's next pass before the
-    ///   others leave this one).
-    ///
-    /// Returns `true` iff the module was transformed; otherwise leaves `self` untouched.
-    pub(crate) fn fold_mesh_wave32(&mut self, passes: u32, i32t: Ty) -> bool {
-        use std::collections::HashSet;
-
-        if !(2..=4).contains(&passes) || self.blocks.is_empty() {
-            return false;
+    /// Coalesces consecutive independent same-block Wave64 half-wave exchanges
+    /// into a single `dx.op.barrier(80, 9)` by placing each merged exchange into
+    /// a disjoint 2-dword pair slice (`+2`, `+4`, `+6`) of the anchor's ping-pong
+    /// bank and hoisting its independent pure/wave pre-barrier slice above the
+    /// anchor's barrier.
+    pub(crate) fn coalesce_exchanges(
+        &mut self,
+        max_pairs: u8,
+        sites: &[ExchangeSite],
+        bank_adds: &mut HashSet<u32>,
+        trailing_syncs: &mut HashSet<u32>,
+    ) {
+        if max_pairs < 2 || sites.len() < 2 {
+            return;
         }
-        // Zero LDS / uninitialized globals.
-        if self.globals.iter().any(|g| g.init.is_none()) {
-            return false;
+        let mut by_block: HashMap<usize, Vec<ExchangeSite>> = HashMap::new();
+        for &site in sites {
+            by_block.entry(site.block).or_default().push(site);
         }
-        if !self.blocks[0].phis.is_empty() {
-            return false;
-        }
-        let old_n = self.blocks.len();
-        let reached = self.reached();
-        // Entry block 0 must have no predecessors.
-        for b in (0..old_n).filter(|&b| reached[b]) {
-            if successors(self.blocks[b].term).contains(&0) {
-                return false;
-            }
-        }
-
-        let effects = self.effects();
-        let mut counts_inst: Option<u32> = None;
-        let mut tid_insts: HashSet<u32> = HashSet::new();
-        let mut ret_count = 0usize;
-        let mut reads_first_lane = false;
-
-        for b in (0..old_n).filter(|&b| reached[b]) {
-            if matches!(self.blocks[b].term, Some(Term::Ret)) {
-                ret_count += 1;
-            }
-            for &i in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
-                match &self.insts[i as usize].op {
-                    Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => return false,
-                    Op::Call(f, args) => {
-                        let name = self.funcs[*f as usize].name.as_str();
-                        let short = name.strip_prefix("dx.op.").unwrap_or(name);
-                        let code = args.first().and_then(|&a| self.int_value(a));
-                        // Disallow barriers, UAV stores/atomics, discard.
-                        if code == Some(80)
-                            || short == "barrier"
-                            || short == "discard"
-                            || short.starts_with("bufferStore")
-                            || short.starts_with("rawBufferStore")
-                            || short.starts_with("textureStore")
-                            || short.starts_with("atomic")
-                        {
-                            return false;
-                        }
-                        // Disallow all quad ops and any wave op other than waveReadLaneFirst (118).
-                        if short.starts_with("quad") || (short.starts_with("wave") && code != Some(118)) {
-                            return false;
-                        }
-                        reads_first_lane |= code == Some(118);
-                        // Strict Effect::Writes whitelist: only standard mesh output intrinsics
-                        // (setMeshOutputCounts, emitIndices, storeVertexOutput*, storePrimitiveOutput*)
-                        // are permitted; rejects allocateRayQuery (178), rayQuery_* (179/180/182),
-                        // UAV stores/atomics, barriers, discard, or any other stateful intrinsic.
-                        if self.class(&effects, i) == opt::Effect::Writes {
-                            let allowed_mesh_write = code == Some(168)
-                                || code == Some(169)
-                                || short.starts_with("storeVertexOutput")
-                                || short.starts_with("storePrimitiveOutput");
-                            if !allowed_mesh_write {
-                                return false;
-                            }
-                        }
-                        // Disallow threadId (93) and non-x threadIdInGroup (95).
-                        if code == Some(93) {
-                            return false;
-                        }
-                        if code == Some(95) {
-                            let comp = args.get(1).and_then(|&a| self.int_value(a));
-                            if comp != Some(0) {
-                                return false;
-                            }
-                            tid_insts.insert(i);
-                        } else if code == Some(96) {
-                            tid_insts.insert(i);
-                        } else if code == Some(168) {
-                            // setMeshOutputCounts must appear once in entry block 0 with constant counts.
-                            if b != 0 || counts_inst.is_some() {
-                                return false;
-                            }
-                            let v_const = args.get(1).is_some_and(|a| matches!(a, V::Const(_)));
-                            let p_const = args.get(2).is_some_and(|a| matches!(a, V::Const(_)));
-                            if !v_const || !p_const {
-                                return false;
-                            }
-                            counts_inst = Some(i);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        let Some(counts_inst) = counts_inst else {
-            return false;
-        };
-        if ret_count == 0 || tid_insts.is_empty() {
-            return false;
-        }
-        // A lane that returns early would branch to the latch and could start its next pass
-        // while the others are still in this one; D3D12 does not promise they reconverge
-        // first, so a later `waveReadLaneFirst` could take a lane of the next pass. None of
-        // the folded programs seen in-game return early, so refusing the pair costs nothing.
-        if reads_first_lane && ret_count > 1 {
-            return false;
-        }
-
-        // --- All preconditions verified. Perform exact SSA/CFG transform. ---
-        // 1. Move original block 0's body/term out and allocate `old_entry`.
-        let old_body = std::mem::take(&mut self.blocks[0].body);
-        let old_term = self.blocks[0].term.take();
-        let old_entry = self.new_block();
-
-        // 2. Rewrite original phis referencing predecessor block 0 to reference `old_entry`
-        //    (must happen BEFORE creating `loop_header`'s `iter` phi that references block 0).
-        for b in (1..old_n).filter(|&b| reached[b]) {
-            for &pid in &self.blocks[b].phis {
-                if let Op::Phi(inc) = &mut self.insts[pid as usize].op {
-                    for (_, from) in inc.iter_mut() {
-                        if *from == 0 {
-                            *from = old_entry;
-                        }
-                    }
-                }
-            }
-        }
-
-        // 3. Populate block 0 (`outer_entry`): `setMeshOutputCounts`, single `lane` read,
-        //    and hoisted loop-invariant pure instructions from original block 0.
-        self.blocks[0].body.push(counts_inst);
-        let fty = self.func_ty(i32t, vec![i32t]);
-        self.ptr(fty);
-        let flat_fn = self.function("dx.op.flattenedThreadIdInGroup.i32", fty, Some(Attr::ReadNone), false);
-        let op96 = self.i32(96);
-        let lane = self.call(0, flat_fn, vec![op96]);
-
-        let mut hoisted: HashSet<u32> = HashSet::new();
-        let mut old_entry_body: Vec<u32> = Vec::with_capacity(old_body.len());
-        for inst_id in old_body {
-            if inst_id == counts_inst || tid_insts.contains(&inst_id) {
+        let mut block_ids: Vec<usize> = by_block.keys().copied().collect();
+        block_ids.sort_unstable();
+        for b in block_ids {
+            let block_sites = &by_block[&b];
+            if block_sites.len() < 2 {
                 continue;
             }
-            let pure = self.class(&effects, inst_id) == opt::Effect::Pure;
-            let mut deps_ok = pure;
-            if deps_ok {
-                for_each_operand(&self.insts[inst_id as usize].op, |v| {
-                    if let V::Inst(dep) = v
-                        && (tid_insts.contains(&dep) || !hoisted.contains(&dep))
-                    {
-                        deps_ok = false;
-                    }
-                });
-            }
-            if deps_ok {
-                self.blocks[0].body.push(inst_id);
-                hoisted.insert(inst_id);
-            } else {
-                old_entry_body.push(inst_id);
-            }
-        }
-        self.blocks[old_entry].body = old_entry_body;
-        self.blocks[old_entry].term = old_term;
-
-        // 4. Create outer single-warp loop: outer_entry(0) -> loop_header -> old_entry -> ... -> loop_latch -> exit_block.
-        let loop_header = self.new_block();
-        let loop_latch = self.new_block();
-        let exit_block = self.new_block();
-
-        self.terminate(0, Term::Br(loop_header));
-
-        let iter = self.phi(loop_header, i32t);
-        let five = self.i32(5);
-        let base = self.bin(loop_header, Bin::Shl, iter, five);
-        let flat = self.bin(loop_header, Bin::Add, lane, base);
-        self.terminate(loop_header, Term::Br(old_entry));
-
-        let one = self.i32(1);
-        let next_iter = self.bin(loop_latch, Bin::Add, iter, one);
-        let limit = self.i32(passes);
-        let cont = self.cmp(loop_latch, pred::IULT, next_iter, limit);
-        self.terminate(loop_latch, Term::CondBr(cont, loop_header, exit_block));
-
-        self.terminate(exit_block, Term::Ret);
-
-        let zero = self.i32(0);
-        self.set_phi(iter, vec![(zero, 0), (next_iter, loop_latch)]);
-
-        // 5. Remove original tid calls from body blocks, rewrite all uses to `flat`,
-        //    redirect all original `Term::Ret` to `Term::Br(loop_latch)`, and clean
-        //    any unreachable legacy blocks.
-        for b in 1..old_n {
-            if !reached[b] {
-                self.blocks[b].phis.clear();
-                self.blocks[b].body.clear();
-                self.blocks[b].term = Some(Term::Ret);
-                continue;
-            }
-            self.blocks[b].body.retain(|id| !tid_insts.contains(id));
-        }
-        for b in (1..old_n).filter(|&b| reached[b]).chain(std::iter::once(old_entry)) {
-            if matches!(self.blocks[b].term, Some(Term::Ret)) {
-                self.blocks[b].term = Some(Term::Br(loop_latch));
-            }
-            if let Some(Term::CondBr(ref mut c, _, _)) = self.blocks[b].term
-                && let V::Inst(id) = *c
-                && tid_insts.contains(&id)
-            {
-                *c = flat;
-            }
-            let ids: Vec<u32> = self.blocks[b].phis.iter().chain(&self.blocks[b].body).copied().collect();
-            for id in ids {
-                map_operands(&mut self.insts[id as usize].op, |v| {
-                    if let V::Inst(orig) = *v
-                        && tid_insts.contains(&orig)
-                    {
-                        *v = flat;
-                    }
-                });
-            }
-        }
-        true
-    }
-
-    /// Test-only: runs the module as one lane whose `flattenedThreadIdInGroup` (and
-    /// `threadIdInGroup`) is `lane`, over its integer ops and branches, and gives the index
-    /// operand of every `emitIndices` (169) and `storeVertexOutput` (171) call it reaches,
-    /// in order, as `(opcode, index)`. Other calls give 0; floats are not modelled.
-    #[cfg(test)]
-    pub(crate) fn mesh_rows_of_lane(&self, lane: i64) -> Vec<(i64, i64)> {
-        let mut vals: HashMap<u32, i64> = HashMap::new();
-        let get = |vals: &HashMap<u32, i64>, v: V| match v {
-            V::Inst(i) => vals.get(&i).copied().unwrap_or(0),
-            _ => self.int_value(v).unwrap_or(0),
-        };
-        let mut out = Vec::new();
-        let (mut b, mut prev) = (0usize, usize::MAX);
-        for _ in 0..100_000 {
-            let incoming: Vec<(u32, i64)> = self.blocks[b]
-                .phis
-                .iter()
-                .map(|&p| {
-                    let Op::Phi(inc) = &self.insts[p as usize].op else { unreachable!() };
-                    let v = inc.iter().find(|(_, from)| *from == prev).map(|&(v, _)| v);
-                    (p, v.map_or(0, |v| get(&vals, v)))
-                })
-                .collect();
-            vals.extend(incoming);
-            for &i in &self.blocks[b].body {
-                let x = match &self.insts[i as usize].op {
-                    Op::Bin(op, l, r) => {
-                        let (l, r) = (get(&vals, *l) as u32, get(&vals, *r) as u32);
-                        i64::from(match op {
-                            Bin::Add => l.wrapping_add(r),
-                            Bin::Sub => l.wrapping_sub(r),
-                            Bin::Mul => l.wrapping_mul(r),
-                            Bin::Shl => l.wrapping_shl(r),
-                            Bin::LShr => l.wrapping_shr(r),
-                            Bin::And => l & r,
-                            Bin::Or => l | r,
-                            Bin::Xor => l ^ r,
-                            _ => 0,
-                        })
-                    }
-                    Op::Cmp(p, l, r) => {
-                        let (l, r) = (get(&vals, *l) as u32, get(&vals, *r) as u32);
-                        i64::from(match *p {
-                            pred::EQ => l == r,
-                            pred::NE => l != r,
-                            pred::IUGT => l > r,
-                            pred::IUGE => l >= r,
-                            pred::IULT => l < r,
-                            pred::IULE => l <= r,
-                            pred::SGT => (l as i32) > (r as i32),
-                            pred::SGE => (l as i32) >= (r as i32),
-                            pred::SLT => (l as i32) < (r as i32),
-                            pred::SLE => (l as i32) <= (r as i32),
-                            _ => false,
-                        })
-                    }
-                    Op::Select(c, t, f) => get(&vals, if get(&vals, *c) != 0 { *t } else { *f }),
-                    Op::Cast(_, v) => get(&vals, *v),
-                    Op::Call(_, args) => match args.first().and_then(|&a| self.int_value(a)) {
-                        Some(95 | 96) => lane,
-                        Some(code @ 169) => {
-                            out.push((code, get(&vals, args[1])));
-                            0
-                        }
-                        Some(code @ 171) => {
-                            out.push((code, get(&vals, *args.last().unwrap())));
-                            0
-                        }
-                        _ => 0,
-                    },
-                    _ => 0,
+            let mut anchor = block_sites[0];
+            let mut used_pairs = anchor.pairs;
+            for &cand in &block_sites[1..] {
+                if used_pairs.saturating_add(cand.pairs) > max_pairs {
+                    anchor = cand;
+                    used_pairs = cand.pairs;
+                    continue;
+                }
+                let body = &self.blocks[b].body;
+                let Some(sync_pos) = body.iter().position(|&id| id == anchor.raw_sync) else {
+                    anchor = cand;
+                    used_pairs = cand.pairs;
+                    continue;
                 };
-                vals.insert(i, x);
-            }
-            prev = b;
-            b = match self.blocks[b].term {
-                Some(Term::Br(t)) => t,
-                Some(Term::CondBr(c, t, f)) => {
-                    if get(&vals, c) != 0 {
-                        t
+                let Some(cand_sync_pos) = body.iter().position(|&id| id == cand.raw_sync) else {
+                    anchor = cand;
+                    used_pairs = cand.pairs;
+                    continue;
+                };
+                if cand_sync_pos <= sync_pos {
+                    anchor = cand;
+                    used_pairs = cand.pairs;
+                    continue;
+                }
+                let post = &body[sync_pos + 1..cand_sync_pos];
+                let cand_stores = &cand.stores[..usize::from(cand.store_count)];
+                let mut blocked = false;
+                for &id in post {
+                    if trailing_syncs.contains(&id) || cand_stores.contains(&id) {
+                        continue;
+                    }
+                    match &self.insts[id as usize].op {
+                        Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => {
+                            blocked = true;
+                            break;
+                        }
+                        Op::Call(f, _) => {
+                            if let Some(code) = self.dx_code(id) {
+                                let ok = matches!(
+                                    code,
+                                    1..=46
+                                        | 59
+                                        | 68
+                                        | 82..=102
+                                        | 111..=122
+                                        | 131
+                                        | 132
+                                        | 139
+                                        | 216..=218
+                                );
+                                if !ok {
+                                    blocked = true;
+                                    break;
+                                }
+                            } else if !matches!(self.funcs[*f as usize].attr, Some(Attr::ReadNone | Attr::ReadOnly)) {
+                                blocked = true;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if blocked {
+                    anchor = cand;
+                    used_pairs = cand.pairs;
+                    continue;
+                }
+                let mut pos_in_post: HashMap<u32, usize> = HashMap::with_capacity(post.len());
+                for (i, &id) in post.iter().enumerate() {
+                    pos_in_post.insert(id, i);
+                }
+                let mut need = vec![false; post.len()];
+                let mut ok = true;
+                for &st in cand_stores {
+                    if let Some(&idx) = pos_in_post.get(&st) {
+                        need[idx] = true;
                     } else {
-                        f
+                        ok = false;
                     }
                 }
-                Some(Term::Ret) | None => return out,
-            };
-        }
-        panic!("lane {lane} did not return");
-    }
-
-    /// Test-only counts for mesh LocalSize=32 folding verification:
-    /// `(set_mesh_counts_in_block0, total_set_mesh_counts, flat_tid_calls, reached_blocks)`.
-    #[cfg(test)]
-    pub(crate) fn mesh_fold_summary(&self) -> (usize, usize, usize, usize) {
-        let reached = self.reached();
-        let mut counts_b0 = 0;
-        let mut counts_all = 0;
-        let mut flat_calls = 0;
-        let mut n_reached = 0;
-        for (b, blk) in self.blocks.iter().enumerate() {
-            if !reached[b] {
-                continue;
-            }
-            n_reached += 1;
-            for &i in &blk.body {
-                let code = match &self.insts[i as usize].op {
-                    Op::Call(_, args) => args.first().and_then(|&a| self.int_value(a)),
-                    _ => None,
-                };
-                match code {
-                    Some(168) => {
-                        counts_all += 1;
-                        if b == 0 {
-                            counts_b0 += 1;
+                if let Some(&idx) = pos_in_post.get(&cand.bank_add) {
+                    need[idx] = true;
+                } else {
+                    ok = false;
+                }
+                if ok {
+                    for i in (0..post.len()).rev() {
+                        if !need[i] {
+                            continue;
+                        }
+                        let id = post[i];
+                        let is_cand_store = cand_stores.contains(&id);
+                        let is_cand_bank = id == cand.bank_add;
+                        let hoistable = is_cand_store
+                            || is_cand_bank
+                            || match &self.insts[id as usize].op {
+                                Op::Bin(..)
+                                | Op::Cast(..)
+                                | Op::Cmp(..)
+                                | Op::Select(..)
+                                | Op::Extract(..)
+                                | Op::Gep(..) => true,
+                                Op::Load(..) | Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) | Op::Phi(..) => {
+                                    false
+                                }
+                                Op::Call(f, _) => {
+                                    // A `ReadOnly` call (a buffer or texture load) may observe
+                                    // writes the anchor's barrier orders, so it never moves
+                                    // ahead of that barrier. Adapted from VODKA v0.8.0,
+                                    // GPL-3.0-or-later.
+                                    matches!(self.funcs[*f as usize].attr, Some(Attr::ReadNone))
+                                        || self.dx_code(id).is_some_and(|code| {
+                                            matches!(code, 1..=46 | 59 | 82..=102 | 111..=122 | 131 | 132 | 216..=218)
+                                        })
+                                }
+                            };
+                        if !hoistable {
+                            ok = false;
+                            break;
+                        }
+                        if is_cand_bank {
+                            continue;
+                        }
+                        let mark_v = |v: V, need: &mut [bool]| {
+                            if let V::Inst(op_id) = v
+                                && let Some(&p) = pos_in_post.get(&op_id)
+                            {
+                                need[p] = true;
+                            }
+                        };
+                        match &self.insts[id as usize].op {
+                            Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::Store(a, b) => {
+                                mark_v(*a, &mut need);
+                                mark_v(*b, &mut need);
+                            }
+                            Op::Cast(_, a) | Op::Extract(a, _) => mark_v(*a, &mut need),
+                            Op::Select(a, b, c) => {
+                                mark_v(*a, &mut need);
+                                mark_v(*b, &mut need);
+                                mark_v(*c, &mut need);
+                            }
+                            Op::Gep(_, ptr, idxs) => {
+                                mark_v(*ptr, &mut need);
+                                for &idx in idxs {
+                                    mark_v(idx, &mut need);
+                                }
+                            }
+                            Op::Call(_, args) => {
+                                for &arg in args {
+                                    mark_v(arg, &mut need);
+                                }
+                            }
+                            _ => {}
                         }
                     }
-                    Some(96) => flat_calls += 1,
-                    _ => {}
                 }
+                if !ok {
+                    anchor = cand;
+                    used_pairs = cand.pairs;
+                    continue;
+                }
+                let offset_const = self.i32(u32::from(used_pairs) * 2);
+                self.insts[cand.bank_add as usize].op =
+                    Op::Bin(Bin::Add, V::Inst(anchor.bank_add), offset_const);
+                bank_adds.remove(&cand.bank_add);
+                trailing_syncs.insert(cand.trailing_sync);
+
+                let old_body = std::mem::take(&mut self.blocks[b].body);
+                let mut new_body = Vec::with_capacity(old_body.len());
+                new_body.extend_from_slice(&old_body[..sync_pos]);
+                for (i, &id) in old_body[sync_pos + 1..cand_sync_pos].iter().enumerate() {
+                    if need[i] {
+                        new_body.push(id);
+                    }
+                }
+                new_body.push(old_body[sync_pos]);
+                for (i, &id) in old_body[sync_pos + 1..cand_sync_pos].iter().enumerate() {
+                    if !need[i] {
+                        new_body.push(id);
+                    }
+                }
+                new_body.extend_from_slice(&old_body[cand_sync_pos + 1..]);
+                self.blocks[b].body = new_body;
+                used_pairs += cand.pairs;
             }
         }
-        (counts_b0, counts_all, flat_calls, n_reached)
+    }
+
+    /// Rewrites Wave64-on-Wave32 LDS exchange sites to alternate between two
+    /// disjoint banks (`0` and `stride`) and drops every trailing WAR barrier.
+    pub(crate) fn ping_pong_exchanges(
+        &mut self,
+        stride: u32,
+        bank_adds: &HashSet<u32>,
+        trailing_syncs: &HashSet<u32>,
+    ) {
+        if stride == 0 || bank_adds.is_empty() {
+            return;
+        }
+        let (rpo, preds, _) = self.analyze();
+        if rpo.is_empty() || !preds[0].is_empty() {
+            return;
+        }
+        let n = self.blocks.len();
+        let i32t = self.int(32);
+        let zero = self.i32(0);
+        let k_stride = self.i32(stride);
+
+        let mut in_val: Vec<Option<V>> = vec![None; n];
+        let mut out_val: Vec<Option<V>> = vec![None; n];
+        let mut phi_blocks: Vec<usize> = Vec::new();
+        for &b in &rpo {
+            if b == 0 {
+                in_val[b] = Some(zero);
+            } else if preds[b].len() > 1 || (preds[b].len() == 1 && preds[b][0] == b) {
+                let p = self.phi(b, i32t);
+                in_val[b] = Some(p);
+                phi_blocks.push(b);
+            }
+        }
+
+        for &b in &rpo {
+            let mut cur_p = match in_val[b] {
+                Some(v) => v,
+                None => out_val[preds[b][0]].expect("single predecessor precedes block in RPO"),
+            };
+            let body = std::mem::take(&mut self.blocks[b].body);
+            let mut new_body = Vec::with_capacity(body.len());
+            for id in body {
+                if trailing_syncs.contains(&id) {
+                    continue;
+                }
+                if bank_adds.contains(&id) {
+                    if let Op::Bin(Bin::Add, pair, _) = self.insts[id as usize].op {
+                        self.insts[id as usize].op = Op::Bin(Bin::Add, pair, cur_p);
+                    }
+                    new_body.push(id);
+                    let next_id = self.insts.len() as u32;
+                    self.insts.push(Inst {
+                        ty: i32t,
+                        op: Op::Bin(Bin::Xor, cur_p, k_stride),
+                    });
+                    new_body.push(next_id);
+                    cur_p = V::Inst(next_id);
+                } else {
+                    new_body.push(id);
+                }
+            }
+            self.blocks[b].body = new_body;
+            out_val[b] = Some(cur_p);
+        }
+
+        for b in phi_blocks {
+            let phi = in_val[b].expect("phi");
+            let incoming: Vec<(V, usize)> = preds[b]
+                .iter()
+                .map(|&p| (out_val[p].expect("reachable predecessor"), p))
+                .collect();
+            self.set_phi(phi, incoming);
+        }
     }
 
     pub fn write(&self) -> Vec<u8> {
@@ -1355,6 +2260,7 @@ impl Module {
                 TypeDef::Int(b) => w.record(7, &[u64::from(*b)]),
                 TypeDef::Ptr(p, space) => w.record(8, &[u64::from(p.0), u64::from(*space)]),
                 TypeDef::Array(n, e) => w.record(11, &[u64::from(*n), u64::from(e.0)]),
+                TypeDef::Vector(n, e) => w.record(12, &[u64::from(*n), u64::from(e.0)]),
                 TypeDef::Struct(name, fields) => {
                     r.clear();
                     r.push(0);
@@ -1389,7 +2295,7 @@ impl Module {
             // + 1, linkage (external 0, internal 3), log2 alignment + 1,
             // section]
             let (constant, init, linkage) = match g.init {
-                Some(i) => (1, first_const + u64::from(i) + 1, 3),
+                Some(i) => (u64::from(!g.private), first_const + u64::from(i) + 1, 3),
                 None => (0, 0, 0),
             };
             w.record(
@@ -1594,6 +2500,12 @@ impl Module {
         }
         w.exit();
 
+        let strict_fp = if self.fast_fp {
+            self.strict_fp_insts()
+        } else {
+            Vec::new()
+        };
+
         w.enter(FUNCTION_BLOCK, 4);
         w.record(1, &[layout.len() as u64]);
         let mut inst_id = base;
@@ -1606,7 +2518,25 @@ impl Module {
                     u64::from(inst_id - a)
                 };
                 match &inst.op {
-                    Op::Bin(op, a, b) => w.record(2, &[rel(*a), rel(*b), *op as u64]),
+                    Op::Bin(op, a, b) => {
+                        // Emit LLVM 3.7 `fast` (`0x1f`) on non-position/non-depth f32
+                        // arithmetic so NVIDIA's DXIL->SASS backend can emit 1-inst
+                        // `MUFU.RCP` for `1.0 / x` and fuse `FFMA`, while keeping the
+                        // entire `SV_Position` / `SV_Depth*` / clip / cull backward cone,
+                        // `isSpecialFloat` / `ord` / `uno` inputs, and `fsub -0.0, x`
+                        // sign-bit negations strictly IEEE-exact.
+                        let is_fneg = *op == Bin::Sub && self.f32_value(*a) == Some(0.0);
+                        if self.fast_fp
+                            && !strict_fp[i as usize]
+                            && !is_fneg
+                            && matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
+                            && matches!(op, Bin::Add | Bin::Sub | Bin::Mul | Bin::SDiv)
+                        {
+                            w.record(2, &[rel(*a), rel(*b), op.code(), 0x1f]);
+                        } else {
+                            w.record(2, &[rel(*a), rel(*b), op.code()]);
+                        }
+                    }
                     Op::Cast(op, v) => w.record(3, &[rel(*v), u64::from(inst.ty.0), *op as u64]),
                     Op::Cmp(p, a, b) => w.record(28, &[rel(*a), rel(*b), u64::from(*p)]),
                     Op::Select(c, t, f) => w.record(29, &[rel(*t), rel(*f), rel(*c)]),
@@ -1726,6 +2656,28 @@ impl std::ops::Deref for Succs {
     type Target = [usize];
     fn deref(&self) -> &[usize] {
         &self.to[..self.len]
+    }
+}
+
+/// `WOOL_JOIN_EDGES` (base v0.7.7, `RDNA#164`): [`Module::skip_empty_edges`] before the
+/// latches are repaired. On by default only on native AMD hosts (not under Wine/Proton,
+/// [`super::lower::set_host_wine`]); off on NVIDIA. `WOOL_JOIN_EDGES=1|0` overrides either
+/// way. The host part is read on every call (not latched), so a translation made before
+/// `set_host_amd`/`set_host_wine` cannot pin the default; wool-gpu's shader cache key hashes
+/// it (`shader_cache::hash_amd_settings`). Adapted from VODKA v0.8.0 / LMB
+/// v0.7.0, GPL-3.0-or-later.
+pub fn join_edges_enabled() -> bool {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| join_edges_asked(std::env::var("WOOL_JOIN_EDGES").ok().as_deref()));
+    asked.unwrap_or_else(|| super::lower::host_is_amd() && !super::lower::host_on_wine())
+}
+
+/// An explicit `WOOL_JOIN_EDGES` setting (`None`: unset or not a recognised value).
+fn join_edges_asked(value: Option<&str>) -> Option<bool> {
+    match value?.trim().to_ascii_lowercase().as_str() {
+        "1" | "on" | "true" | "yes" => Some(true),
+        "0" | "off" | "false" | "no" => Some(false),
+        _ => None,
     }
 }
 
@@ -1866,6 +2818,122 @@ mod tests {
     use super::*;
 
     #[test]
+    fn join_edges_setting_overrides_either_way_and_ignores_noise() {
+        assert_eq!(join_edges_asked(None), None);
+        assert_eq!(join_edges_asked(Some(" ON ")), Some(true));
+        assert_eq!(join_edges_asked(Some("1")), Some(true));
+        assert_eq!(join_edges_asked(Some("0")), Some(false));
+        assert_eq!(join_edges_asked(Some("off")), Some(false));
+        assert_eq!(join_edges_asked(Some("auto")), None);
+    }
+
+    /// VODKA v0.8.0 (GPL-3.0-or-later): a `ReadOnly` buffer load between two exchanges'
+    /// barriers feeds the second exchange's store; coalescing must not hoist it above the
+    /// anchor's barrier, so the block stays as it was.
+    #[test]
+    fn coalesce_exchanges_keeps_readonly_buffer_load_after_barrier() {
+        use crate::emit::shader::Shader;
+
+        let mut s = Shader::new(false);
+        let b = s.entry;
+        let zero = s.m.i32(0);
+        let mode = s.m.i32(9);
+        let lds = s.lds();
+        let exchange = |s: &mut Shader, value| {
+            let base = s.m.bin(b, Bin::Add, zero, zero);
+            let ptr = s.m.element(b, lds, base);
+            let store = s.m.store_id(b, ptr, value);
+            let void = s.t.void;
+            let sync = s.op(b, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+            s.m.load(b, ptr);
+            let trail = s.op(b, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+            let (V::Inst(bank_add), V::Inst(raw_sync), V::Inst(trailing_sync)) = (base, sync, trail) else {
+                unreachable!()
+            };
+            ExchangeSite { block: b, bank_add, stores: [store, 0], store_count: 1, raw_sync, trailing_sync, pairs: 1 }
+        };
+        let anchor = exchange(&mut s, zero);
+        let handle = s.m.undef(s.t.handle);
+        let offset = s.m.undef(s.t.i32);
+        let ret = s.m.named_struct("dx.types.ResRet.i32", vec![s.t.i32; 5]);
+        let load = s.op(b, "bufferLoad.i32", Attr::ReadOnly, ret, 68, &[handle, zero, offset]);
+        let value = s.m.extract(b, load, 0);
+        let candidate = exchange(&mut s, value);
+        let sites = [anchor, candidate];
+        let mut banks = HashSet::from(sites.map(|site| site.bank_add));
+        let mut trailing = HashSet::from(sites.map(|site| site.trailing_sync));
+        let before = s.m.blocks[b].body.clone();
+
+        s.m.coalesce_exchanges(2, &sites, &mut banks, &mut trailing);
+
+        assert_eq!(s.m.blocks[b].body, before);
+        assert!(banks.contains(&candidate.bank_add));
+    }
+
+    fn is_strict(strict: &[bool], value: V) -> bool {
+        let V::Inst(i) = value else { unreachable!() };
+        strict[i as usize]
+    }
+
+    #[test]
+    fn strict_fp_traces_denominator_through_division() {
+        let mut m = Module::default();
+        let b = m.new_block();
+        let float = m.float();
+        let ptr = m.global("in", float, 3);
+        let [a, x, y] = std::array::from_fn(|_| m.load(b, ptr));
+        let one = m.f32(1.0f32.to_bits());
+        let product = m.bin(b, Bin::Mul, a, x);
+        let denominator = m.bin(b, Bin::Add, product, y);
+        let reciprocal = m.bin(b, Bin::SDiv, one, denominator);
+        m.cmp(b, pred::UNO, reciprocal, one);
+
+        let strict = m.strict_fp_insts();
+        assert!(is_strict(&strict, reciprocal));
+        assert!(is_strict(&strict, denominator));
+        assert!(is_strict(&strict, product));
+    }
+
+    #[test]
+    fn strict_fp_traces_both_inputs_of_guarded_output_consumers() {
+        for op in [Bin::Add, Bin::Sub, Bin::Mul] {
+            let mut s = crate::emit::shader::Shader::new(false);
+            let b = s.entry;
+            let ptr = s.m.global("in", s.t.f32, 3);
+            let [x, y] = std::array::from_fn(|_| s.m.load(b, ptr));
+            let one = s.m.f32(1.0f32.to_bits());
+            let denominator = s.m.bin(b, Bin::Add, x, one);
+            let reciprocal = s.m.bin(b, Bin::SDiv, one, denominator);
+            let scale = s.m.bin(b, Bin::Mul, x, y);
+            let output = s.m.bin(b, op, reciprocal, scale);
+            let zero = s.m.i32(0);
+            let col = s.m.i8(0);
+            s.op(
+                b,
+                "storeOutput.f32",
+                Attr::NoUnwind,
+                s.t.void,
+                5,
+                &[zero, zero, col, output],
+            );
+            s.m.set_strict_outputs(vec![0]);
+
+            let strict = s.m.strict_fp_insts();
+            assert!(is_strict(&strict, output));
+            assert!(is_strict(&strict, denominator));
+            assert!(is_strict(&strict, scale));
+
+            // Ordinary shading keeps the local guards without making their inputs strict.
+            s.m.set_strict_outputs(vec![]);
+            let local = s.m.strict_fp_insts();
+            assert!(is_strict(&local, reciprocal));
+            assert!(is_strict(&local, output));
+            assert!(!is_strict(&local, denominator));
+            assert!(!is_strict(&local, scale));
+        }
+    }
+
+    #[test]
     fn writer_record_bytes_and_finish_match_reference() {
         let payloads: &[(&[u64], &[u8])] = &[
             (&[], b""),
@@ -1904,7 +2972,16 @@ mod tests {
         let i1t = m.int(1);
         let i8t = m.int(8);
         let void = m.void();
-        assert_eq!(m.types, vec![TypeDef::Float, TypeDef::Int(32), TypeDef::Int(1), TypeDef::Int(8), TypeDef::Void]);
+        assert_eq!(
+            m.types,
+            vec![
+                TypeDef::Float,
+                TypeDef::Int(32),
+                TypeDef::Int(1),
+                TypeDef::Int(8),
+                TypeDef::Void,
+            ]
+        );
         assert_eq!(m.float(), f);
         assert_eq!(m.int(32), i32t);
         assert_eq!(m.int(1), i1t);
@@ -1938,5 +3015,281 @@ mod tests {
         m.single_latches();
         let bytes = m.write();
         assert!(bytes.starts_with(b"BC\xC0\xDE"));
+    }
+
+    // Base v0.7.7 (`WOOL_JOIN_EDGES`, RDNA fork #164).
+    #[test]
+    fn empty_edge_blocks_are_left_out() {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let void = m.void();
+        let fty = m.func_ty(i32t, vec![i32t, i32t]);
+        let f = m.function("dx.op.synthetic", fty, Some(Attr::ReadNone), false);
+        let main_ty = m.func_ty(void, vec![]);
+        m.function("main", main_ty, None, true);
+        let (b0, e1, b2, e2, j, e3, k) = (
+            m.new_block(),
+            m.new_block(),
+            m.new_block(),
+            m.new_block(),
+            m.new_block(),
+            m.new_block(),
+            m.new_block(),
+        );
+        let (zero, one) = (m.i32(0), m.i32(1));
+        let c = m.cmp(b0, pred::EQ, zero, one);
+        m.terminate(b0, Term::CondBr(c, e1, b2));
+        m.terminate(e1, Term::Br(j));
+        let x = m.call(b2, f, vec![zero, one]);
+        m.terminate(b2, Term::Br(e2));
+        m.terminate(e2, Term::Br(j));
+        let p = m.phi(j, i32t);
+        m.set_phi(p, vec![(zero, e1), (x, e2)]);
+        // j also reaches k directly: its edge block on the other side stays
+        m.terminate(j, Term::CondBr(c, e3, k));
+        m.terminate(e3, Term::Br(k));
+        let q = m.phi(k, i32t);
+        m.set_phi(q, vec![(p, e3), (one, j)]);
+        let _ = m.call(k, f, vec![q, p]);
+        m.terminate(k, Term::Ret);
+        m.skip_empty_edges();
+        assert!(matches!(m.blocks[b0].term, Some(Term::CondBr(_, t, f)) if t == j && f == b2));
+        assert!(matches!(m.blocks[b2].term, Some(Term::Br(t)) if t == j));
+        let V::Inst(pi) = p else { unreachable!() };
+        let Op::Phi(inc) = &m.insts[pi as usize].op else { panic!() };
+        assert_eq!(inc.iter().map(|&(_, b)| b).collect::<Vec<_>>(), [b0, b2]);
+        assert!(matches!(m.blocks[j].term, Some(Term::CondBr(_, t, f)) if t == e3 && f == k));
+        assert!(matches!(m.blocks[e3].term, Some(Term::Br(t)) if t == k));
+        m.single_latches();
+        let _ = m.write();
+    }
+
+    #[test]
+    fn empty_chains_keep_entry_phis_and_cycles() {
+        for (first, second) in [(1, 2), (2, 1)] {
+            let mut m = Module::default();
+            for _ in 0..5 {
+                m.new_block();
+            }
+            m.terminate(0, Term::Br(first));
+            m.terminate(first, Term::Br(second));
+            m.terminate(second, Term::Br(3));
+            let ty = m.int(32);
+            let z = m.i32(0);
+            let phi = m.phi(3, ty);
+            m.set_phi(phi, vec![(z, second)]);
+            m.terminate(3, Term::Br(4));
+            m.terminate(4, Term::Br(4));
+            m.skip_empty_edges();
+            assert_eq!(m.reachable_graph().0, [0, 3, 4]);
+            assert!(matches!(m.blocks[1].term, Some(Term::Ret)));
+            assert!(matches!(m.blocks[2].term, Some(Term::Ret)));
+            let V::Inst(id) = phi else { unreachable!() };
+            assert!(matches!(&m.insts[id as usize].op, Op::Phi(v) if v == &[(z, 0)]));
+        }
+        let mut m = Module::default();
+        for _ in 0..3 {
+            m.new_block();
+        }
+        let c = m.bool(true);
+        m.terminate(0, Term::CondBr(c, 1, 1));
+        m.terminate(1, Term::Br(2));
+        m.terminate(2, Term::Br(1));
+        m.skip_empty_edges();
+        assert_eq!(m.reachable_graph().0, [0, 1, 2]);
+    }
+
+    #[test]
+    fn the_reachable_graph_is_the_analysis_graph() {
+        let mut m = Module::default();
+        for _ in 0..4 {
+            m.new_block();
+        }
+        let c = m.bool(true);
+        m.terminate(0, Term::CondBr(c, 1, 2));
+        m.terminate(1, Term::Br(3));
+        m.terminate(2, Term::Br(3));
+        m.terminate(3, Term::Ret);
+        let (rpo, preds) = m.reachable_graph();
+        let (rpo2, preds2, _) = m.analyze();
+        assert_eq!(rpo, rpo2);
+        assert_eq!(preds, preds2);
+    }
+
+    /// `may_be_non_finite` is a proof: unknown reads and overflowing arithmetic are
+    /// conservatively non-finite (engine v0.3.0's blue-night / golden-interior NaN blowout:
+    /// a stripped legacy-multiply guard met `0 × Inf` from an HDR target read).
+    mod non_finite {
+        use crate::emit::bitcode::{Attr, Bin, Cast, V};
+        use crate::emit::shader::Shader;
+
+        const DEPTH: u32 = 4;
+
+        fn texel(s: &mut Shader) -> V {
+            let e = s.entry;
+            let handle = s.m.undef(s.t.handle);
+            let k0 = s.m.i32(0);
+            let undef = s.m.undef(s.t.i32);
+            let mask = s.m.i8(1);
+            let four = s.m.i32(4);
+            let read = s.op(e, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[handle, k0, undef, mask, four]);
+            s.m.extract(e, read, 0)
+        }
+
+        fn cbuffer(s: &mut Shader) -> V {
+            let e = s.entry;
+            let handle = s.m.undef(s.t.handle);
+            let k0 = s.m.i32(0);
+            let read = s.op(e, "cbufferLoadLegacy.f32", Attr::ReadOnly, s.t.cbuf_ret, 59, &[handle, k0]);
+            s.m.extract(e, read, 1)
+        }
+
+        fn unary(s: &mut Shader, code: u32, a: V) -> V {
+            let e = s.entry;
+            let f32t = s.t.f32;
+            s.op(e, "unary.f32", Attr::ReadNone, f32t, code, &[a])
+        }
+
+        fn binary(s: &mut Shader, code: u32, a: V, b: V) -> V {
+            let e = s.entry;
+            let f32t = s.t.f32;
+            s.op(e, "binary.f32", Attr::ReadNone, f32t, code, &[a, b])
+        }
+
+        #[test]
+        fn reads_are_not_proved_finite() {
+            let mut s = Shader::new(false);
+            let t = texel(&mut s);
+            let c = cbuffer(&mut s);
+            assert!(s.m.may_be_non_finite(t, DEPTH), "Op::Extract of a buffer read");
+            assert!(s.m.may_be_non_finite(c, DEPTH), "Op::Extract of a constant-buffer read");
+            // Group-shared memory.
+            let f32t = s.t.f32;
+            let lds = s.m.global("lds", f32t, 3);
+            let e = s.entry;
+            let l = s.m.load(e, lds);
+            assert!(s.m.may_be_non_finite(l, DEPTH), "Op::Load");
+            // A half's Inf and NaN survive the widening.
+            let half = s.m.i32(0x7c00);
+            let f = s.op(e, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[half]);
+            assert!(s.m.may_be_non_finite(f, DEPTH), "legacyF16ToF32");
+        }
+
+        #[test]
+        fn overflowing_arithmetic_is_not_proved_finite() {
+            let mut s = Shader::new(false);
+            let e = s.entry;
+            let t = texel(&mut s);
+            let c = cbuffer(&mut s);
+            let big = s.m.f32(3.0e38f32.to_bits());
+            for op in [Bin::Mul, Bin::Add, Bin::Sub] {
+                let x = s.m.bin(e, op, t, c);
+                assert!(s.m.may_be_non_finite(x, DEPTH), "{op:?} of reads");
+                // Finite but unbounded factors still overflow: 3e38 * 3e38.
+                let y = s.m.bin(e, op, big, big);
+                if op != Bin::Sub {
+                    assert!(s.m.may_be_non_finite(y, DEPTH), "{op:?} 3e38, 3e38");
+                }
+            }
+            let sq = s.m.bin(e, Bin::Mul, c, c);
+            assert!(s.m.may_be_non_finite(sq, DEPTH), "x * x of an unbounded x");
+            let f32t = s.t.f32;
+            let mad = s.op(e, "tertiary.f32", Attr::ReadNone, f32t, 46, &[t, c, t]);
+            assert!(s.m.may_be_non_finite(mad, DEPTH), "FMad");
+            let m = binary(&mut s, 35, t, c);
+            assert!(s.m.may_be_non_finite(m, DEPTH), "FMax of reads");
+            let r = unary(&mut s, 24, t);
+            assert!(s.m.may_be_non_finite(r, DEPTH), "Sqrt of a read");
+        }
+
+        #[test]
+        fn provably_finite_forms() {
+            let mut s = Shader::new(false);
+            let e = s.entry;
+            let t = texel(&mut s);
+            let one = s.m.f32(1.0f32.to_bits());
+            let two = s.m.f32(2.0f32.to_bits());
+            let zero = s.m.f32(0);
+            let inf = s.m.f32(f32::INFINITY.to_bits());
+            let nan = s.m.f32(f32::NAN.to_bits());
+            assert!(!s.m.may_be_non_finite(one, DEPTH));
+            assert!(s.m.may_be_non_finite(inf, DEPTH));
+            assert!(s.m.may_be_non_finite(nan, DEPTH));
+            // saturate(read) and arithmetic of it.
+            let sat = unary(&mut s, 7, t);
+            assert!(!s.m.may_be_non_finite(sat, DEPTH));
+            let scaled = s.m.bin(e, Bin::Mul, sat, two);
+            assert!(!s.m.may_be_non_finite(scaled, DEPTH));
+            // clamp(read, 0, 1) both ways round.
+            let lo = binary(&mut s, 35, t, zero);
+            let clamp = binary(&mut s, 36, lo, one);
+            assert!(!s.m.may_be_non_finite(clamp, DEPTH));
+            let hi = binary(&mut s, 36, t, one);
+            let clamp2 = binary(&mut s, 35, hi, zero);
+            assert!(!s.m.may_be_non_finite(clamp2, DEPTH));
+            assert_eq!(s.m.float_bounds(clamp, DEPTH), Some((0.0, 1.0)));
+            assert_eq!(s.m.float_bounds(clamp2, DEPTH), Some((0.0, 1.0)));
+            // A clamp of a read times anything finite stays finite.
+            let k = s.m.f32(3.0f32.to_bits());
+            let scaled_clamp = s.m.bin(e, Bin::Mul, clamp, k);
+            assert!(!s.m.may_be_non_finite(scaled_clamp, DEPTH));
+            // A one-sided clamp is not enough: max(+Inf, 0) is +Inf.
+            assert!(s.m.may_be_non_finite(lo, DEPTH));
+            // An integer conversion.
+            let i = s.m.i32(7);
+            let fi = s.m.cast(e, Cast::SiToFp, i, s.t.f32);
+            assert!(!s.m.may_be_non_finite(fi, DEPTH));
+            // The bits of an integer read are any float.
+            let ti = s.m.cast(e, Cast::FpToSi, t, s.t.i32);
+            let back = s.m.cast(e, Cast::Bitcast, ti, s.t.f32);
+            assert!(s.m.may_be_non_finite(back, DEPTH));
+            // A select of finite values; of a read.
+            let c = s.m.cmp(e, crate::emit::bitcode::pred::OLT, t, zero);
+            let sel = s.m.select(e, c, one, sat);
+            assert!(!s.m.may_be_non_finite(sel, DEPTH));
+            let sel2 = s.m.select(e, c, one, t);
+            assert!(s.m.may_be_non_finite(sel2, DEPTH));
+            // sqrt of a finite non-negative value; sin of a finite value.
+            let r = unary(&mut s, 24, sat);
+            assert!(!s.m.may_be_non_finite(r, DEPTH));
+            let sn = unary(&mut s, 13, sat);
+            assert!(!s.m.may_be_non_finite(sn, DEPTH));
+            // Out of depth: conservatively non-finite.
+            assert!(s.m.may_be_non_finite(scaled, 0));
+        }
+
+        #[test]
+        fn the_rest_of_the_largest_value_is_known_by_its_form() {
+            let mut s = Shader::new(false);
+            let e = s.entry;
+            let (x, y) = (texel(&mut s), cbuffer(&mut s));
+            // (the lowering reads a constant operand as a dword and casts it)
+            let k = |s: &mut Shader, v: f32| {
+                let (bits, f32t) = (s.m.i32(v.to_bits()), s.t.f32);
+                s.m.cast(e, Cast::Bitcast, bits, f32t)
+            };
+            let (one, two) = (k(&mut s, 1.0), k(&mut s, 2.0));
+            let guard = s.m.cmp(e, crate::emit::bitcode::pred::OLT, x, two);
+            let max = binary(&mut s, 35, x, y);
+            let guarded = s.m.select(e, guard, max, y);
+            for m in [max, guarded] {
+                let rest = s.m.bin(e, Bin::Sub, one, m);
+                assert_eq!(s.m.rest_of_max(rest), None, "it may be below 0");
+                let rest = unary(&mut s, 7, rest);
+                assert_eq!(s.m.rest_of_max(rest), Some((rest, None)));
+                let new = s.m.select(e, guard, rest, y);
+                assert_eq!(s.m.rest_of_max(new), Some((rest, Some((guard, y)))));
+                let old = s.m.select(e, guard, y, rest);
+                assert_eq!(s.m.rest_of_max(old), None);
+            }
+            // Another difference, another minuend, the other way round, a minimum.
+            let min = binary(&mut s, 36, x, y);
+            for (a, b) in [(one, x), (two, max), (max, one), (one, min)] {
+                let rest = s.m.bin(e, Bin::Sub, a, b);
+                let rest = unary(&mut s, 7, rest);
+                assert_eq!(s.m.rest_of_max(rest), None);
+            }
+            assert_eq!((s.m.rest_of_max(one), s.m.rest_of_max(max)), (None, None));
+        }
     }
 }

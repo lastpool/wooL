@@ -50,7 +50,7 @@
 //   infinite or NaN (y and x are integers below 2^32; 1 / h and 1 / w, h and w from 1 to 65536, are finite
 //   and above 0), and a zero product is +0 either way.
 // Bounds kept: a slot from a list, min 999999; the volume dwords' offsets, 44 k + 4 i for k up to n (a dword
-// of the buffer, unbounded in the listing), the wrap test and min 2147483584; the tile list's element,
+// of the buffer, unbounded in the listing), the equivalent pre-add clamp; the tile list's element,
 // 2 c + g (0x44, 0x48; c a constant the listing does not bound), min 134217727; the constant views'
 // offsets, min 2147483584 alone, as the translation has it.
 //
@@ -71,17 +71,18 @@
 // - the targets are written as the translation types them, RWTexture2D<float4>, the word as the bits of x:
 //   that the bits reach the R16_UINT texel unchanged rests on the format of the host's view.
 
-#include "view_heap_layout.hlsli"
-
 cbuffer UserData : register(b0, space0) { uint4 ud[2]; };
 
 ByteAddressBuffer table_lists : register(t252, space1);
 ByteAddressBuffer view_shifts : register(t253, space1);
 
+static const uint NULL_SLOT = 999999u;
+static const uint HEAP_VIEW_SLOT = 606783u;
 static const uint MAX_BYTE = 2147483584u;
 static const uint MAX_ELEMENT = 134217727u;
 
-groupshared uint words[32];
+// Each column has 16 rows. Pack term bits below mask bits for one atomic per pixel.
+groupshared uint words[16];
 
 // The heap slot in the list entry for byte b of the table (ud[1].y, user-data dword 5).
 uint table_entry(uint b) { return table_lists.Load(((ud[1].y + b) >> 5u) << 2u); }
@@ -94,8 +95,8 @@ uint cbv_base(uint e) { return (e >> 31u) != 0u ? e << 4u : 0u; }
 // The dword at byte `off` of the title's view, through its raw view beginning `shift` bytes before it.
 uint shifted_load(ByteAddressBuffer v, uint shift, uint off)
 {
-    uint at = off + shift;
-    return v.Load(min(at < shift ? off : at, MAX_BYTE));
+    // shift <= 12. On overflow the original fallback off also exceeds MAX_BYTE.
+    return v.Load(min(off, MAX_BYTE - shift) + shift);
 }
 
 [numthreads(16, 16, 1)]
@@ -115,7 +116,6 @@ void main(uint3 group : SV_GroupID, uint3 tid : SV_GroupThreadID)
     if (first_row)                              // 0x78-0x8c
     {
         words[tid.x] = 0u;
-        words[tid.x + 16u] = 0u;
     }
     GroupMemoryBarrierWithGroupSync();          // 0x90, 0x94
 
@@ -141,8 +141,8 @@ void main(uint3 group : SV_GroupID, uint3 tid : SV_GroupThreadID)
         h = ((h - 1u) & 0xffffu) + 1u;          // 0xe0, 0xf4, 0xfc
         float fy = float(y);                    // 0x110
         float fx = float(x);                    // 0x118
-        precise float rh = 1.0f / float(h);     // 0x120
-        precise float rw = 1.0f / float(w);     // 0x128
+        float rh = 1.0f / float(h);     // 0x120
+        float rw = 1.0f / float(w);     // 0x128
         uint cm = table_entry(0xc0u);           // 0xd4
         ByteAddressBuffer mv = cbv_view(cm);
         uint mb = cbv_base(cm);
@@ -150,8 +150,8 @@ void main(uint3 group : SV_GroupID, uint3 tid : SV_GroupThreadID)
         float4 r1 = asfloat(mv.Load4(min(mb + 16u, MAX_BYTE)));
         float4 r2 = asfloat(mv.Load4(min(mb + 32u, MAX_BYTE)));
         float4 r3 = asfloat(mv.Load4(min(mb + 48u, MAX_BYTE)));
-        precise float sy = fy * rh;             // 0x138
-        precise float sx = fx * rw;             // 0x13c
+        float sy = fy * rh;             // 0x138
+        float sx = fx * rw;             // 0x13c
         float v = mad(sy, -2.0f, 1.0f);         // 0x140
         float u = mad(sx, 2.0f, -1.0f);         // 0x148
         float px = mad(r3.w, mad(r0.x, u, mad(r0.y, v, r0.z)), r3.x);                   // 0x154-0x188
@@ -191,16 +191,15 @@ void main(uint3 group : SV_GroupID, uint3 tid : SV_GroupThreadID)
     // 0x264-0x290
     uint high = facing >> 16u;
     uint low = (facing << 16u) >> 16u;
-    uint bit = ((t + low) != high) ? 1u : 0u;
-    uint s = tid.y & 31u;
-    InterlockedOr(words[tid.x + 16u], bit << s);    // 0x288
-    InterlockedOr(words[tid.x], t << s);            // 0x290
+    uint mask = ((t + low) != high) ? 0x10000u : 0u;
+    InterlockedOr(words[tid.x], (mask | t) << tid.y);
     GroupMemoryBarrierWithGroupSync();              // 0x298, 0x29c
 
     if (first_row)                                  // 0x2a0
     {
-        uint mask_word = words[tid.x + 16u];        // 0x2b0
-        uint term_word = words[tid.x];              // 0x2b8
+        uint packed = words[tid.x];
+        uint term_word = packed & 0xffffu;
+        uint mask_word = packed >> 16u;
         RWTexture2D<float4> mask_target = ResourceDescriptorHeap[min(table_entry(0x80u), NULL_SLOT)];   // 0x2c0
         RWTexture2D<float4> term_target = ResourceDescriptorHeap[min(table_entry(0x60u), NULL_SLOT)];   // 0x2c8
         mask_target[uint2(x, row)] = asfloat(mask_word).xxxx;       // 0x2f0

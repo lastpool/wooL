@@ -11,9 +11,11 @@
 //! such a texture that neither has reached ([`used`]).
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::*;
 
 use crate::host::{HostList, host};
 use crate::object::This;
@@ -23,6 +25,118 @@ macro_rules! once {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| tracing::warn!($($arg)*));
     }};
+}
+
+/// `WOOL_ALIAS_DIRECT` (default on; set `0` to disable): copy compatible
+/// aliased textures directly GPU-to-GPU via `CopyResource` instead of staging
+/// through an intermediate buffer (half the VRAM bandwidth, zero staging
+/// allocation, zero staging barriers).
+fn alias_direct_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("WOOL_ALIAS_DIRECT")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"));
+        tracing::info!(on, "alias copies: direct texture-to-texture CopyResource (WOOL_ALIAS_DIRECT)");
+        on
+    })
+}
+
+/// Counts of direct vs staged alias copies for diagnostics.
+static ALIAS_DIRECT_HITS: AtomicU64 = AtomicU64::new(0);
+static ALIAS_STAGED_HITS: AtomicU64 = AtomicU64::new(0);
+
+/// Returns a typeless format-family tag for DXGI formats that D3D12 allows
+/// direct `CopyResource` between (same family => bit-compatible direct copy).
+fn dxgi_typeless_family(f: DXGI_FORMAT) -> Option<u8> {
+    match f {
+        DXGI_FORMAT_R32G32B32A32_TYPELESS
+        | DXGI_FORMAT_R32G32B32A32_FLOAT
+        | DXGI_FORMAT_R32G32B32A32_UINT
+        | DXGI_FORMAT_R32G32B32A32_SINT => Some(1),
+        DXGI_FORMAT_R32G32B32_TYPELESS
+        | DXGI_FORMAT_R32G32B32_FLOAT
+        | DXGI_FORMAT_R32G32B32_UINT
+        | DXGI_FORMAT_R32G32B32_SINT => Some(2),
+        DXGI_FORMAT_R16G16B16A16_TYPELESS
+        | DXGI_FORMAT_R16G16B16A16_FLOAT
+        | DXGI_FORMAT_R16G16B16A16_UNORM
+        | DXGI_FORMAT_R16G16B16A16_UINT
+        | DXGI_FORMAT_R16G16B16A16_SNORM
+        | DXGI_FORMAT_R16G16B16A16_SINT => Some(3),
+        DXGI_FORMAT_R32G32_TYPELESS
+        | DXGI_FORMAT_R32G32_FLOAT
+        | DXGI_FORMAT_R32G32_UINT
+        | DXGI_FORMAT_R32G32_SINT => Some(4),
+        DXGI_FORMAT_R10G10B10A2_TYPELESS
+        | DXGI_FORMAT_R10G10B10A2_UNORM
+        | DXGI_FORMAT_R10G10B10A2_UINT => Some(5),
+        DXGI_FORMAT_R8G8B8A8_TYPELESS
+        | DXGI_FORMAT_R8G8B8A8_UNORM
+        | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+        | DXGI_FORMAT_R8G8B8A8_UINT
+        | DXGI_FORMAT_R8G8B8A8_SNORM
+        | DXGI_FORMAT_R8G8B8A8_SINT => Some(6),
+        DXGI_FORMAT_R16G16_TYPELESS
+        | DXGI_FORMAT_R16G16_FLOAT
+        | DXGI_FORMAT_R16G16_UNORM
+        | DXGI_FORMAT_R16G16_UINT
+        | DXGI_FORMAT_R16G16_SNORM
+        | DXGI_FORMAT_R16G16_SINT => Some(7),
+        DXGI_FORMAT_R32_TYPELESS
+        | DXGI_FORMAT_D32_FLOAT
+        | DXGI_FORMAT_R32_FLOAT
+        | DXGI_FORMAT_R32_UINT
+        | DXGI_FORMAT_R32_SINT => Some(8),
+        DXGI_FORMAT_R8G8_TYPELESS
+        | DXGI_FORMAT_R8G8_UNORM
+        | DXGI_FORMAT_R8G8_UINT
+        | DXGI_FORMAT_R8G8_SNORM
+        | DXGI_FORMAT_R8G8_SINT => Some(9),
+        DXGI_FORMAT_R16_TYPELESS
+        | DXGI_FORMAT_R16_FLOAT
+        | DXGI_FORMAT_D16_UNORM
+        | DXGI_FORMAT_R16_UNORM
+        | DXGI_FORMAT_R16_UINT
+        | DXGI_FORMAT_R16_SNORM
+        | DXGI_FORMAT_R16_SINT => Some(10),
+        DXGI_FORMAT_R8_TYPELESS
+        | DXGI_FORMAT_R8_UNORM
+        | DXGI_FORMAT_R8_UINT
+        | DXGI_FORMAT_R8_SNORM
+        | DXGI_FORMAT_R8_SINT => Some(11),
+        DXGI_FORMAT_B8G8R8A8_TYPELESS
+        | DXGI_FORMAT_B8G8R8A8_UNORM
+        | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => Some(12),
+        DXGI_FORMAT_BC1_TYPELESS | DXGI_FORMAT_BC1_UNORM | DXGI_FORMAT_BC1_UNORM_SRGB => Some(13),
+        DXGI_FORMAT_BC2_TYPELESS | DXGI_FORMAT_BC2_UNORM | DXGI_FORMAT_BC2_UNORM_SRGB => Some(14),
+        DXGI_FORMAT_BC3_TYPELESS | DXGI_FORMAT_BC3_UNORM | DXGI_FORMAT_BC3_UNORM_SRGB => Some(15),
+        DXGI_FORMAT_BC4_TYPELESS | DXGI_FORMAT_BC4_UNORM | DXGI_FORMAT_BC4_SNORM => Some(16),
+        DXGI_FORMAT_BC5_TYPELESS | DXGI_FORMAT_BC5_UNORM | DXGI_FORMAT_BC5_SNORM => Some(17),
+        DXGI_FORMAT_BC6H_TYPELESS | DXGI_FORMAT_BC6H_UF16 | DXGI_FORMAT_BC6H_SF16 => Some(18),
+        DXGI_FORMAT_BC7_TYPELESS | DXGI_FORMAT_BC7_UNORM | DXGI_FORMAT_BC7_UNORM_SRGB => Some(19),
+        _ => None,
+    }
+}
+
+/// Whether `from` and `to` can be copied directly via `CopyResource` in D3D12.
+fn direct_copy_compatible(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
+    a.Dimension == b.Dimension
+        && a.Width == b.Width
+        && a.Height == b.Height
+        && a.DepthOrArraySize == b.DepthOrArraySize
+        && a.MipLevels == b.MipLevels
+        && a.SampleDesc.Count == b.SampleDesc.Count
+        && a.SampleDesc.Quality == b.SampleDesc.Quality
+        && (a.Format == b.Format
+            || dxgi_typeless_family(a.Format)
+                .is_some_and(|fa| dxgi_typeless_family(b.Format) == Some(fa)))
+}
+
+enum AliasPlan {
+    /// Direct GPU-to-GPU `CopyResource(to, from)` (same dimensions & typeless family).
+    Direct,
+    /// Staged copy through a device-local buffer for cross-family format casts.
+    Through(Through),
 }
 
 /// The buffer a texture the host writes is copied through into the texture
@@ -46,8 +160,76 @@ unsafe impl Send for Through {}
 // SAFETY: as above.
 unsafe impl Sync for Through {}
 
-/// The copy buffers of [`alias`], by the placed view's texture.
-static THROUGH: Mutex<Option<HashMap<usize, Arc<Through>>>> = Mutex::new(None);
+/// A barrier [`alias`] records on the placed view's host texture (`to`):
+/// (before, after) of its sync and access, the layout common on both sides,
+/// every subresource.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AliasBarrier {
+    sync: [D3D12_BARRIER_SYNC; 2],
+    access: [D3D12_BARRIER_ACCESS; 2],
+}
+
+/// Before the copy writes `to` (write after read): the draws that sampled
+/// it earlier, in this list or in one before it in the same batch of lists
+/// (a coalesced `ExecuteCommandLists` syncs nothing between its lists),
+/// finish their reads first.
+const ALIAS_BEFORE_COPY: AliasBarrier = AliasBarrier {
+    sync: [D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_SYNC_COPY],
+    access: [D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_COPY_DEST],
+};
+
+/// After the copy writes `to` (read after write): the draws that sample it
+/// next wait for the copy, and see its bytes.
+const ALIAS_AFTER_COPY: AliasBarrier = AliasBarrier {
+    sync: [D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_ALL_SHADING],
+    access: [D3D12_BARRIER_ACCESS_COPY_DEST, D3D12_BARRIER_ACCESS_SHADER_RESOURCE],
+};
+
+/// The barriers [`alias`] records on `to` around a copy: (before, after).
+/// W5A: neither was recorded, so a draw could sample `to` while the copy
+/// wrote it (and a copy overwrite it while an earlier draw still sampled
+/// it): format-aliased views flickered between old, new and torn texels.
+/// The write-after-read barrier is recorded at the list's first copy as
+/// well as at a copy again: the list may follow another in the same
+/// coalesced batch that sampled `to`, and it costs one barrier per alias
+/// copy, which are rare.
+const ALIAS_BARRIERS: [AliasBarrier; 2] = [ALIAS_BEFORE_COPY, ALIAS_AFTER_COPY];
+
+/// `barrier` on every subresource of `texture`, in the common layout.
+fn alias_texture_barrier(texture: &ID3D12Resource, barrier: AliasBarrier) -> D3D12_TEXTURE_BARRIER {
+    D3D12_TEXTURE_BARRIER {
+        SyncBefore: barrier.sync[0],
+        SyncAfter: barrier.sync[1],
+        AccessBefore: barrier.access[0],
+        AccessAfter: barrier.access[1],
+        LayoutBefore: D3D12_BARRIER_LAYOUT_COMMON,
+        LayoutAfter: D3D12_BARRIER_LAYOUT_COMMON,
+        // SAFETY: a borrowed pointer the barrier never releases (ManuallyDrop).
+        pResource: unsafe { std::mem::transmute_copy(texture) },
+        Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE {
+            IndexOrFirstMipLevel: u32::MAX,
+            ..Default::default()
+        },
+        Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
+    }
+}
+
+/// Records `barrier` on `texture` (enhanced barriers, `HostList::list7`).
+/// The list's coalesced barriers must have been flushed.
+fn record_alias_barrier(list: &HostList, texture: &ID3D12Resource, barrier: AliasBarrier) {
+    let one = alias_texture_barrier(texture, barrier);
+    let group = D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_TEXTURE,
+        NumBarriers: 1,
+        Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: &one },
+    };
+    // SAFETY: an open list; the barrier outlives the call and borrows a
+    // texture the caller holds.
+    unsafe { list.list7.Barrier(&[group]) };
+}
+
+/// The copy plans of [`alias`], by the placed view's texture.
+static THROUGH: Mutex<Option<HashMap<usize, Arc<AliasPlan>>>> = Mutex::new(None);
 
 /// Brings `placed`, the texture of a view the title placed in the memory
 /// of `source` in another format (`crate::resource::alias_of`), up to date
@@ -69,89 +251,104 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         return false;
     };
     let Some(host) = host() else { return false };
-    let through = {
+    let plan = {
         let mut map = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
         let map = map.get_or_insert_with(HashMap::new);
         match map.get(&(placed as usize)) {
-            Some(through) => through.clone(),
+            Some(plan) => plan.clone(),
             None => {
                 // SAFETY: live textures.
                 let (of_from, of_to) = unsafe { (from.GetDesc(), to.GetDesc()) };
-                // Levels times layers (a volume's slices are one part).
-                let count = |d: &D3D12_RESOURCE_DESC| {
-                    let layers = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
-                        1
-                    } else {
-                        u32::from(d.DepthOrArraySize)
+                if alias_direct_enabled() && direct_copy_compatible(&of_from, &of_to) {
+                    tracing::debug!(
+                        view = ?placed,
+                        texture = ?source,
+                        width = of_from.Width,
+                        height = of_from.Height,
+                        written_as = of_from.Format.0,
+                        read_as = of_to.Format.0,
+                        "alias copies: using direct CopyResource (WOOL_ALIAS_DIRECT)"
+                    );
+                    let plan = Arc::new(AliasPlan::Direct);
+                    map.insert(placed as usize, plan.clone());
+                    plan
+                } else {
+                    // Levels times layers (a volume's slices are one part).
+                    let count = |d: &D3D12_RESOURCE_DESC| {
+                        let layers = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+                            1
+                        } else {
+                            u32::from(d.DepthOrArraySize)
+                        };
+                        u32::from(d.MipLevels) * layers
                     };
-                    u32::from(d.MipLevels) * layers
-                };
-                let parts = count(&of_from);
-                if parts == 0 || parts > ALIAS_PARTS || parts != count(&of_to) {
-                    return false;
-                }
-                let mut rows = [(); 2]
-                    .map(|()| vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); parts as usize]);
-                let mut bytes = [0u64; 2];
-                // SAFETY: plain queries; the out pointers are ours and
-                // hold `parts` layouts each.
-                unsafe {
-                    host.device.GetCopyableFootprints(
-                        &of_from,
-                        0,
+                    let parts = count(&of_from);
+                    if parts == 0 || parts > ALIAS_PARTS || parts != count(&of_to) {
+                        return false;
+                    }
+                    let mut rows = [(); 2]
+                        .map(|()| vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); parts as usize]);
+                    let mut bytes = [0u64; 2];
+                    // SAFETY: plain queries; the out pointers are ours and
+                    // hold `parts` layouts each.
+                    unsafe {
+                        host.device.GetCopyableFootprints(
+                            &of_from,
+                            0,
+                            parts,
+                            0,
+                            Some(rows[0].as_mut_ptr()),
+                            None,
+                            None,
+                            Some(&mut bytes[0]),
+                        );
+                        host.device.GetCopyableFootprints(
+                            &of_to,
+                            0,
+                            parts,
+                            0,
+                            Some(rows[1].as_mut_ptr()),
+                            None,
+                            None,
+                            Some(&mut bytes[1]),
+                        );
+                    }
+                    let alike = rows[0].iter().zip(&rows[1]).all(|(a, b)| {
+                        let (fa, fb) = (a.Footprint, b.Footprint);
+                        a.Offset == b.Offset
+                            && (fa.Width, fa.Height, fa.Depth, fa.RowPitch)
+                                == (fb.Width, fb.Height, fb.Depth, fb.RowPitch)
+                    });
+                    if bytes[0] == 0 || bytes[0] != bytes[1] || !alike {
+                        return false;
+                    }
+                    let Some(buffer) = host.uav_buffer(crate::hostmem::Pool::Textures, bytes[0]) else {
+                        return false;
+                    };
+                    crate::host::name(&buffer, || {
+                        format!(
+                            "alias copy {}x{} f{} to f{}",
+                            of_from.Width, of_from.Height, of_from.Format.0, of_to.Format.0
+                        )
+                    });
+                    tracing::debug!(
+                        view = ?placed,
+                        texture = ?source,
+                        width = of_from.Width,
+                        height = of_from.Height,
                         parts,
-                        0,
-                        Some(rows[0].as_mut_ptr()),
-                        None,
-                        None,
-                        Some(&mut bytes[0]),
+                        written_as = of_from.Format.0,
+                        read_as = of_to.Format.0,
+                        "alias copies: a view placed in the memory of a texture the host writes, in another format, is read from that texture by a copy on the host"
                     );
-                    host.device.GetCopyableFootprints(
-                        &of_to,
-                        0,
-                        parts,
-                        0,
-                        Some(rows[1].as_mut_ptr()),
-                        None,
-                        None,
-                        Some(&mut bytes[1]),
-                    );
+                    let [of_written, of_read] = rows;
+                    let plan = Arc::new(AliasPlan::Through(Through {
+                        buffer,
+                        parts: of_written.into_iter().zip(of_read).collect(),
+                    }));
+                    map.insert(placed as usize, plan.clone());
+                    plan
                 }
-                let alike = rows[0].iter().zip(&rows[1]).all(|(a, b)| {
-                    let (fa, fb) = (a.Footprint, b.Footprint);
-                    a.Offset == b.Offset
-                        && (fa.Width, fa.Height, fa.Depth, fa.RowPitch)
-                            == (fb.Width, fb.Height, fb.Depth, fb.RowPitch)
-                });
-                if bytes[0] == 0 || bytes[0] != bytes[1] || !alike {
-                    return false;
-                }
-                let Some(buffer) = host.uav_buffer(crate::hostmem::Pool::Textures, bytes[0]) else {
-                    return false;
-                };
-                crate::host::name(&buffer, || {
-                    format!(
-                        "alias copy {}x{} f{} to f{}",
-                        of_from.Width, of_from.Height, of_from.Format.0, of_to.Format.0
-                    )
-                });
-                tracing::debug!(
-                    view = ?placed,
-                    texture = ?source,
-                    width = of_from.Width,
-                    height = of_from.Height,
-                    parts,
-                    written_as = of_from.Format.0,
-                    read_as = of_to.Format.0,
-                    "alias copies: a view placed in the memory of a texture the host writes, in another format, is read from that texture by a copy on the host"
-                );
-                let [of_written, of_read] = rows;
-                let through = Arc::new(Through {
-                    buffer,
-                    parts: of_written.into_iter().zip(of_read).collect(),
-                });
-                map.insert(placed as usize, through.clone());
-                through
             }
         }
     };
@@ -167,6 +364,30 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         return true;
     }
     crate::list::uses(list, placed, COPY_DEST);
+    // Both paths read `from` and write `to`: the list's coalesced barriers
+    // (those that bring `from` to a readable layout among them) go first,
+    // then the write-after-read barrier on `to`; the read-after-write one
+    // follows the copy ([`ALIAS_BARRIERS`]).
+    list.flush_pending_barriers();
+    let [before_copy, after_copy] = ALIAS_BARRIERS;
+    let through = match plan.as_ref() {
+        AliasPlan::Direct => {
+            ALIAS_DIRECT_HITS.fetch_add(1, Ordering::Relaxed);
+            crate::formatviews::add(crate::formatviews::N::Copies, 1);
+            #[cfg(feature = "diagnostics")]
+            list.note_op(|| format!("direct alias copy of {source:?} into {placed:?}"));
+            record_alias_barrier(list, to, before_copy);
+            // SAFETY: an open list and live compatible resources (`from` is in
+            // GENERIC_READ / COPY_SOURCE, `to` is in COMMON / COPY_DEST).
+            unsafe { list.list.CopyResource(to, from) };
+            record_alias_barrier(list, to, after_copy);
+            return true;
+        }
+        AliasPlan::Through(through) => {
+            ALIAS_STAGED_HITS.fetch_add(1, Ordering::Relaxed);
+            through
+        }
+    };
     let part = |texture: &ID3D12Resource, index: usize| D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: a borrowed pointer the location never releases.
         pResource: unsafe { std::mem::transmute_copy(texture) },
@@ -235,6 +456,10 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         }
         list.list
             .ResourceBarrier(&[crate::host::transition(&through.buffer, written, read)]);
+    }
+    record_alias_barrier(list, to, before_copy);
+    // SAFETY: as above.
+    unsafe {
         for (index, (_, of_read)) in through.parts.iter().enumerate() {
             list.list
                 .CopyTextureRegion(&part(to, index), 0, 0, 0, &rows(of_read), None);
@@ -242,6 +467,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         list.list
             .ResourceBarrier(&[crate::host::transition(&through.buffer, read, common)]);
     }
+    record_alias_barrier(list, to, after_copy);
     list.keep(&through.buffer);
     true
 }
@@ -490,7 +716,7 @@ fn readable(at: usize, len: usize, all: bool) -> (usize, usize) {
 /// at the start of its memory, and their pages are mapped first), none of
 /// one not there. With neither the first nor the last page committed the
 /// answer is none without a look at the pages between (two queries).
-#[cfg(feature = "diagnostics")]
+/// (Every build: `WOOL_FILLED_LEVELS`, `crate::texevents`.)
 pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
     use windows_sys::Win32::System::ProcessStatus::{K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
@@ -546,4 +772,60 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
         block += n;
     }
     there
+}
+
+#[cfg(test)]
+mod w5a_tests {
+    use super::*;
+    use windows::core::Interface;
+
+    /// W5A: the write-after-read barrier before an alias copy and the
+    /// read-after-write one after it mirror each other: shader reads to the
+    /// copy's write, and back.
+    #[test]
+    fn alias_copy_barriers_order_shader_reads_around_the_copy() {
+        let [before, after] = ALIAS_BARRIERS;
+        assert_eq!(before.sync, [D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_SYNC_COPY]);
+        assert_eq!(before.access, [D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_COPY_DEST]);
+        assert_eq!(after.sync, [before.sync[1], before.sync[0]]);
+        assert_eq!(after.access, [before.access[1], before.access[0]]);
+    }
+
+    #[test]
+    fn alias_texture_barrier_covers_every_subresource_in_the_common_layout() {
+        let Some(host) = crate::host::host() else { return };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 4,
+            Height: 4,
+            DepthOrArraySize: 2,
+            MipLevels: 3,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let mut texture: Option<ID3D12Resource> = None;
+        // SAFETY: plain creation of a texture the test owns.
+        unsafe {
+            host.device
+                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut texture)
+                .unwrap();
+        }
+        let texture = texture.unwrap();
+        for barrier in ALIAS_BARRIERS {
+            let b = alias_texture_barrier(&texture, barrier);
+            assert_eq!([b.SyncBefore, b.SyncAfter], barrier.sync);
+            assert_eq!([b.AccessBefore, b.AccessAfter], barrier.access);
+            assert_eq!([b.LayoutBefore, b.LayoutAfter], [D3D12_BARRIER_LAYOUT_COMMON; 2]);
+            assert_eq!(b.Subresources.IndexOrFirstMipLevel, u32::MAX, "all subresources");
+            assert_eq!(b.Flags, D3D12_TEXTURE_BARRIER_FLAG_NONE);
+            assert_eq!(b.pResource.as_ref().map(|r| r.as_raw()), Some(texture.as_raw()));
+            // The barrier borrows: no reference of its own to release.
+            drop(b);
+        }
+        // Still ours, once.
+        // SAFETY: a live texture.
+        assert_eq!(unsafe { texture.GetDesc() }.MipLevels, 3);
+    }
 }

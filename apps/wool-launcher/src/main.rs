@@ -10,7 +10,11 @@
 //! The window is a WebView2 page (`ui/`, built into the executable) in a
 //! borderless window. The page asks with `window.ipc.postMessage` (JSON
 //! with a `cmd`); the launcher answers by calling `wool.state(...)` and
-//! `wool.toast(...)` in it.
+//! `wool.toast(...)` in it, and for the Mods page `wool.mods(...)` and its
+//! like (`mods`).
+//!
+//! Files dropped on the window come to the launcher, with their paths, and not
+//! to the page ([`dropped_on`]): it is only told that some are over it.
 
 #![windows_subsystem = "windows"]
 
@@ -19,7 +23,9 @@ mod art;
 mod detect;
 mod files;
 mod game;
+mod mods;
 mod play;
+mod restart;
 mod update;
 mod win;
 
@@ -28,7 +34,7 @@ use std::collections::VecDeque;
 use std::io::BufRead;
 use std::path::PathBuf;
 use std::process::Child;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{Value, json};
 use tao::dpi::LogicalSize;
@@ -37,9 +43,10 @@ use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
 use tao::platform::windows::{WindowBuilderExtWindows, WindowExtWindows};
 use tao::window::{Window, WindowBuilder};
 use wry::http::{Request, Response, StatusCode, header::CONTENT_TYPE};
-use wry::{WebContext, WebView, WebViewBuilder, WebViewBuilderExtWindows};
+use wry::{DragDropEvent, WebContext, WebView, WebViewBuilder, WebViewBuilderExtWindows};
 
 use files::{Paths, Settings};
+use restart::{Restart, Told};
 
 /// The community's Discord, opened from About.
 const DISCORD: &str = "https://discord.gg/cNrZR9qhUx";
@@ -47,6 +54,8 @@ const KOFI: &str = "https://ko-fi.com/lastpool";
 
 /// How often the pads are looked at.
 const PAD_EVERY: Duration = Duration::from_millis(1500);
+/// How long after a run's end its reports are looked at once more.
+const REPORT_AFTER: Duration = Duration::from_secs(4);
 
 enum Ev {
     /// A message from the page.
@@ -55,10 +64,21 @@ enum Ev {
     Pad(&'static str),
     /// The shader heap was read.
     Heap(play::Heap),
+    /// The cache of versions up to 0.1.4 was measured (bytes), or removed.
+    OldCache { bytes: u64, removed: Option<bool> },
     /// The shader list of earlier runs was counted.
     Listed(Option<u64>),
-    /// The title ended, with its exit code.
-    Exited(Option<i32>),
+    /// What the title's run tells: its end, and that it asks to be started again.
+    Run(Told),
+    /// A moment after a run ended: a report still being written then is there now.
+    ReportsAgain,
+    /// The zip of the logs and reports is made, or could not be.
+    Zipped(Option<PathBuf>),
+    /// Files are over the window, are no longer, or were dropped on it.
+    Over(bool),
+    Dropped(Vec<PathBuf>),
+    /// Files to add as mods were looked into, or added.
+    Mods(mods::Ended),
     /// A line of `wool prepare`'s.
     Prep(play::Progress),
     /// `wool prepare`'s output ended.
@@ -118,26 +138,44 @@ struct App {
     pad: &'static str,
     /// `None` until read.
     heap: Option<play::Heap>,
+    /// The bytes of the old versions' cache, and whether it is being deleted.
+    old_cache: u64,
+    old_cache_going: bool,
     listed: Option<Option<u64>>,
     running: bool,
     /// The last run's exit code and log name.
     last: Option<(Option<i32>, String)>,
     log: Option<PathBuf>,
+    /// When the last run started, and the report of what stopped it.
+    started: SystemTime,
+    report: Option<files::Report>,
+    zipping: bool,
     prep: Prep,
     /// Times `wool prepare` was started (once more after a failure).
     prep_tries: u8,
+    /// The options it was started for that the shaders depend on.
+    prep_for: game::ShaderChoices,
     /// Play was pressed while it ran: the title starts when it ends.
     play_when_ready: bool,
+    /// The title asked to be started again.
+    restart: Restart,
+    /// The console the title was started with, which it is started again with.
+    ran_as: String,
     update: Upd,
     /// The saved versions, newest first.
     saved: Vec<update::Saved>,
     /// How the last update went (`--update-result`), said once the page is up.
     update_note: Option<String>,
+    mods: mods::Mods,
+    /// Asked for while mods were being added, and done after that: the window is to close, the
+    /// title to start.
+    then_close: bool,
+    then_play: bool,
 }
 
 impl App {
     fn console(&self) -> &str {
-        detect::console(&self.settings.console)
+        if self.restart.again() { &self.ran_as } else { detect::console(&self.settings.console) }
     }
     /// The controls played with: the F1 menu's choice, or the controller found.
     fn input(&self) -> &'static str {
@@ -160,13 +198,18 @@ impl App {
             .iter()
             .map(|s| json!({ "name": s.name, "version": s.version, "when": s.when, "bytes": s.bytes }))
             .collect();
-        let controls: Vec<Value> = files::controls(&self.paths).into_iter().map(|(k, v)| json!([k, v])).collect();
+        let controls: Vec<Value> =
+            files::controls(&self.paths).into_iter().map(|(k, v)| json!([k, v, game::control_name(&self.settings.lang, k)])).collect();
         json!({
-            "settings": { "lang": self.settings.lang, "console": self.settings.console, "input": files::input_choice(&self.paths), "keep": self.settings.keep() },
+            "settings": { "lang": self.settings.lang, "console": self.settings.console, "input": files::input_choice(&self.paths), "keep": self.settings.keep(),
+                "ultimate_edition": self.settings.ultimate_edition, "vice_city_pack": self.settings.vice_city_pack },
             "saved": saved,
             "console": {
                 "auto": detect::AUTO_CONSOLE,
                 "now": self.console(),
+                // The PS5 Pro chosen on a card too small for it, and the card's memory in GB.
+                "small": detect::too_small(self.console(), game::card_memory()),
+                "cardGb": game::card_memory().map(|bytes| (bytes as f64 / (1u64 << 30) as f64).round()),
             },
             "input": { "detected": self.pad, "now": self.input() },
             "game": {
@@ -174,11 +217,18 @@ impl App {
                 "ok": game.as_deref().is_some_and(files::has_game),
             },
             "heap": heap,
+            "old": { "bytes": self.old_cache, "busy": self.old_cache_going },
+            // NVIDIA's driver, where it is one that draws this card's sun shadows slowly.
+            "slowDriver": game::slow_driver(),
             "listed": match self.listed { None => json!("wait"), Some(n) => json!(n) },
             "running": self.running,
+            "restart": self.restart.word(),
             "prep": self.prep_state(),
             "queued": self.play_when_ready,
             "last": self.last.as_ref().map(|(code, log)| json!({ "code": code, "log": log })),
+            "report": self.report,
+            "reports": files::reports(&self.paths, 5),
+            "zipping": self.zipping,
             "logs": files::logs(&self.paths, 30),
             "controls": controls,
             "root": self.paths.root.to_string_lossy(),
@@ -281,7 +331,7 @@ fn main() {
     win::set_icon(win::hwnd(window.hwnd()));
 
     let mut context = WebContext::new(Some(paths.root.join("cache").join("launcher-webview")));
-    let ipc = proxy.clone();
+    let (ipc, drops) = (proxy.clone(), proxy.clone());
     let webview = WebViewBuilder::new_with_web_context(&mut context)
         .with_custom_protocol("wool".into(), |_, request| asset(&request))
         .with_url("http://wool.localhost/index.html")
@@ -289,6 +339,7 @@ fn main() {
         .with_ipc_handler(move |request: Request<String>| {
             let _ = ipc.send_event(Ev::Ipc(request.into_body()));
         })
+        .with_drag_drop_handler(move |event| dropped_on(event, &drops))
         .with_navigation_handler(|url| url.starts_with("http://wool.localhost/"))
         .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
         .with_background_color((11, 6, 20, 255))
@@ -303,16 +354,27 @@ fn main() {
         paths,
         settings,
         heap: None,
+        old_cache: 0,
+        old_cache_going: false,
         listed: None,
         running: false,
         last: None,
         log: None,
+        started: SystemTime::now(),
+        report: None,
+        zipping: false,
         prep: Prep::Idle,
         prep_tries: 0,
+        prep_for: Default::default(),
         play_when_ready: false,
+        restart: Restart::No,
+        ran_as: String::new(),
         update: Upd::None,
         saved: Vec::new(),
         update_note,
+        mods: Default::default(),
+        then_close: false,
+        then_play: false,
     };
     update::prune(&app.paths.root, app.settings.keep());
     app.saved = update::saved(&app.paths.root);
@@ -320,12 +382,13 @@ fn main() {
     start_prep(&mut app, &proxy);
     read_heap(&app.paths, proxy.clone());
     count_listed(&app.paths, proxy.clone());
+    measure_old_cache(&app.paths, proxy.clone());
     watch_pads(app.pad, proxy.clone());
 
     event_loop.run(move |event, _, flow| {
         *flow = ControlFlow::Wait;
         match event {
-            Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => *flow = ControlFlow::Exit,
+            Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => leave(&mut app, &window, flow),
             // A half-made set is not left running behind a closed window.
             Event::LoopDestroyed => app.stop_prep(),
             Event::UserEvent(ev) => {
@@ -337,6 +400,14 @@ fn main() {
                     }
                     Ev::Heap(heap) => {
                         app.heap = Some(heap);
+                        true
+                    }
+                    Ev::OldCache { bytes, removed } => {
+                        app.old_cache = bytes;
+                        app.old_cache_going = false;
+                        if let Some(all) = removed {
+                            toast(&webview, if all { "oldGone" } else { "oldFail" });
+                        }
                         true
                     }
                     Ev::Listed(count) => {
@@ -394,7 +465,7 @@ fn main() {
                                 Ok(()) => {
                                     app.update = Upd::Installing;
                                     send_state(&webview, &app);
-                                    *flow = ControlFlow::Exit;
+                                    leave(&mut app, &window, flow);
                                 }
                                 Err(_) => {
                                     app.update = Upd::Failed(release);
@@ -408,15 +479,83 @@ fn main() {
                         }
                         true
                     }
-                    Ev::Exited(code) => {
+                    Ev::ReportsAgain => {
+                        if !app.running && app.last.is_some() && app.report.is_none() {
+                            app.report = files::report_since(&app.paths, app.started);
+                        }
+                        true
+                    }
+                    Ev::Over(over) => {
+                        run(&webview, "modsOver", &json!(over));
+                        false
+                    }
+                    Ev::Dropped(files) => {
+                        app.mods.dropped = files;
+                        run(&webview, "modsDrop", &Value::Null);
+                        false
+                    }
+                    Ev::Mods(ended) => {
+                        let answer = app.mods.ended(ended);
+                        answer_mods(answer, &mut app, &window, &webview, &proxy);
+                        if app.then_close {
+                            *flow = ControlFlow::Exit;
+                        } else if std::mem::take(&mut app.then_play) {
+                            play(&mut app, &window, &webview, &proxy);
+                        }
+                        true
+                    }
+                    Ev::Zipped(zip) => {
+                        app.zipping = false;
+                        match zip {
+                            Some(zip) => win::reveal(&zip),
+                            None => toast(&webview, "zipFail"),
+                        }
+                        true
+                    }
+                    Ev::Run(Told::Shown(game)) => {
+                        app.restart.shown();
+                        if let Some(game) = game {
+                            restart::to_front(game);
+                            window.set_minimized(true);
+                        }
+                        true
+                    }
+                    // Over what is left of the title, until the new one shows its window.
+                    Ev::Run(Told::Asked) => {
+                        app.restart.asked();
+                        window.set_minimized(false);
+                        window.set_focus();
+                        true
+                    }
+                    Ev::Run(Told::Late) => {
+                        app.restart.late();
+                        true
+                    }
+                    Ev::Run(Told::Exited(code)) => {
                         app.running = false;
+                        send_mods(&webview, &app);
+                        let again = app.restart.ended();
                         let log = app.log.take().and_then(|l| l.file_name().map(|n| n.to_string_lossy().into_owned()));
                         app.last = Some((code, log.unwrap_or_default()));
+                        app.report = files::report_since(&app.paths, app.started);
+                        let later = proxy.clone();
+                        std::thread::spawn(move || {
+                            std::thread::sleep(REPORT_AFTER);
+                            let _ = later.send_event(Ev::ReportsAgain);
+                        });
                         window.set_minimized(false);
                         window.set_focus();
                         // The run may have set the heap or written a longer list.
                         read_heap(&app.paths, proxy.clone());
                         count_listed(&app.paths, proxy.clone());
+                        prepare_again(&mut app, &proxy);
+                        if again {
+                            if app.preparing() {
+                                app.play_when_ready = true;
+                            } else {
+                                play(&mut app, &window, &webview, &proxy);
+                            }
+                        }
                         true
                     }
                 };
@@ -434,7 +573,67 @@ fn send_state(webview: &WebView, app: &App) {
 }
 
 fn toast(webview: &WebView, key: &str) {
-    let _ = webview.evaluate_script(&format!("window.wool&&wool.toast({})", json!(key)));
+    run(webview, "toast", &json!(key));
+}
+
+/// Calls `wool.<name>(<value>)` in the page, if its page has that.
+fn run(webview: &WebView, name: &str, value: &Value) {
+    let _ = webview.evaluate_script(&format!("window.wool&&wool.{name}&&wool.{name}({value})"));
+}
+
+/// What wry tells of files over the window. With this set, WebView2's own handling of drops is
+/// off (wry puts its drop target in the place of WebView2's): the page gets no HTML drag events
+/// at all. Its rows are dragged by the pointer's events, which this leaves alone.
+fn dropped_on(event: DragDropEvent, proxy: &EventLoopProxy<Ev>) -> bool {
+    let told = match event {
+        DragDropEvent::Enter { .. } => Ev::Over(true),
+        DragDropEvent::Leave => Ev::Over(false),
+        DragDropEvent::Drop { paths, .. } => Ev::Dropped(paths),
+        _ => return true,
+    };
+    let _ = proxy.send_event(told);
+    true
+}
+
+/// Closes the launcher; while mods are being added, once they are.
+fn leave(app: &mut App, window: &Window, flow: &mut ControlFlow) {
+    if app.mods.busy {
+        app.then_close = true;
+        window.set_visible(false);
+    } else {
+        *flow = ControlFlow::Exit;
+    }
+}
+
+/// Hands the page the mods as they are now.
+fn send_mods(webview: &WebView, app: &App) {
+    run(webview, "mods", &app.mods.list(&app.paths, app.running));
+}
+
+/// Does and tells the page what a request of its Mods page comes to.
+fn answer_mods(mut answer: mods::Answer, app: &mut App, window: &Window, webview: &WebView, proxy: &EventLoopProxy<Ev>) {
+    if answer.pick {
+        let files = win::pick_files(win::hwnd(window.hwnd()), "wooL", "ZIP, DLL, ASI, RPF", "*.zip;*.dll;*.asi;*.rpf;*.ini");
+        answer = app.mods.look(files, &app.paths);
+    }
+    if let Some(path) = answer.open {
+        win::open(&path);
+    }
+    if let Some(work) = answer.work {
+        let (dir, proxy) = (mods::dir(&app.paths), proxy.clone());
+        std::thread::spawn(move || {
+            let _ = proxy.send_event(Ev::Mods(work.run_to_an_end(&dir)));
+        });
+    }
+    if answer.list {
+        send_mods(webview, app);
+    }
+    if let Some(plan) = answer.plan {
+        run(webview, "modsPlan", &plan);
+    }
+    if let Some(say) = answer.say {
+        run(webview, "modsSay", &say);
+    }
 }
 
 /// Hands the page the Game Settings page's options (`wool.game(...)`).
@@ -480,11 +679,13 @@ fn on_message(
             let index = msg.get("index").and_then(Value::as_u64).unwrap_or(u64::MAX) as usize;
             if app.running || update::running("wool.exe") {
                 toast(webview, "gameBusy");
+            } else if game::refused(&app.paths, &arg("key"), index) {
+                // (The row says why.)
             } else if game::set(&app.paths, &arg("key"), index).is_err() {
                 toast(webview, "saveFailed");
             }
             send_game(app, webview);
-            false
+            prepare_again(app, proxy)
         }
         // A link in the update's notes: https only (`win::open_url`).
         "openUrl" => {
@@ -518,7 +719,7 @@ fn on_message(
                 return false;
             }
             app.update = Upd::Installing;
-            *flow = ControlFlow::Exit;
+            leave(app, window, flow);
             true
         }
         "deleteVersion" => {
@@ -526,6 +727,23 @@ fn on_message(
                 toast(webview, "delFailed");
             }
             app.saved = update::saved(&app.paths.root);
+            true
+        }
+        // The page asked twice before this.
+        "deleteOldCache" => {
+            if app.old_cache_going || app.old_cache == 0 {
+                return false;
+            }
+            if app.running || (!app.preparing() && update::running("wool.exe")) {
+                toast(webview, "oldFail");
+                return false;
+            }
+            app.old_cache_going = true;
+            let (paths, proxy) = (app.paths.clone(), proxy.clone());
+            std::thread::spawn(move || {
+                let removed = files::remove_old_cache(&paths).is_ok();
+                let _ = proxy.send_event(Ev::OldCache { bytes: files::old_cache(&paths), removed: Some(removed) });
+            });
             true
         }
         "updateLater" => {
@@ -543,7 +761,7 @@ fn on_message(
             false
         }
         "close" => {
-            *flow = ControlFlow::Exit;
+            leave(app, window, flow);
             false
         }
         "pick" => {
@@ -564,6 +782,9 @@ fn on_message(
                 if key == "keep" {
                     update::prune(&app.paths.root, app.settings.keep());
                     app.saved = update::saved(&app.paths.root);
+                }
+                if key == "console" {
+                    prepare_again(app, proxy);
                 }
             }
             true
@@ -591,6 +812,24 @@ fn on_message(
             }
             false
         }
+        "openReport" => {
+            let name = arg("name");
+            if files::report_kind(&name).is_some() {
+                win::open(&app.paths.reports().join(name));
+            }
+            false
+        }
+        "zip" => {
+            if app.zipping {
+                return false;
+            }
+            app.zipping = true;
+            let (paths, proxy) = (app.paths.clone(), proxy.clone());
+            std::thread::spawn(move || {
+                let _ = proxy.send_event(Ev::Zipped(play::zip_logs(&paths)));
+            });
+            true
+        }
         "openLogs" => {
             let _ = std::fs::create_dir_all(app.paths.logs());
             win::open(&app.paths.logs());
@@ -600,7 +839,12 @@ fn on_message(
             win::open(&app.paths.root);
             false
         }
-        _ => false,
+        cmd => {
+            if let Some(answer) = app.mods.act(cmd, &msg, &app.paths) {
+                answer_mods(answer, app, window, webview, proxy);
+            }
+            false
+        }
     }
 }
 
@@ -618,33 +862,61 @@ fn pick_game(app: &App, window: &Window, webview: &WebView) -> bool {
     true
 }
 
+/// Starts the title: for the player, or again as it asked. Then the window stays until the
+/// title's is there, so that there is always something to see.
 fn play(app: &mut App, window: &Window, webview: &WebView, proxy: &EventLoopProxy<Ev>) {
     if app.running {
         return;
     }
-    app.stop_prep();
-    let mut game = files::game_dir(&app.paths).filter(|d| files::has_game(d));
-    if game.is_none() && pick_game(app, window, webview) {
-        game = files::game_dir(&app.paths);
-    }
-    let Some(game) = game else { return };
-    if !app.paths.wool_exe().is_file() {
-        toast(webview, "noWool");
+    // Not with half of the mods in their place: once they are all there.
+    if app.mods.busy {
+        app.then_play = true;
         return;
     }
+    let again = app.restart.again();
+    let started = start_title(app, window, webview, proxy);
+    app.restart.started(started);
+    if started && !again {
+        window.set_minimized(true);
+    }
+}
+
+fn start_title(app: &mut App, window: &Window, webview: &WebView, proxy: &EventLoopProxy<Ev>) -> bool {
+    app.stop_prep();
+    let again = app.restart.again();
+    let mut game = files::game_dir(&app.paths).filter(|d| files::has_game(d));
+    if game.is_none() && !again && pick_game(app, window, webview) {
+        game = files::game_dir(&app.paths);
+    }
+    let Some(game) = game else { return false };
+    if !app.paths.wool_exe().is_file() {
+        toast(webview, "noWool");
+        return false;
+    }
     let (console, input) = (app.console().to_owned(), app.input().to_owned());
-    match play::start(&app.paths, &game, &console, &input) {
-        Ok((mut child, log)) => {
+    let ask = restart::Ask::new();
+    app.started = SystemTime::now();
+    match play::start(&app.paths, &game, &console, &input, app.settings.owned().as_deref(), ask.as_ref().map(|a| a.name.as_str())) {
+        Ok((child, log)) => {
             app.running = true;
             app.log = Some(log);
+            app.last = None;
+            app.report = None;
+            app.ran_as = console;
+            app.mods.game_started(&app.paths);
+            send_mods(webview, app);
             let proxy = proxy.clone();
             std::thread::spawn(move || {
-                let code = child.wait().ok().and_then(|s| s.code());
-                let _ = proxy.send_event(Ev::Exited(code));
+                restart::follow(child, ask, again, |told| {
+                    let _ = proxy.send_event(Ev::Run(told));
+                });
             });
-            window.set_minimized(true);
+            true
         }
-        Err(_) => toast(webview, "startFailed"),
+        Err(_) => {
+            toast(webview, "startFailed");
+            false
+        }
     }
 }
 
@@ -656,7 +928,8 @@ fn start_prep(app: &mut App, proxy: &EventLoopProxy<Ev>) {
     }
     let Some(game) = files::game_dir(&app.paths).filter(|d| files::has_game(d)) else { return };
     app.prep_tries += 1;
-    let Ok(mut child) = play::prepare(&app.paths, &game) else {
+    app.prep_for = game::shader_choices(&app.paths, app.console());
+    let Ok(mut child) = play::prepare(&app.paths, &game, app.console()) else {
         app.prep = Prep::Failed;
         return;
     };
@@ -674,6 +947,18 @@ fn start_prep(app: &mut App, proxy: &EventLoopProxy<Ev>) {
         }
         let _ = proxy.send_event(Ev::PrepEnded);
     });
+}
+
+/// An option the shaders depend on (Max Ray Tracing, a screen effect) was changed since they
+/// were made, here or in the game's menu: made once more, a few seconds when only its own
+/// programs are missing. True if it was started.
+fn prepare_again(app: &mut App, proxy: &EventLoopProxy<Ev>) -> bool {
+    if app.running || app.preparing() || matches!(app.prep, Prep::Idle) || game::shader_choices(&app.paths, app.console()) == app.prep_for {
+        return false;
+    }
+    app.prep_tries = 0;
+    start_prep(app, proxy);
+    true
 }
 
 /// `wool prepare`'s output ended: it is done, was stopped, or failed (and
@@ -721,6 +1006,13 @@ fn read_heap(paths: &Paths, proxy: EventLoopProxy<Ev>) {
     let paths = paths.clone();
     std::thread::spawn(move || {
         let _ = proxy.send_event(Ev::Heap(play::heap(&paths)));
+    });
+}
+
+fn measure_old_cache(paths: &Paths, proxy: EventLoopProxy<Ev>) {
+    let paths = paths.clone();
+    std::thread::spawn(move || {
+        let _ = proxy.send_event(Ev::OldCache { bytes: files::old_cache(&paths), removed: None });
     });
 }
 

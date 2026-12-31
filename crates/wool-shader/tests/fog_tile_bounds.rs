@@ -1,4 +1,11 @@
-// Exercise the replacement's decoded bounds guard on a synthetic fog dispatch.
+//! Issue #271 (wool #2998): CS_GenerateRayCoords (022eb4531da1421b), the
+//! atmospheric fog's classifier, must not let a padded lane of a partial 2x2
+//! group reserve a tile-list slot. The rule's decoded bounds guard is run on a
+//! synthetic fog dispatch.
+//!
+//! Here, not in `src/`: `emit/by_hash.rs` is among `wool_shader::sources`, and
+//! a test added to it would change the key of every kept translation.
+
 use wool_shader::gfx10::{self, Fields, Operand};
 
 const GUARD: &[u32] = include!("../src/emit/by_hash/fog_tile_bounds.rs");

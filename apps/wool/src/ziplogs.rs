@@ -8,16 +8,45 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 
+/// `input` without the user's and the PC's name.
 fn sanitize_text(input: &str) -> String {
-    let mut out = input.to_owned();
-    if let Ok(user) = std::env::var("USERNAME") {
-        if user.len() >= 2 {
-            out = out.replace(&format!("C:\\Users\\{user}"), "C:\\Users\\<user>");
-            out = out.replace(&format!("c:\\users\\{user}"), "c:\\users\\<user>");
-            out = out.replace(&format!("C:/Users/{user}"), "C:/Users/<user>");
+    static NAMES: std::sync::OnceLock<wool_hle::reports::Names> = std::sync::OnceLock::new();
+    NAMES.get_or_init(wool_hle::reports::Names::of_this_pc).mask(input)
+}
+
+/// The reports taken along: the newest of all kinds.
+const REPORTS: usize = 5;
+
+/// The newest [`REPORTS`] folders of `reports`, oldest first.
+fn newest_reports(reports: &Path) -> Vec<PathBuf> {
+    let mut names: Vec<String> = fs::read_dir(reports)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| wool_hle::reports::report_kind(n).is_some())
+        .collect();
+    names.sort();
+    names.drain(..names.len().saturating_sub(REPORTS));
+    names.into_iter().map(|n| reports.join(n)).collect()
+}
+
+/// The files of the report `folder`: its texts, its picture as it is, and no
+/// other kind; not the memory of a crash, which only the player can give.
+fn add_report(entries: &mut Vec<(String, Vec<u8>)>, folder: &Path) {
+    let name = |p: &Path| p.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    for file in fs::read_dir(folder).into_iter().flatten().flatten() {
+        let path = file.path();
+        if name(&path).eq_ignore_ascii_case(wool_hle::reports::MEMORY) {
+            continue;
+        }
+        let to = format!("reports/{}/{}", name(folder), name(&path));
+        match path.extension().and_then(|e| e.to_str()) {
+            Some("txt" | "log" | "ini") => add_text_file(entries, to, &path),
+            Some("png") => entries.extend(fs::read(&path).ok().map(|bytes| (to, bytes))),
+            _ => {}
         }
     }
-    out
 }
 
 fn crc32(data: &[u8]) -> u32 {
@@ -185,7 +214,7 @@ fn write_zip_unique_with(
     }
 }
 /// The controls file wool reads, the first of its places that is a file,
-/// in the order `gameinput::mouse` tries them: `WOOL_CONTROLS_INI`
+/// in the order `wool_core::controls::locate` tries them: `WOOL_CONTROLS_INI`
 /// (`explicit`, trimmed), `<root>\controls.ini`,
 /// `<root>\data\7952987A\controls.ini`, `<bin>\controls.ini`, then the working folder's (`cwd`).
 fn controls_file(
@@ -204,6 +233,10 @@ fn controls_file(
         ])
         .chain(cwd.map(|d| d.join("controls.ini")))
         .find(|p| p.is_file())
+}
+
+fn bindings_file(given: Option<PathBuf>, root: &Path, bin_dir: &Path) -> Option<PathBuf> {
+    given.into_iter().chain([root.join("bindings.ini"), bin_dir.join("bindings.ini")]).find(|p| p.is_file())
 }
 
 /// The data folders to take each title's `crashes.log` and `settings.ini`
@@ -251,6 +284,12 @@ pub fn run() -> Result<()> {
     if let Some(controls) = controls_file(explicit.as_deref(), root, bin_dir, std::env::current_dir().ok().as_deref()) {
         add_file("controls.ini".to_owned(), &controls);
     }
+    // The keys of the menu's Controls tab, the first of its places that is a
+    // file (`gameinput::mnk`).
+    let given = std::env::var_os("WOOL_MNK_BINDINGS").map(PathBuf::from);
+    if let Some(bindings) = bindings_file(given, root, bin_dir) {
+        add_file("bindings.ini".to_owned(), &bindings);
+    }
 
     // 3. data\*\crashes.log & settings.ini
     let configured = wool_core::Config::load().ok().map(|c| c.data_dir);
@@ -270,6 +309,11 @@ pub fn run() -> Result<()> {
                 }
             }
         }
+    }
+
+    // 4. the newest reports (a crash's, a hang's, F9's)
+    for folder in newest_reports(&root.join("reports")) {
+        add_report(&mut entries, &folder);
     }
 
     let stamp = SystemTime::now()
@@ -296,6 +340,38 @@ pub fn run() -> Result<()> {
         zip_path.display()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod report_tests {
+    use super::{REPORTS, add_report, newest_reports};
+
+    #[test]
+    fn the_newest_reports_go_along_with_their_pictures_and_nothing_else() {
+        let dir = std::env::temp_dir().join(format!("wool-zip-reports-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for i in 0..REPORTS + 2 {
+            let folder = dir.join(format!("20261226-12000{i}-key"));
+            std::fs::create_dir_all(&folder).unwrap();
+            for (name, bytes) in [("why.txt", &b"F9 at C:\\Users\\Someone\\x"[..]), ("picture.png", &[0x89, 0xFF, 0]), ("stacks.txt", b"s"), ("memory.txt", b"m"), ("x.dmp", b"names")] {
+                std::fs::write(folder.join(name), bytes).unwrap();
+            }
+        }
+        std::fs::create_dir_all(dir.join("notes")).unwrap();
+        let newest = newest_reports(&dir);
+        assert_eq!(newest.len(), REPORTS);
+        assert_eq!(newest[0], dir.join("20261226-120002-key"));
+        let mut entries = Vec::new();
+        add_report(&mut entries, &newest[0]);
+        entries.sort();
+        assert_eq!(entries, [
+            ("reports/20261226-120002-key/picture.png".to_owned(), vec![0x89, 0xFF, 0]),
+            ("reports/20261226-120002-key/stacks.txt".to_owned(), b"s".to_vec()),
+            ("reports/20261226-120002-key/why.txt".to_owned(), b"F9 at C:\\Users\\<user>\\x".to_vec()),
+        ]);
+        assert!(newest_reports(&dir.join("none")).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
 
 #[cfg(test)]
@@ -453,7 +529,7 @@ mod encoding_tests {
 
 #[cfg(test)]
 mod place_tests {
-    use super::{controls_file, data_dirs};
+    use super::{bindings_file, controls_file, data_dirs};
     use std::path::{Path, PathBuf};
 
     fn scratch(name: &str) -> PathBuf {
@@ -492,6 +568,12 @@ mod place_tests {
         // A path given that is not there: wool goes on to its own places.
         let missing = root.join("missing.ini").display().to_string();
         assert_eq!(controls_file(Some(&missing), &root, &bin, None), Some(root.join("controls.ini")));
+        assert_eq!(bindings_file(None, &root, &bin), None);
+        std::fs::write(bin.join("bindings.ini"), "a").unwrap();
+        assert_eq!(bindings_file(None, &root, &bin), Some(bin.join("bindings.ini")));
+        assert_eq!(bindings_file(Some(root.join("missing.ini")), &root, &bin), Some(bin.join("bindings.ini")));
+        std::fs::write(root.join("bindings.ini"), "b").unwrap();
+        assert_eq!(bindings_file(None, &root, &bin), Some(root.join("bindings.ini")));
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -1,6 +1,5 @@
-//! The title's game clocks against the real one (`WOOL_GAME_CLOCK=1`;
-//! nothing otherwise), to find why the game runs fast with its frame-rate
-//! cap above 30.
+//! The title's game clocks against the real one: the game's speed in the log
+//! ([`speed`]), and every clock in full with `WOOL_GAME_CLOCK=1`.
 //!
 //! The title steps nine clocks once a frame (`0x22264d0`), each by
 //! `0x2226040`: the real time since the last step (QueryPerformanceCounter),
@@ -11,18 +10,20 @@
 //! frames of about 33 ms it should not. Each clock: +0 the game time in ms
 //! (u32), +4 its steps (u32), +0xC the last step in seconds (f32).
 //!
-//! Every five seconds a line says, for each clock, the game time it went
+//! With `WOOL_GAME_CLOCK=1`, every five seconds a line says, for each clock, the game time it went
 //! through per real second, its steps and its last step, with the frames
 //! begun (the title's origin events), the least step and the time scales.
 //! The addresses are this build's: the step's first bytes are compared
 //! first, and nothing is read where they differ. A thread of ours reads a
-//! few words of the title's data every five seconds; the title's threads
+//! few words of the title's data ten times a second; the title's threads
 //! are not touched.
 //!
 //! While the title's own pause menu is open, five clocks take no step
 //! (one run: 20 s of none) and four go on, among them the first, the
 //! interface's: [`steps`] gives the world's and the interface's, which tell
 //! a paused title from a running one (`F1` pausing it, `gameinput::pause`).
+
+mod speed;
 
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -69,12 +70,12 @@ pub fn steps() -> Option<(u32, u32)> {
     Some((clock(base, WORLD).1, clock(base, INTERFACE).1))
 }
 
-/// Starts the watch if `WOOL_GAME_CLOCK` asks for it.
+/// Starts the watch: the game's speed, and every clock if `WOOL_GAME_CLOCK`
+/// asks for it. The layer is given [`steps`], to know a paused title.
 pub fn start() {
-    if !on(std::env::var("WOOL_GAME_CLOCK").ok().as_deref()) {
-        return;
-    }
-    if let Err(error) = std::thread::Builder::new().name("wool-game-clock".into()).spawn(watch) {
+    wool_gpu::title_clocks_with(steps);
+    let every_clock = on(std::env::var("WOOL_GAME_CLOCK").ok().as_deref());
+    if let Err(error) = std::thread::Builder::new().name("wool-game-clock".into()).spawn(move || watch(every_clock)) {
         tracing::warn!(%error, "game clock: the watch could not start");
     }
 }
@@ -104,7 +105,7 @@ fn f32_at(base: usize, rva: usize) -> f32 {
     unsafe { std::ptr::read_volatile((base + rva) as *const f32) }
 }
 
-fn watch() {
+fn watch(every_clock: bool) {
     let base = loop {
         if let Some(base) = crate::runtime::main_image() {
             break base;
@@ -112,40 +113,55 @@ fn watch() {
         std::thread::sleep(Duration::from_millis(500));
     };
     if !this_build(base) {
-        tracing::warn!("game clock: the title's clock step is not where this build has it; WOOL_GAME_CLOCK reads nothing");
+        tracing::warn!("game clock: the title's clock step is not where this build has it; the game's speed is not read");
         return;
     }
-    tracing::info!("game clock: a line every 5 s with the title's game clocks against the real one (WOOL_GAME_CLOCK)");
+    if every_clock {
+        tracing::info!("game clock: a line every 5 s with the title's game clocks against the real one (WOOL_GAME_CLOCK)");
+    }
+    let mut speed = speed::Watch::new(base);
     let mut then = Instant::now();
     let mut frames = wool_gpu::frame::current();
     let mut clocks = CLOCKS.map(|rva| clock(base, rva));
     loop {
-        std::thread::sleep(EVERY);
+        while then.elapsed() < EVERY {
+            std::thread::sleep(speed::SLICE);
+            speed.slice();
+        }
         let now = Instant::now();
         let real = now.duration_since(then).as_secs_f64();
         let frames_now = wool_gpu::frame::current();
-        let clocks_now = CLOCKS.map(|rva| clock(base, rva));
-        let least = f32_at(base, LEAST_STEP);
-        // SAFETY: as in `clock`.
-        let flag = unsafe { std::ptr::read_volatile((base + LEAST_FLAG) as *const u8) };
-        let scales: Vec<String> = (0..7).map(|i| format!("{:.2}", f32_at(base, SCALES + 4 * i))).collect();
-        let each: Vec<String> = CLOCKS
-            .iter()
-            .zip(clocks.iter().zip(clocks_now.iter()))
-            .map(|(rva, (before, after))| line_of(*rva, real, *before, *after))
-            .collect();
         let begun = frames_now.wrapping_sub(frames);
-        tracing::info!(
-            "game clock over {real:.2} s: {begun} frames begun ({:.1} a second); least step {:.2} ms (cap {:.0}), \
-             raise flag {flag}; time scales {}; clocks, game seconds per real second (steps, last step ms): {}",
-            begun as f64 / real,
-            least * 1000.0,
-            if least > 0.0 { 1.0 / least } else { 0.0 },
-            scales.join(" "),
-            each.join(", ")
-        );
-        (then, frames, clocks) = (now, frames_now, clocks_now);
+        speed.window(begun as f64 / real, wool_gpu::frame::cap());
+        if every_clock {
+            let clocks_now = CLOCKS.map(|rva| clock(base, rva));
+            every_clock_line(base, real, begun, &clocks, &clocks_now);
+            clocks = clocks_now;
+        }
+        (then, frames) = (now, frames_now);
     }
+}
+
+/// The line of every clock over `real` seconds with `begun` frames.
+fn every_clock_line(base: usize, real: f64, begun: u64, clocks: &[(u32, u32, f32); 9], clocks_now: &[(u32, u32, f32); 9]) {
+    let least = f32_at(base, LEAST_STEP);
+    // SAFETY: as in `clock`.
+    let flag = unsafe { std::ptr::read_volatile((base + LEAST_FLAG) as *const u8) };
+    let scales: Vec<String> = (0..7).map(|i| format!("{:.2}", f32_at(base, SCALES + 4 * i))).collect();
+    let each: Vec<String> = CLOCKS
+        .iter()
+        .zip(clocks.iter().zip(clocks_now.iter()))
+        .map(|(rva, (before, after))| line_of(*rva, real, *before, *after))
+        .collect();
+    tracing::info!(
+        "game clock over {real:.2} s: {begun} frames begun ({:.1} a second); least step {:.2} ms (cap {:.0}), \
+         raise flag {flag}; time scales {}; clocks, game seconds per real second (steps, last step ms): {}",
+        begun as f64 / real,
+        least * 1000.0,
+        if least > 0.0 { 1.0 / least } else { 0.0 },
+        scales.join(" "),
+        each.join(", ")
+    );
 }
 
 /// One clock's part of the line.

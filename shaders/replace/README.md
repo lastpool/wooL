@@ -13,18 +13,6 @@ names another. The mechanism, the folder's lookup and what it checks: `crates/wo
   `main`).
 - Nothing derived from the title's files goes in this folder beyond what the HLSL itself states.
 
-## Descriptor heap layouts
-
-Include `view_heap_layout.hlsli` for the null slot, title view limit and shared heap view slot. The build
-writes the 1,000,000-slot DXIL to the replacement directory and the 2,097,152-slot DXIL to its
-`heap-2097152/` subdirectory. The loader selects the variant using the active heap size and shares the
-base file's binding declarations with the wide variant. If any installed replacement lacks a usable
-wide variant, the layer uses the 1,000,000-slot heap for the whole run. When packaging a build, copy
-the entire `target/shader-replace/` tree, including the subdirectory and the binding declarations.
-
-Both layouts keep the layer's fixed-size slot shift and stride arrays. Their bounds are independent of
-the descriptor heap layout.
-
 ## The one rule: you replace the code, not the interface
 
 The translation of the program still runs, and the host builds its root signature, fills its user data and
@@ -52,7 +40,7 @@ s0..s-1 space0
 To see it before writing anything, put the translator's own output for the program in a folder of its own under the
 replacement's name (it is saved by `WOOL_SHADER_SAVE=<dir>` as `<hash>.<stage>.dxil`) and translate the
 program's console container offline
-with that folder named: `WOOL_SHADER_REPLACE=<folder> wooL translate <hash>.<stage>.cdxil
+with that folder named: `WOOL_SHADER_REPLACE=<folder> wool translate <hash>.<stage>.cdxil
 --pipelines --list`. The translated program's DXIL, disassembled, shows how it
 reads each binding.
 
@@ -76,7 +64,7 @@ the program reads, the title's root parameter, its type and the dword within it:
 | `Other(256)` | the view-heap slot of the copies of title memory (`t254`) |
 | `Other(257)`, `Other(258)` | low and high 32 bits of the title address of the buffer view at that dword of that table |
 | `Other(259)` | the bytes (0 to 15) the raw view bound for that root view begins before the title's address: add it to every byte offset through that view |
-| `Other(260)` | the first thread group in x of this part of a dispatch: a 1-D dispatch of more than 65,535 groups runs in parts; add it to `SV_GroupID.x` |
+| `Other(260)` | the first thread group in x of this part of a dispatch: a 1-D dispatch of more than 65,535 groups runs in parts; add it to `SV_GroupID.x`. A program in `PAIRED` (`crates/wool-gpu/src/shader_replace.rs`) finds its top bit set when each of its groups, counted with this base, does the console's groups 2g and 2g + 1 |
 | `Other(261)` + k | not read: names the structure view whose host top level is bound at `t<248+k>` (a substituted walk's, or a declared one: "Ray tracing") |
 
 A dword not in the list is not filled. Constant numbers: `wool_shader::emit::USER_*`,
@@ -133,7 +121,7 @@ The layer's own registers in `space1`, bound only when the translation declares 
 
 | Register | What |
 |---|---|
-| `t255` | per view-heap slot, the bytes per element of the buffer view there (`SLOT_STRIDES`); bits 30 and 31 mark a typed view of an integer format (`VIEW_SIGNED`, `VIEW_INTEGER`), so a stride is the dword `& 1073741823u` (`VIEW_STRIDE_BITS`) |
+| `t255` | per view-heap slot, the bytes per element of the buffer view there (`SLOT_STRIDES`) |
 | `t253` | per view-heap slot, the bytes (0, 4, 8, 12) the raw buffer view there begins before the console's view (`SLOT_SHIFTS`) |
 | `t254`, `u253` | title memory by address: the directory of 64 KiB pages and the fault notes (`SLOT_MEMORY`, `SLOT_FAULTS`; `emit/shader.rs`) |
 | `t252` | the lists of host view slots view tables are read through (`SLOT_TABLES`; "Descriptors") |
@@ -153,7 +141,9 @@ samplers from the console's sampler words. One the translation uses for comparis
 - **Compute.** The host dispatches one group per console group, as many as the console asks (`SV_GroupID`
   is the console's group, plus `Other(260)` in x where listed). Keep the console's group size
   (`[numthreads]` of the translated program) unless the program is written to do one console group's work
-  with another. Host waves are 32 lanes on this card; `[WaveSize(64)]` needs a host that supports it.
+  with another. A program whose group does several console groups' work goes into `MERGED`
+  (`crates/wool-gpu/src/shader_replace.rs`), and the host then dispatches that many times fewer: without it
+  the groups past the work are started only to leave. Host waves are 32 lanes on this card; `[WaveSize(64)]` needs a host that supports it.
 - **Vertex, pixel, mesh.** The signatures must be the translated program's: the same semantics, indices,
   registers, masks and component types (the input layout and the other stage are the title's and the
   translator's). Pixel outputs are plain 32-bit values. A mesh program keeps the console's lanes per group,
@@ -197,11 +187,7 @@ RayQuery<RAY_FLAG_NONE> q; q.TraceRayInline(scene, flags, mask, ray); ...
   (`RaytracingAccelerationStructure s = ResourceDescriptorHeap[i]`). A title slot holding a structure view shows
   the host top level at that view's address there, or the empty top level while there is none
   (`crates/wool-gpu/src/rt.rs`). Each bind of such a program keeps what those slots show for its list.
-  Index only slots the title wrote with a structure view: any other slot holds another kind of view. An index
-  read from memory can name any slot, so test it first with `shows_structure` (`trace_shadow_rays.hlsli`): the
-  slot's dword in `t253` (`view_shifts`) is `SHIFT_STRUCTURE` (0x80) only while the slot shows a host structure.
-  A slot holding another view, traced, sent AMD RDNA 2's walk to an address of no allocation (page fault or GPU
-  hang at the world's first frames).
+  Index only slots the title wrote with a structure view: any other slot holds another kind of view.
 - A candidate loop (the loop over a query's `Proceed()` that runs the title's code for a non-opaque candidate)
   stops where the console's walk at that site stops: it counts its passes and tests the count against the cap
   the walk tests, with the walk's comparison (a dword the program loads from its constants, or a literal in
@@ -280,9 +266,7 @@ and `.interface` files there (`apps/wool/build.rs`, which says when a file is co
 dxc and flags), so `cargo build` of the program is enough and a file that fails fails the build. A launch
 refuses a source changed since the build. One file by hand, into a folder of one's own:
 dxc with the build script's flags (validated, so the container's digest is set, and
-reflection stripped). The build compiles with `-enable-16bit-types`: a replacement that uses `float16_t` (or another
-16-bit type) needs the device's native 16-bit shader operations (`D3D12_OPTIONS4.Native16BitShaderOpsSupported`),
-and on a device without them it is refused at its program's first use and the translation runs. A container compiled without
+reflection stripped). A container compiled without
 validation (`-Vd`, digest zero) is accepted: the layer sets the digest native D3D12 checks and says so in the
 log line.
 
@@ -300,9 +284,7 @@ log line.
 - `shader does not translate: its replacement's interface is made from the console layout and its .interface
   file`, with that interface, before `shader replaced`, for a program that does not translate.
 - `shader replacement refused: it binds <binding>, which the host does not declare` at the program's first
-  use, or `it declares structure view k at ..., the translation at ...`, or `it uses native 16-bit types (float16_t)
-  and the host device has no native 16-bit shader operations` (after the startup warning `host device: no native
-  16-bit shader operations`): the translation runs instead.
+  use, or `it declares structure view k at ..., the translation at ...`: the translation runs instead.
 - Diagnostics report: in `host ray tracing, query programs per frame`, per program
   with declared views, `(a replacement with declared structure views)` and its views bound to a host top level,
   to the empty one, and its dispatches dropped before the host side was ready.

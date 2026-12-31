@@ -13,33 +13,29 @@
     // deciding the extra depth samples, the flag-word epilogue at 0x54b4-0x555c) are the
     // whole console wave's with no exchange.
     (0x804b342cb4b9d1e9, Rule::LanePairs),
-    // Ten more tiled shadow variants of MiscCB's kind (`CS_ShadowRenderTiledMisc*` and
-    // `CS_ShadowRenderTiledCascadesAlpha*`): two or four console waves to a group, no LDS, no
-    // `s_barrier`, and like MiscCB no code that moves values between lanes (no DPP rows, no
-    // `v_permlanex16_b32`, `v_readlane_b32` or `v_writelane_b32`). Their wave-wide values are
-    // MiscCB's kinds: the first lane's tile word, and `s_bcnt1_i32_b64` counts of the wave's
-    // lanes: "some lane's sample is below 0" before the extra depth samples (`65de` 0x2aac /
-    // 0x4cc0, `31d7` 0x40b4 / 0x788c, `ab54` 0x4ec4, `b4b0` 0x4214 / 0x7fc8 / 0xb840 /
-    // 0xf5e0, `d7db` 0x4f84), "every lane's weights are 1.0" in the see-through ones (`31d7`
-    // 0x16bc / 0x4e94, `ab54` 0x17d0, `d7db` 0x1860), and "some lane has it set" before the
-    // first lane sets bit 14 of the tile's word (`ab54` 0x9c08, `d7db` 0x13308). Without the
-    // rule three of them (`b4b0`, `abd7`, `d7db`) come out as approximate local waves, each
-    // half-wave counting its own 32 lanes, and the other seven in MiscCB's stripped form.
-    // For the three of see-through casters without PPPC (`ab54`, `31d7`, `1d44`) that form
-    // stands on an RTX 4070 SUPER (Proton) as 16 x 16-pixel stair steps where their tiles
-    // meet the others' (an arm against a deck, the edge of a head), gone in lane pairs
-    // (#2549). All ten stay in `STRIPPED_GONE`, as MiscCB does: should lane pairs ever refuse
-    // one, its stripped form keeps its marks.
+
+    // These ten unreplaced tile writers have independent console waves and no guest LDS.
+    // Keep paired lanes for their 64-lane ballots without block-wide rendezvous.
+    // Preserve the guarded stripped fallback if pairing is ever refused. The six
+    // previously changed by #432 deliberately retain their separate policy.
+    (0xab5455fc6abb804f, Rule::LanePairs), // CS_ShadowRenderTiledCascadesAlpha
+    (0x31d703207b51549a, Rule::LanePairs), // CS_ShadowRenderTiledMiscAlpha
+    (0x1d44a723bdebbf27, Rule::LanePairs), // CS_ShadowRenderTiledMiscHairAlpha
     (0x65de113e23fa4fdd, Rule::LanePairs), // CS_ShadowRenderTiledMisc
     (0x466ec41d3f9d24c0, Rule::LanePairs), // CS_ShadowRenderTiledMiscPPPC
     (0x56f3bf2d9388e5a7, Rule::LanePairs), // CS_ShadowRenderTiledMiscCBPPPC
-    (0x31d703207b51549a, Rule::LanePairs), // CS_ShadowRenderTiledMiscAlpha
     (0x240cb516c1af0bc3, Rule::LanePairs), // CS_ShadowRenderTiledMiscHair
-    (0x1d44a723bdebbf27, Rule::LanePairs), // CS_ShadowRenderTiledMiscHairAlpha
     (0xb4b0427232707598, Rule::LanePairs), // CS_ShadowRenderTiledMiscHairPPPC
     (0xabd7a22106898c66, Rule::LanePairs), // CS_ShadowRenderTiledMiscHairAlphaPPPC
-    (0xab5455fc6abb804f, Rule::LanePairs), // CS_ShadowRenderTiledCascadesAlpha
     (0xd7db57731ada919b, Rule::LanePairs), // CS_ShadowRenderTiledCascadesAlphaPPPC
+
+    // Adapted from @frizzynero (nerofrizzy/Whiskey v0.1.1).
+    // CS_ShadowRenderTiledCascadesAlphaCB and CS_ShadowRenderTiledCascadesCB, two of the six
+    // #432 routes, moved to paired lanes like the ten above: the sun's tiled shadows. The
+    // stripped form meets at 144 group barriers a pass (128 threads); paired lanes at 1
+    // (64 threads, two console lanes each). Reversed via WOOL_PAIRED_SHADOWS=0.
+    (0x922e1d0ee1e19a85, Rule::LanePairs), // CS_ShadowRenderTiledCascadesAlphaCB
+    (0xbe6ce5d849d51127, Rule::LanePairs), // CS_ShadowRenderTiledCascadesCB
 
     // CS_GenerateShadowMasks_HairOnly (8 x 8 threads: one 8 x 8-pixel tile per console wave).
     // The wave is the tile, and its 64 lanes are also 64 workers on a list:
@@ -58,11 +54,18 @@
     // by lanes 32-63 against entries 32-63 only, and two paths through one tile.
     (0x0a5ecfee6b79e13b, Rule::WaveWide),
     // CS_GenerateShadowMasks and CS_GenerateShadowMasks_Raytraced: the wave-wide values of
-    // CS_GenerateShadowMasks_HairOnly (0a5ecfee6b79e13b) at other offsets (the list loop's step
-    // of 64 at 0x7598 / 0x7530, the first-lane atomics from 0x77fc / 0x776c, ends at 0x7c20 /
-    // 0x7b90).
+    // CS_GenerateShadowMasks_HairOnly (0a5ecfee6b79e13b) at other offsets.
     (0xbc76_c37f_9fa3_672b, Rule::WaveWide),
     (0x12b0_005a_30bc_18a9, Rule::WaveWide),
+    // CS_GenerateShadowMasksHairOnly_SampleHairScreenSpace and
+    // CS_GenerateShadowMasks_SampleHairScreenSpace: the same 8 x 8 tile reductions and
+    // first-lane atomic epilogue as CS_GenerateShadowMasks_HairOnly (0a5ecfee6b79e13b).
+    // 0x2889 took lane pairs before (sister #67/#88, list below): two console lanes
+    // a host thread doubled the live registers (18,634 insts, peak 317) and spilled on NVIDIA;
+    // WaveWide drops it to 10,268 insts, peak 184, with the idle-LDS guard (`idle_lds_reads.rs`).
+    // Adapted from NEAT v0.2.0 (clemthohere/NEAT-Xbox-compatibility-layer, 0a8b11c), GPL-3.0-or-later.
+    (0x888a_f37a_584a_cf98, Rule::WaveWide),
+    (0x2889_c213_28c6_9e58, Rule::WaveWide),
     // CS_ProjDecalResolve_Vectorized (64 x 1 x 1: an 8 x 8 pixel tile). 0x398: s80 is the
     // number of lanes inside the target (`s_bcnt1_i32_b64` of EXEC after the bounds test).
     // Each round of the decal loop (0x1c30) takes the lowest decal of every lane's own mask
@@ -234,6 +237,12 @@
     // bounded by its code, whatever the data: four rounds (s8 from 0 at 0x194, `s_cmp_gt_i32
     // s8, 3` at 0x4c8). The program's only end is at 0x960, after the last exchange.
     (0x2cc4_c197_ee29_e291, Rule::ConsoleBranches),
+    // CS_Tiling_Generate_Alpha, CS_Tiling_Generate_Water and CS_VolumePortalTiling_Generate:
+    // sibling 64-lane tile generators sharing CS_Tiling_Generate_Opaque's wave-wide LDS /
+    // append control flow. Adapted from NEAT v0.2.0 (0a8b11c), GPL-3.0-or-later.
+    (0xa14c_1da4_be7b_9837, Rule::ConsoleBranches),
+    (0x5e7c_d6d3_557a_6c35, Rule::ConsoleBranches),
+    (0xac11_be2c_8599_804e, Rule::ConsoleBranches),
     // TV_Tiled_LocalLights (8 x 8 x 1: one console wave, one 8 x 8-pixel tile). Wave-wide
     // values: the tile's sums over all 64 lanes (0x580-0x700 and 0x4c80-0x4d14: DPP rows of
     // `v_add_f32`, `v_permlanex16_b32`, `v_readlane_b32` of lanes 32 and 0). The skip at
@@ -258,18 +267,82 @@
     // this program's group grid, one host wave's tiles of one list, differing from frame to
     // frame. Under vkd3d-proton the same form lost none.
     (0x1aa2_47ed_3653_b616, Rule::LocalWaves),
-    // The next two are vodka's (#468, from tequila 94e3ef88); the offsets are its reading.
-    // CS_RTConstantCostShadowsTileClassificationNormalCones: the tile classifier of the
-    // constant-cost ray-traced local shadows (`rt_local_shadows` medium and above), a thread
-    // to 2 x 2 tiles of 8 x 8 pixels. With no rule it is built in the form where each host
-    // wave stands for its own 32 lanes: its first-lane reads at 0x2510-0x252c are not the
-    // allocation idiom's, so `LocalWaves` cannot hold it either.
-    (0x2620_6188_6907_2a85, Rule::WaveWide),
-    // CS_TraceShadowRays_ScreenSpaceOnlyFullRes (8 x 8 threads: one 8 x 8-pixel tile per
-    // console wave), the screen-space shadow rays. The branches at 0x1308-0x1330 go by
-    // `s_bcnt1_i32_b64` of VCC: "some pixel of the tile needs a ray" or "every pixel is below
-    // the cut-off" chooses the path of the whole tile. Each host wave on its own chooses for
-    // its four rows alone, and the shadow comes out in 8 x 4 blocks where the halves differ.
-    // Its LDS[0] read is in `IDLE_LDS_READS`.
+
+    // megafist-dragon, base #468, via engine commit 94e3ef88; paired-lane route
+    // adapted from @frizzynero (nerofrizzy/Whiskey v0.1.1), reversible via WOOL_PAIRED_SHADOWS=0.
+    // CS_RTConstantCostShadowsTileClassificationNormalCones (8 x 8 threads, one console wave): the
+    // classifier of the constant-cost RT local shadows (`rt_local_shadows` medium and above), one
+    // thread per 2 x 2 tiles (16 x 16 render pixels). Without a rule it comes out in the per-half-wave
+    // form on 32-lane hosts (its waterfall reads at 0x2510-0x252c fail the allocation-idiom check).
+    (0x2620_6188_6907_2a85, Rule::LanePairs),
+    // CS_TraceShadowRays_ScreenSpaceOnlyFullRes (8 x 8 threads: one 8 x 8-pixel tile per console
+    // wave), same path. 0x1308-0x1330: `s_bcnt1_i32_b64` of VCC choose the whole tile's path ("some
+    // pixel needs a ray", "every pixel is below the cut-off"); a half-wave would choose for its four
+    // rows alone. Measured 2026-12-17 (Wave32 NVIDIA, dxil.dll-valid): WaveWide 8695 insts,
+    // 40 barriers (none in a loop), peak 132 live SSA. LanePairs: 15670 insts, peak 207.
     (0xeb9a_057a_81d1_8c42, Rule::WaveWide),
+
+    // VGLALALA's RDNA fork #39 (c72843e4).
+    // CS_RayPrePass_Opaque_SSR and CS_RayPrePass_Alpha, the screen-space reflections' ray
+    // pre-passes (car paint, glass). Run stripped on a host of 32-lane waves, their masks came
+    // out in 4x4 stair-steps: small square blocks in reflections. Run as the console runs them,
+    // every skip kept and the two host waves exchanging, the squares were gone (frontier
+    // 96e6ddc, wool PR #4059; via SousaTrashBin's fork 959b4f0).
+    // These two are not the glasses/elevator stall. Measured offline on 2026-12-17 against
+    // shaders.rpf, on a Wave32 NVIDIA host, with every form passing dxil.dll validation (DXIL
+    // as dxc -dumpbin shows it):
+    //   Opaque_SSR  WaveWide      3631 insts, 278 PHIs, 14 barriers, peak 144 live SSA
+    //               LanePairs     9600 insts, 769 PHIs,  0 barriers, peak 255
+    //               WaveWideMade  2935 insts, 188 PHIs,  6 barriers, peak 123
+    //   Alpha       WaveWide      1252 insts,  73 PHIs, 13 barriers, peak  95
+    //               LanePairs     2473 insts, 163 PHIs,  0 barriers, peak 161
+    //               WaveWideMade  1600 insts,  66 PHIs, 15 barriers, peak 112
+    // Under WaveWide no barrier is inside a loop. The loops are a 4-tap load (Alpha), a 4-try
+    // GGX importance-sample retry and the per-lane screen-space march (Opaque_SSR, 81 insts a
+    // step, two `sampleLevel` and one `textureLoad`, 5 loop PHIs). That is not the ShadowMasks
+    // case of `local_wave_body.rs` (~1,249 PHIs, 194 barriers, 52 loop PHIs). LanePairs carries two
+    // console lanes per thread and reaches the register cliff. Their cross-wave values are
+    // the tile's ray-count allocations (DPP and `v_permlanex16` sums, `v_readlane` 32/0, a
+    // first-lane `buffer_atomic_add`), which need all 64 lanes, so no part of them belongs in
+    // `LOCAL_WAVE_BODY`.
+    (0x7168_dd78_1ca7_efb9, Rule::WaveWide), // CS_RayPrePass_Opaque_SSR
+    (0xd2b1_69b8_2f67_ec5b, Rule::WaveWide), // CS_RayPrePass_Alpha
+    // The other four CS_RayPrePass_* variants (Opaque, Alpha_SSR, Water, Water_SSR: car paint,
+    // storefront glass, water) share the same post-loop 8 x 8 Wave64 bitmask reduction (DPP +
+    // `v_permlanex16_b32` + `v_readlane_b32` x2 + `s_ff1_i32_b64`) and the same 3 LDS ops;
+    // stripped on 32-lane hosts their masks came out in the same stair-step squares (e.g.
+    // storefront glass at reflection_quality=medium with Alpha_SSR). Adapted from NEAT v0.2.0
+    // (clemthohere/NEAT-Xbox-compatibility-layer, 039aec7), GPL-3.0-or-later.
+    (0xfd83_93c7_f4e0_e3da, Rule::WaveWide), // CS_RayPrePass_Opaque
+    (0xedb8_e662_37fc_38e6, Rule::WaveWide), // CS_RayPrePass_Alpha_SSR
+    (0x0494_59e0_c78e_0d50, Rule::WaveWide), // CS_RayPrePass_Water
+    (0x1127_6d0c_8bbe_180a, Rule::WaveWide), // CS_RayPrePass_Water_SSR
+    // CS_ResolveVolumetrics and CS_MaterialTilesInitial: 64-lane tile-wide reductions and
+    // classification that split across host half-waves without WaveWide. 0xbad0 took lane
+    // pairs before (4,898 insts, peak 103; WaveWide drops it to 2,069 insts, peak 53); its
+    // idle LDS reads keep their guard (`idle_lds_reads.rs`, #3531 / #2410). Adapted from NEAT
+    // v0.2.0 (0a8b11c), GPL-3.0-or-later.
+    (0x89ed_0b98_1f99_573c, Rule::WaveWide), // CS_ResolveVolumetrics
+    (0xbad0_1f53_f532_48e5, Rule::WaveWide), // CS_MaterialTilesInitial
+    // LMB (GPL-3.0-or-later), #67 and #88. Preserve whole-wave
+    // allocation, visibility and rank calculations on 32-lane hosts.
+    // (0x2889_c213_28c6_9e58 and 0xbad0_1f53_f532_48e5 moved to Rule::WaveWide above.)
+    (0x0c02_8454_b585_43f0, Rule::LanePairs),
+    (0x2809_db6c_31de_483d, Rule::LanePairs),
+    (0x369c_be90_6ea7_2764, Rule::LanePairs),
+    (0x5567_9a05_4764_9d0b, Rule::LanePairs),
+    (0x5dc3_b259_8662_2949, Rule::LanePairs),
+    (0x89d0_8e56_1897_d4e5, Rule::LanePairs),
+    (0x9d1d_228b_02e5_6a96, Rule::LanePairs),
+    (0xa64f_464c_720e_baed, Rule::LanePairs),
+    (0xa929_1095_52ce_1e84, Rule::LanePairs),
+    // CSVegetationPtFxOBBGpuSpawn
+    (0xe75a_b410_050a_e3e0, Rule::LanePairs),
+    (0xfd46_5200_3220_8bed, Rule::LanePairs),
+    // Submerged volume transmission with one console wave per 8x8 group
+    (0x926c_46ba_b3b8_6bd6, Rule::WaveWideMade),
+    // ptfx_CS_PreRenderSprite
+    (0xc9da_71da_40af_2e28, Rule::WaveWideMade),
+    // CS_Emit_Static_Cylinder
+    (0xdf3c_f10a_274e_26ca, Rule::WaveWideMade),
 ]

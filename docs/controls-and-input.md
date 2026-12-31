@@ -4,7 +4,7 @@
 
 ## 1. Mouse & Keyboard (`WOOL_CONTROLS=auto|mnk|pad`)
 
-wooL reads the mouse with Raw Input (`WM_INPUT`): mouse camera look, mouse triggers, scroll-wheel cycling, PC keyboard key-cap prompts, and customizable `controls.ini` keybinds, on top of keyboard-as-gamepad buttons.
+The stock build only supported keyboard-as-gamepad buttons with no mouse input. Our **Enhanced Fork (v2+)** adds Raw Input (`WM_INPUT`) mouse camera look, mouse triggers, scroll-wheel cycling, PC keyboard key-cap prompts, and customizable `controls.ini` keybinds.
 
 ### Capturing & Releasing the Mouse
 - In `auto`, an active physical controller takes priority. Keyboard/mouse mapping returns after the last active pad has been idle for 300 ms, or immediately when it disconnects. `mnk` keeps the configured bindings available regardless of past controller input.
@@ -14,63 +14,106 @@ wooL reads the mouse with Raw Input (`WM_INPUT`): mouse camera look, mouse trigg
 
 ### Default PC Keyboard & Mouse Bindings
 
-| Action | Default Key / Mouse Button | Controller Equivalent |
+| Action | Default Key / Mouse Button | Xbox Equivalent |
 |---|---|---|
 | **Move / Steer** | `W` `A` `S` `D` | Left Stick |
 | **Camera Look / Aim** | **Mouse Movement** *(or `I` `J` `K` `L`)* | Right Stick |
-| **Shoot / Accelerate (Gas)** | **Left Mouse Button** *(or `X`)* | Right Trigger (`RT`) |
-| **Aim / Brake / Reverse** | **Right Mouse Button** *(or `Z`)* | Left Trigger (`LT`) |
-| **Sprint** | `Left Shift` | `A` |
+| **Shoot** | **Left Mouse Button** | Right Trigger (`RT`) |
+| **Aim** | **Right Mouse Button** | Left Trigger (`LT`) |
+| **Gas / Brake** (keyboard driving) | `W` / `S` | `RT` / `LT` |
+| **Sprint** | `Shift` | `A` |
 | **Confirm / Accept** | `Enter` | `A` |
-| **Jump / Handbrake** | `Space` | `X` |
+| **Jump** | `Space` *(or `X`)* | `X` |
+| **Handbrake** | `Space` | `A` |
 | **Reload / Cancel / Back** | `R` / `Backspace` | `B` |
 | **Enter / Exit Vehicle** | `F` | `Y` |
 | **Interact / Context** | `E` | D-Pad Right |
 | **Weapon Wheel** | `Tab` / **Mouse Side Button 4** | Left Bumper (`LB`) |
 | **Take Cover** | `Q` / **Mouse Side Button 5** | Right Bumper (`RB`) |
-| **Cycle Weapons / D-Pad Left-Right** | **Mouse Scroll Wheel** | D-Pad Left / Right |
-| **Crouch / Stealth** | `Left Ctrl` | Left Stick Click (`L3`) |
+| **Next / Previous Weapon** | **Mouse Scroll Wheel** | — |
+| **Crouch / Stealth** | `Ctrl` | Left Stick Click (`L3`) |
 | **Look Behind** | `C` / **Middle Mouse Click** | Right Stick Click (`R3`) |
-| **Focus / Special** | `CapsLock` *(default; configurable as `focus` in `controls.ini`)* | Left + Right Stick Click (`LS+RS`) |
-| **Phone / D-Pad** | `1` `2` `3` `4` *(or Arrow Keys)* | D-Pad Up / Down / Left / Right |
+| **Focus / Special** | `CapsLock` | Left + Right Stick Click (`LS+RS`) |
+| **Quick Throw / Detonate** | `G` | — |
+| **Switch Shoulder** (aiming on foot) | `X` | — |
+| **Dive** (swimming) | `Ctrl` | — |
+| **Horn / Headlights** (driving) | `N` / `H` | `L3` / — |
+| **Aircraft: yaw / nose down, up / landing gear** | `Q` `E` / `Shift` `Ctrl` / `G` | `X` `B` / Left Stick / `L3` |
+| **Mouse on the right stick** (minigames) | hold `Alt` | Right Stick |
+| **Phone / D-Pad** | Arrow Keys *(or `1` `2` `3` `4`)* | D-Pad Up / Down / Left / Right |
 | **Camera Mode / View** | `V` | View / Select |
 | **Pause / Map** | `Esc` / `P` / `M` | Menu / Start |
 | **wooL Settings Menu** (called the `F1` menu in these docs) | **`Ctrl+F1`** / **`Shift+F1`**, or the pause menu's **wooL Settings** row | `View` + `Menu`, or `LB` + `RB` + `View`; or the pause menu's **wooL Settings** row |
 | **First-person view** (on / off) | **`F1`** or **`F3`** | A short click of the Right Stick (`R3`, under ¼ s); a longer hold stays Look Behind |
 | **wooL Performance Overlay** | **`F2`** | — |
+| **Problem report** (a folder in `reports\`) | **`F9`** | — |
 | **Borderless Window Toggle** | **`Alt + Enter`** | — |
 
-### Controls profiles
-`F1` → Controls starts with a **Controls profile** row. **Modern PC (default)** is the built-in layout above (the ini names follow the controller's buttons: `sprint` is A, `jump` is X, `crouch` is L3). **Classic PC** maps traditional PC action-game keys onto the title's Default pad scheme so the in-game *effects* match: `Shift` runs (L3, not A), `Space` jumps (A, not X), `Ctrl` crouches (B, not L3), `F`/`E` interact or enter (Y), `Q` takes cover (RB), `Tab` is the loadout (LB), `C` looks behind (R3), `Caps Lock` is Focus, `Mouse3`/`B` melee (X), `V`/`M` the map (View), `T` the phone, and — in a vehicle — `G` horn (L3), `Q` radio / vehicle menu (D-pad Left), `H` headlights (B), `Space` handbrake (A); in an aircraft's pilot seat the flight keys (below); `Mouse4` / `Mouse5` held for the puzzle drag (below). A `profile = classic` file written before those keys existed stays Classic PC and takes them at the next start. Picking a preset replaces every binding (sensitivity and the other options stay); changing even one binding turns the profile into **Custom**. It is saved as `profile = modern|classic|custom` in `controls.ini`; a file without that line is Modern PC when it binds nothing, Classic PC when it holds exactly that layout, and Custom otherwise, so existing files keep working unchanged. This Classic PC mapping is for the title's **Default** control scheme (not Classic).
+### Which file your keys are in
+**`controls.ini`**, in the `wooL\` folder, is the one file with your keys and mouse options, the same as in every version up to 0.1.4. `F1` → Controls and the launcher's Keys page change it, you can edit it by hand while the game runs (it is taken within a second), and an update never touches it.
+
+| Files there | What plays |
+|---|---|
+| `controls.ini` | It, all of it |
+| `controls.ini` and `bindings.ini` | `controls.ini`. `bindings.ini` is not read, so the two can never disagree |
+| `bindings.ini` alone | Its keys are written into a new `controls.ini` once; that counts from then on, and `bindings.ini` stays as it is |
+| Neither | The defaults above. `controls.ini` is made at your first change |
+
+A `controls.ini` from 0.1.4 or before is read as it was meant there: what you changed stays yours (keys, both sensitivities, the wheel's direction, the inverted axis, the camera), and what you left alone has the default of this version. The first change from the menu or the launcher adds `version = 2`: from then on each line says exactly what it says, and lines of old defaults become comments. Your own comments stay, and 0.1.4 can still read the file; `keyboard_driving` and `vehicle_auto_center` are always written out, because 0.1.4 has them the other way round when there is no line.
+
+**A key you give to something else does only that.** Several actions have a key now that they did not have in 0.1.4 (horn, headlights, quick throw, switch shoulder, dive, the aircraft's keys), and some have a second one. Such a default key goes away where you gave it to another action. To have it on both, choose it for both. The same goes for wooL's own keys while you play: `F5` (the keys as on foot in any seat), `F6` (frees the mouse pointer), `F4` (the camera's auto-center in a vehicle), `[` and `]` (mouse sensitivity) and `F9` (problem report).
+
+**Shoot and aim** have a mouse button and, if you like, a key beside it. A new mouse button takes the place of the old one, so for a left-handed mouse give shoot `Mouse2` and aim `Mouse1`; aiming at the wheel goes with it (`vehicle_aim` in the file sets it apart).
+
+With `WOOL_MNK_BINDINGS` set to a file of the `bindings.ini` kind, that file plays instead and the menu cannot change the keys.
+
+### Key layouts
+`F1` → Controls → **Key layout**. **Modern PC (default)** is the layout above; its buttons follow the control scheme chosen in the game's own settings, whichever it is (so there is no separate layout for the shooter schemes). **Classic PC** maps traditional PC action-game keys onto the title's **Default** scheme so the in-game *effects* match: `Shift` runs (L3, not A), `Space` jumps (A, not X), `Ctrl` crouches (B, not L3), `F`/`E` interact or enter (Y), `Q` takes cover (RB), `Tab` is the loadout (LB), `C` looks behind (R3), `Caps Lock` is Focus, `Mouse3`/`B` melee (X), `V`/`M` the map (View), `T` the phone, `G` walks, and — in a vehicle — `G` horn, `Q` radio / vehicle menu, `H` headlights, `Space` handbrake; in an aircraft's pilot seat the flight keys (below); `Mouse4` / `Mouse5` held for the puzzle drag (below). Picking a layout replaces every key and keeps the options; changing a single key makes it **Custom**. With other keys for the buttons on foot than Modern PC's, each key presses the button it is named for, as in 0.1.4; `auto_pad_layout = 1` or `0` in the file says it yourself.
+
+**Mouse & keyboard** in the same tab turns them off and on while you play; off, only the controller works. With **Controls** set to **Keyboard & mouse** they are always on, whatever the switch says.
+
+### Buttons in the `F1` menu
+| Row | Xbox / PlayStation | Keyboard |
+|---|---|---|
+| A value out of several (with arrows) | Left / right on the D-pad or stick | `Left` / `Right` |
+| A switch, on or off | `A` / Cross | `Enter` |
+| Something to be done (a key, export, import, reset, preset) | `A` / Cross | `Enter` |
+| Back to the default, any row that has one | `X` / Square | `Space` |
+
+The other buttons do nothing to the row. The line at the bottom of the menu names the ones that count for the row you are on.
+
+### Saving changes on leaving the menu
+Most options take effect at once. Those that make the game build its picture's resources again (the upscaler and its mode, shadows, hair, fog, ground and so on) change in the menu only and get a pink dot; the note on the right says so. Leaving the menu with such a change asks **Save changes?**: **Yes** writes them to `settings.ini` and applies all of them together, behind a page that says so for a moment; **No** puts back every option changed since the menu was opened, those that took effect at once too (key bindings and NVIDIA's shader heap stay). Options for the next start are saved at once.
+
+Options that wait for the next start (the resolution, HDR, Max Ray Tracing and so on) are kept at once and get a pink dot too. Leaving the menu with one of them changed asks **Restart the game now?** and names them; the cursor stands on **No**. **Yes** ends the game as its own exit does, the launcher makes the shaders the change needs and starts the game again; progress since the last save is lost. **No** keeps the choice for the next start and is not asked again until another such change. After **Save changes?** where there are changes of both kinds. Only with the launcher open: a game started by a script or by `wool.exe` itself shows the dot alone.
 
 ### Sharing `F1` settings (export / import)
-`F1` → General → **Export settings** writes every `F1` setting to `wool-settings-export.ini` beside `settings.ini` and shows it in Explorer; **Import settings** (same tab) reads such a file chosen in the Windows file dialog and applies it through the menu's own save. The file has `[wool-settings]` (`format`, `version = 1`), `[settings]` (the `settings.ini` options), `[menu]` (the menu's own options and start options) and `[controls]` (profile, mouse options, keyboard driving and, for a Custom profile, every binding). Unknown keys are ignored; invalid values are skipped, and the result line says how many were applied, skipped and ignored and whether some wait for the next start. Never exported or imported: folders and paths (`pipeline_cache_dir`, anything `*_dir` / path / DLL / device-like), and the memory budgets (`stream_budget`, `card_budget`), which depend on the machine. An option fixed by an environment variable or the command line is skipped.
+`F1` → General → **Export settings** writes every `F1` setting to `wool-settings-export.ini` beside `settings.ini` and shows it in Explorer; **Import settings** (same tab) reads such a file chosen in the Windows file dialog and applies it through the menu's own save. The file has `[wool-settings]` (`format`, `version = 1`), `[settings]` (the `settings.ini` options), `[menu]` (the menu's own options and start options) and `[controls]` (the layout, mouse options, keyboard driving and every key; an export of 0.1.4 is read as it was meant there). Unknown keys are ignored; invalid values are skipped, and the result line says how many were applied, skipped and ignored and whether some wait for the next start. Never exported or imported: folders and paths (`pipeline_cache_dir`, anything `*_dir` / path / DLL / device-like), and the memory budgets (`stream_budget`, `card_budget`), which depend on the machine. An option fixed by an environment variable or the command line is skipped.
 
-### Optional Vehicle Controls (off by default)
-- **Keyboard driving** (`keyboard_driving = 1` in `controls.ini`, or `WOOL_KEYBOARD_DRIVING=1`): in the driver's seat (not aircraft), `W` / `S` are gas / brake, `Shift` / `Ctrl` lean, and the right / left mouse buttons are `LB` / `RB`.
-- **No vehicle camera auto-center** (`vehicle_auto_center = 0`, or `WOOL_VEHICLE_AUTO_CENTER=0`): in a vehicle the camera stays where you left it.
+### Vehicles
+- **Keyboard driving** (on; `keyboard_driving = 0` turns it off): in the driver's seat (not aircraft), `W` / `S` are gas / brake, `Shift` / `Ctrl` lean, and the mouse buttons that shoot and aim on foot do so here.
+- **Camera auto-center** (`vehicle_auto_center`, `auto`): the camera goes back behind the vehicle 1.5 s after the mouse moved it; `0` leaves it where you put it, `1` is the game's own. `F4` goes round the three while you play (`Alt+F4` still closes the game). It counts with a controller alone too, and with **Mouse & keyboard** off.
+- **Horn / radio / headlights** (`horn = N`, `radio_wheel`, no key, `headlights = H`): while driving, hold to sound the horn, send D-pad Left (the indicator / vehicle menu at the wheel), or toggle the headlights. The horn's and the radio's key do only that at the wheel.
+- **Pilot-seat keys** (`flight_*`): `Q` / `E` yaw, `Shift` / `Ctrl` nose down / up, `G` landing gear; `W` / `S` are then throttle / climb and brake / descend, `A` / `D` roll, `Space` fires. `flight_throttle_up/down`, `flight_roll_left/right` and `flight_fire` add keys of your own for those. Give nose down and up to `W` and `S` themselves, as Classic PC does, and those stay on the stick, with the throttle on `Num+` / `Num-` and the mouse buttons. A key bound to flying does only that while flying. NumLock must be on for the numpad keys. `flight_mouse = 1` flies pitch / roll with the mouse, by your `sensitivity`, instead of turning the camera.
 
-- **Horn / radio / headlights** (`horn = G`, `radio_wheel = Q`, `headlights = H` in `controls.ini`; unbound by default): while driving with `keyboard_driving` on, hold to sound the horn (`LS`), send D-pad Left (radio on foot, indicator / vehicle menu at the wheel), or toggle headlights (`B`). The key's on-foot action is replaced at the wheel.
+These need build 1.0.2.1 (checked at start).
 
-- **Pilot-seat flight keys** (`flight_throttle_up/down`, `flight_yaw_left/right`, `flight_pitch_down/up`, `flight_roll_left/right`, `flight_fire`, `flight_gear`; unbound by default, the **Classic PC** profile binds the keys below): in the pilot's seat of a plane or helicopter the keys send the pad inputs of the game's aircraft scheme: throttle / climb `RT`, brake / descend `LT`, yaw left / right `X` / `B`, pitch and roll on the left stick, fire `RB`, landing gear `L3`. Classic PC profile defaults (plus the numpad as alternates): `W` or `Num8` nose down, `S` or `Num5` nose up, `A` or `Num4` roll left, `D` or `Num6` roll right, `Q` or `Num7` yaw left, `E` or `Num9` yaw right, `Num+` / `Num-` throttle up / down (`LMB` / `RMB` are `RT` / `LT` as always), `Space` or `Num0` fire, `G` landing gear. NumLock must be on for the numpad keys. A key bound to flying does only that while flying; `LMB` / `RMB` stay `RT` / `LT`. `flight_mouse = 1` (or `WOOL_FLIGHT_MOUSE=1`, off by default) flies pitch / roll with the mouse instead of turning the camera. Not yet verified in game: the aircraft pad mapping follows the scheme described in upstream PRs #482 and #794.
-
-These need build 1.0.2.1 (checked at start) and change nothing when left off.
+### Walking, punching, aiming
+- **Walk** (`walk`, no key): hold it to walk; the left stick is shortened to `walk_scale` (0.4).
+- `lmb_melee = 1`: on foot and unarmed, the mouse button that shoots also punches; never with a weapon in hand.
+- `ads_sensitivity` (0.1 to 2, 1): the look's sensitivity while a weapon is aimed on foot, against `sensitivity`.
 
 ### Puzzle drag (swipe / drag / turn minigames)
-Mouse movement normally feeds the right stick as a *speed* (it springs back to the center about 40 ms after the mouse stops) or, with `WOOL_MOUSE_CAMERA=direct`, the camera only; the move keys give the left stick eight full-length directions. Minigames that want a stick *held* at an angle, pushed part-way, or turned round smoothly are hard that way.
+In minigames with a locked camera, and while `Alt` is held, the mouse already places the right stick and it stays where you leave it. `left_stick_drag` / `right_stick_drag` (no key; **Classic PC** has them on `Mouse4` / `Mouse5`) do that at any time for the stick you choose: hold the key and move the mouse; the stick follows like a thumb on it, stays while the key is held, and goes back to the middle on release. Circling the mouse turns it round its rim. The camera pauses meanwhile. `stick_drag_range` is how many counts of the mouse make a full stick (50 to 5000, 400).
 
-`left_stick_drag` / `right_stick_drag` (unbound by default; the **Classic PC** profile binds `Mouse4` / `Mouse5`, the side buttons): hold the key and move the mouse; that stick follows the mouse like a thumb on the stick, stays where you leave it while the key is held, and recenters on release. Circling the mouse turns the stick round its rim. The camera pauses while a drag key is held. `stick_drag_range` (mouse counts from center to a full stick, default 400; `WOOL_STICK_DRAG_RANGE`) sets how far to move. A side button bound to a drag no longer presses `LB` / `RB` (Tab / Q still do in the Classic PC profile).
-
-### Customizing Keybinds & Sensitivity (`controls.ini`)
-The release has a `controls.ini` in your **`wooL\`** folder, and the launcher points the game at it. Edit it in one of three ways:
-1. The launcher's **Controls** page: click a key, then press the new one.
-2. **F1 → Controls** in the game, which saves it live.
-3. By hand, in a text editor (then restart the game). [`docs/controls.example.ini`](controls.example.ini) lists every key with its meaning.
-
-Updates never overwrite your `controls.ini`.
+### Editing `controls.ini` by hand
+Copy [`docs/controls.example.ini`](controls.example.ini) into your main **`wooL\`** folder as **`controls.ini`**, or change anything in the menu once and it is made. Several keys for one action are separated by commas; `none` takes the key away.
 
 ### Showing PC Key-Cap Button Prompts In-Game
-With `WOOL_PROMPTS=auto` (the default) key caps are chosen at start when `WOOL_CONTROLS=mnk` is set or no controller is connected. To force them anyway (for example with a pad plugged in), pick **Keys** under **F1 → Controls → Controller**, or set `WOOL_PROMPTS=keys` (see [how to set a variable](environment-variables.md#2-environment-variables-wool_)).
+With `WOOL_PROMPTS=auto` (the default) key caps are chosen at start when `WOOL_CONTROLS=mnk` is set or no controller is connected. To force them anyway (for example with a pad plugged in), pick **Keys** under **F1 → Controls → Controller**, or set (see [how to set a variable](environment-variables.md#2-environment-variables-wool_)):
+```powershell
+$env:WOOL_PROMPTS = 'keys'
+```
 
 ---
 
@@ -134,9 +177,13 @@ $env:SDL_GAMECONTROLLERCONFIG = "0500b7e67e0500000920000000006803,Nintendo Switc
 
 ## 4. Native `mods\` Loader & Trainers (WorldSmith / Z-ROX / Kerosene)
 
-`wool.exe` loads `.dll` and `.asi` mods natively at startup — no `xinput1_4.dll` proxy needed:
+Enhanced `wool.exe` loads `.dll` and `.asi` mods natively at startup — no `xinput1_4.dll` proxy needed:
 
 1. Create a **`mods`** folder inside your `wooL\` folder (`wooL\mods\`).
 2. Drop your trainer `.dll` or `.asi` (e.g., `worldsmith.dll`) into `wooL\mods\`.
-3. **Z-ROX Controller Hold (`WOOL_TRAINER=1`):** When `WOOL_TRAINER=1` is set, `wool.exe` maps the shared Z-ROX memory page (`0x5A52_4F58_0000`) so navigating the Z-ROX menu on a gamepad pauses D-Pad / A / B / LB / RB inputs in-game automatically.
-4. Set `WOOL_NO_MODS=1` if you want to temporarily boot with all mods disabled.
+3. **Z-ROX Controller Hold (`WOOL_TRAINER=1`):** When `WOOL_TRAINER=1` is set, `wool.exe` maps the shared Z-ROX memory page (`0x5A52_4F58_0000`) so navigating the Z-ROX menu on a gamepad pauses D-Pad / A / B / LB / RB inputs in-game automatically. Off by default; a DualSense counts like an Xbox pad.
+4. Set `$env:WOOL_NO_MODS = '1'` if you want to temporarily boot with all mods disabled, or create an empty `mods\all-off.txt` to keep them off until you delete it.
+
+The release launcher does all of this on its **Mods** page: drop a mod or a ZIP on it, turn mods on and off, set their order, and put back removed ones (they stay in `mods\removed\`). Rebuilt `.rpf` archives go to `mods\rpf\`, at the place they have in the game folder.
+
+Mods load once the game is mapped and ready, just before it starts. A stand-in for a Windows DLL (`winmm.dll`, `dxgi.dll`, `dwmapi.dll`, `xinput1_4.dll`...) loads at the very start, and so does a `winmm.dll` beside `wool.exe`. If a mod only works when it is there from the very start, write its file name into `mods\load-early.txt`, one name a line; `*` loads all of them at the very start, as before.

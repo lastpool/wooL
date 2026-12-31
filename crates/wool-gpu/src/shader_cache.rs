@@ -5,104 +5,488 @@
 //! (`wool_shader::emit::rules_for`), so a changed translator never serves
 //! an old translation, one that did not change keeps its translations
 //! through a rebuild, and a rule by hash edited, added or removed translates
-//! again only the programs it applies to. Entries go through
+//! again only the programs it applies to. The screen effects the screen effect
+//! options leave out of a program are part of its key too, and only of the
+//! keys of the programs they change ([`postfx_key`]). Entries go through
 //! `wool-pipeline`'s content-addressed cache, which writes them
-//! atomically; an entry that does not read back is translated again.
+//! atomically. An unreadable entry is translated again, and a failed
+//! write leaves the translation usable by its caller.
 //!
 //! The entry is our own encoding of [`HostShader`]: a field added to it
 //! must be added to `encode` and `decode` too (entries of older builds
 //! are ignored anyway).
+//!
+//! The translator's identity ([`BuildState`]) is the normalized digest of
+//! its sources ([`sources_digest`]) plus the BLAKE3 of the process-wide
+//! [`wool_shader::emit::EffectiveSettings`] (`encode()`: host facts, their
+//! effective values, every translator switch) and whether offline WARP
+//! translates. It is a snapshot retaken whenever the host facts move, so a
+//! key computed before the host was selected is never reused after. Older
+//! entry formats (`VSH4`, `VSH1`) and entries keyed by another identity
+//! simply miss and are translated again. Adapted from VODKA v0.8.1
+//! `shader_cache.rs` (skuza-oss/vodka `fca2777`; manifest framework by
+//! ka1qux / Clancy), GPL-3.0-or-later. Without a build-time translation
+//! manifest every key is source-bound: a changed pass never serves stale DXIL.
 
-use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Once, OnceLock, PoisonError, RwLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use wool_pipeline::{Cache, Converter};
-use wool_shader::emit::{HostShader, StaticSampler, UserData};
+use wool_pipeline::{Cache, CacheKey};
+use wool_shader::emit::{EffectiveSettings, HostShader, StaticSampler, Strips, UserData};
 use wool_shader::resource::RootIndexedView;
 use wool_shader::{HwStage, RootType};
 
-static CACHE: OnceLock<Cache> = OnceLock::new();
-static HITS: AtomicU64 = AtomicU64::new(0);
-static MISSES: AtomicU64 = AtomicU64::new(0);
+static CACHE: ShaderCache = ShaderCache::new();
+
+struct ShaderCache {
+    disk: OnceLock<Cache>,
+    hits: AtomicU64,
+    misses: AtomicU64,
+    store_failures: AtomicU64,
+    warn_open: Once,
+    warn_write: Once,
+}
+
+impl ShaderCache {
+    const fn new() -> Self {
+        Self {
+            disk: OnceLock::new(),
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+            store_failures: AtomicU64::new(0),
+            warn_open: Once::new(),
+            warn_write: Once::new(),
+        }
+    }
+
+    fn open(&self, dir: PathBuf) {
+        match Cache::open(dir) {
+            Ok(cache) => {
+                let _ = self.disk.set(cache);
+            }
+            Err(e) => self.warn_open.call_once(|| {
+                self.store_failures.fetch_add(1, Ordering::Relaxed);
+                tracing::warn!(
+                    error = %e,
+                    "shader cache: cannot be opened, every shader is translated afresh"
+                );
+            }),
+        }
+    }
+}
 
 /// Keeps translated shaders in `dir` from now on.
 pub fn use_shader_cache(dir: PathBuf) {
-    match Cache::open(dir) {
-        Ok(cache) => {
-            let _ = CACHE.set(cache);
-        }
-        Err(e) => tracing::warn!(error = %e, "shader cache: cannot be opened, every shader is translated afresh"),
-    }
+    CACHE.open(dir);
 }
 
 /// Shaders found in the cache and translated since the start.
 pub(crate) fn counts() -> (u64, u64) {
-    (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))
+    (
+        CACHE.hits.load(Ordering::Relaxed),
+        CACHE.misses.load(Ordering::Relaxed),
+    )
 }
 
-/// What identifies this translator: the BLAKE3 of its sources
-/// (`wool_shader::sources`: the rules by hash are not among them, each
-/// program's key takes its own, [`cached`]), of this file (the entries' encoding),
-/// and of the translation settings it runs with (the loop limit, the view heap's null slot and the
-/// end of the title's slots there, the clean-up passes, and every
-/// `WOOL_` switch a translation reads, `wool_shader::SWITCHES`). The NVIDIA
-/// float forms (`WOOL_HOST_FLOAT`) are not in it: [`build_with_float`] adds them.
-fn build() -> &'static [u8; 32] {
-    static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
-    BUILD.get_or_init(|| {
-        let limit = wool_shader::emit::loop_limit();
-        if limit != wool_shader::emit::DEFAULT_LOOP_LIMIT {
-            tracing::info!(
-                limit,
-                "WOOL_SHADER_LOOP_LIMIT: translated loops stop sooner"
-            );
+/// Failed shader publications since startup, plus one if a requested cache
+/// could not be opened. Running without requesting a cache is not a failure.
+pub fn store_failures() -> u64 {
+    CACHE.store_failures.load(Ordering::Relaxed)
+}
+
+/// Resolve the same adapter, wave width and heap limits as Play before
+/// computing any persistent shader keys, including for Fast preparation.
+fn cache_hardware() -> Result<&'static crate::host::Host, &'static str> {
+    let host = crate::host::offline_host()?;
+    crate::descriptor::host::probe_view_limit();
+    Ok(host)
+}
+
+/// Fast skips pipeline checks but still needs the hardware translation settings.
+pub fn prepare_host_for_cache() -> Result<(), &'static str> {
+    cache_hardware().map(|_| ())
+}
+
+// Offline preparation owns the process. Only a successful software device
+// selection isolates later cache lookups. The environment alone is not
+// sufficient since Fast and Play always use hardware.
+static OFFLINE_WARP: OnceLock<()> = OnceLock::new();
+
+pub(crate) fn offline_warp() -> bool {
+    OFFLINE_WARP.get().is_some()
+}
+
+/// Offline pipeline compilation must use the same adapter and translation
+/// settings as gameplay, including on hybrid laptops. WARP remains an
+/// explicit option for offline validation only.
+pub fn pipeline_host() -> Result<wool_shader::emit::host::Host, String> {
+    if std::env::var_os("WOOL_WARP").is_some_and(|v| v == "1") {
+        let device = wool_shader::emit::host::Host::new()?;
+        let _ = OFFLINE_WARP.set(());
+        return Ok(device);
+    }
+    let host = cache_hardware()?;
+    // SAFETY: the offline creator synchronously submits the supplied
+    // descriptor to its own device, just like the runtime creator.
+    Ok(unsafe {
+        wool_shader::emit::host::Host::with_creator(
+            host.device.clone(),
+            crate::pipeline::host::compiler_guard::offline,
+        )
+    })
+}
+
+/// Translates `container` through the disk shader cache using the exact same
+/// cache key as `wool run`.
+pub fn warm_container(container: &[u8]) -> Result<HostShader, String> {
+    let hex = blake3::hash(container).to_hex();
+    if replacement_abi(container, &hex[..16], None) {
+        host_shader_unpromoted(container)
+    } else {
+        host_shader(container)
+    }
+}
+
+/// Replacement code expects the original unpromoted bindings. A stripped
+/// program keeps the translated code and its ordinary ABI in both paths.
+pub(crate) fn replacement_abi(container: &[u8], hash: &str, stage: Option<&str>) -> bool {
+    use_replacement_abi(
+        stage,
+        |stage| crate::shader_replace::has(hash, stage),
+        || {
+            let c = wool_shader::Container::parse(container).ok()?;
+            let programs = wool_shader::native_programs(c.part(wool_shader::FourCC::DXIL)?.data).ok()?;
+            programs.iter().find_map(|p| crate::shader_replace::stage_name(p.stage))
+        },
+        || postfx_strips(container).any(),
+    )
+}
+
+fn use_replacement_abi(
+    stage: Option<&str>,
+    has: impl Fn(&str) -> bool,
+    discover: impl FnOnce() -> Option<&'static str>,
+    stripped: impl FnOnce() -> bool,
+) -> bool {
+    // Offline discovery has no stage. Decode native programs only for
+    // candidate hashes, then verify the actual stage just as gameplay does.
+    let stage = stage.or_else(|| {
+        if ["vertex", "pixel", "compute", "mesh"].into_iter().any(&has) {
+            discover()
+        } else {
+            None
         }
+    });
+    stage.is_some_and(has) && !stripped()
+}
+
+/// Shaders found in the disk cache and newly translated during this process.
+pub fn stats() -> (u64, u64) {
+    counts()
+}
+
+/// Feeds a Rust source file into `hash` with comments (`//...`, `/*...*/`) and
+/// inconsequential whitespace stripped so comment-only edits never invalidate
+/// the translated shader cache.
+fn hash_source_normalized(hash: &mut blake3::Hasher, source: &str) {
+    let bytes = source.as_bytes();
+    let mut norm = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    let mut in_str = false;
+    let mut in_char = false;
+    let mut block_depth = 0usize;
+    let mut last_ws = true;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if block_depth > 0 {
+            if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                block_depth += 1;
+                i += 2;
+            } else if b == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                block_depth -= 1;
+                i += 2;
+                if block_depth == 0 && !last_ws {
+                    norm.push(b' ');
+                    last_ws = true;
+                }
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if in_str {
+            norm.push(b);
+            if b == b'\\' && i + 1 < bytes.len() {
+                norm.push(bytes[i + 1]);
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_str = false;
+            }
+            last_ws = false;
+            i += 1;
+            continue;
+        }
+        if in_char {
+            norm.push(b);
+            if b == b'\\' && i + 1 < bytes.len() {
+                norm.push(bytes[i + 1]);
+                i += 2;
+                continue;
+            }
+            if b == b'\'' {
+                in_char = false;
+            }
+            last_ws = false;
+            i += 1;
+            continue;
+        }
+        // A raw string (`r"..."`, `r#"..."#`, `br##"..."##`, `cr"..."`) has
+        // no escapes: kept verbatim to its own closing quote and hashes, so a
+        // `\"` or `"` inside can neither end nor keep open an ordinary string.
+        if let Some(end) = raw_string_end(bytes, i) {
+            norm.extend_from_slice(&bytes[i..end]);
+            last_ws = false;
+            i = end;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            block_depth = 1;
+            i += 2;
+            continue;
+        }
+        if b.is_ascii_whitespace() {
+            if !last_ws {
+                norm.push(b' ');
+                last_ws = true;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_str = true;
+        } else if b == b'\'' && i + 2 < bytes.len() && (bytes[i + 1] == b'\\' || bytes[i + 2] == b'\'') {
+            in_char = true;
+        }
+        norm.push(b);
+        last_ws = false;
+        i += 1;
+    }
+    while norm.last() == Some(&b' ') {
+        norm.pop();
+    }
+    hash.update(&(norm.len() as u64).to_le_bytes());
+    hash.update(&norm);
+}
+
+/// Where the raw string literal whose `r` is at `at` ends (one past its
+/// closing quote and hashes, or the end of `bytes` when unterminated); `None`
+/// when no raw string starts there. The `r` must begin a token, or follow a
+/// `b` or `c` prefix that does: `for"` or a raw identifier `r#name` is none.
+fn raw_string_end(bytes: &[u8], at: usize) -> Option<usize> {
+    let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80;
+    if bytes[at] != b'r' {
+        return None;
+    }
+    let starts_token = |i: usize| i == 0 || !ident(bytes[i - 1]);
+    let prefixed = at >= 1 && matches!(bytes[at - 1], b'b' | b'c') && starts_token(at - 1);
+    if !starts_token(at) && !prefixed {
+        return None;
+    }
+    let hashes = bytes[at + 1..].iter().take_while(|&&b| b == b'#').count();
+    let open = at + 1 + hashes;
+    if bytes.get(open) != Some(&b'"') {
+        return None;
+    }
+    let closes = |i: usize| bytes[i] == b'"' && bytes[i + 1..].iter().take(hashes).filter(|&&b| b == b'#').count() == hashes;
+    Some((open + 1..bytes.len()).find(|&i| closes(i)).map_or(bytes.len(), |i| i + 1 + hashes))
+}
+
+/// `source` without its `#[cfg(test)]` modules, which only test builds
+/// compile and so never change a translation: editing a test keeps every
+/// translation on disk instead of translating all programs again. A module
+/// is left out only in its rustfmt form: `#[cfg(test)]` alone on a line
+/// starting in column 0, `mod name {` (optionally `pub ...`) on the next one,
+/// and the first later line starting in column 0 being exactly `}`. Anything
+/// else (a nested module, another attribute, a column-0 line other than the
+/// closing brace) is kept and hashed, which can only cost a translation.
+fn without_test_modules(source: &str) -> String {
+    let lines: Vec<&str> = source.split_inclusive('\n').collect();
+    let mut out = String::with_capacity(source.len());
+    let mut at = 0;
+    while at < lines.len() {
+        match test_module_end(&lines, at) {
+            Some(end) => at = end + 1,
+            None => {
+                out.push_str(lines[at]);
+                at += 1;
+            }
+        }
+    }
+    out
+}
+
+/// The line of the closing brace of the `#[cfg(test)]` module at `lines[at]`.
+fn test_module_end(lines: &[&str], at: usize) -> Option<usize> {
+    if lines[at].trim_end() != "#[cfg(test)]" {
+        return None;
+    }
+    let head = lines.get(at + 1)?.trim_end().strip_suffix(" {")?;
+    let head = match head.strip_prefix("pub") {
+        Some(rest) if rest.starts_with('(') => rest.split_once(") ")?.1,
+        Some(rest) => rest.strip_prefix(' ')?,
+        None => head,
+    };
+    let name = head.strip_prefix("mod ")?;
+    if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return None;
+    }
+    let (end, line) = lines
+        .iter()
+        .enumerate()
+        .skip(at + 2)
+        .find(|(_, l)| l.starts_with(|c: char| !c.is_whitespace()))?;
+    (line.trim_end() == "}").then_some(end)
+}
+
+// The warm pipeline manifest's view of the AMD translation settings
+// (`pipeline::manifest`). The translation cache keys the complete
+// `EffectiveSettings` instead ([`build`]), which holds all of these.
+// Include the *effective* kill policy, which varies by Radeon generation
+// even when the environment is identical (RDNA fork 48f5910).
+pub(crate) fn hash_amd_settings(hash: &mut blake3::Hasher) {
+    if wool_shader::emit::host_is_amd() {
+        hash.update(b"amd");
+        // RDNA 2 needs per-lane descriptor indices in one additional program,
+        // even if a kill-policy override makes both generations look identical.
+        hash.update(&[wool_shader::emit::host_is_rdna2() as u8]);
+        if let Some(value) = wool_shader::emit::kills_go_on_key() {
+            hash.update(b"WOOL_KILLS_GO_ON=");
+            hash.update(value.as_bytes());
+            hash.update(&[0]);
+        }
+        // RDNA#164: `WOOL_JOIN_EDGES` defaults on for native AMD (off under Wine) and
+        // changes the emitted CFG, so cached DXIL from the other setting must not be reused.
+        // Adapted from VODKA v0.8.0 / LMB v0.7.0, GPL-3.0-or-later.
+        hash.update(b"WOOL_JOIN_EDGES=");
+        hash.update(&[u8::from(wool_shader::emit::join_edges_enabled())]);
+    }
+}
+
+/// The translator's sources as one digest (the `SOURCES_DIGEST` of the base project's
+/// key): `wool_shader::sources` (the rules by hash are not among them, each
+/// program's key takes its own, [`translation_key`]) and this file (the
+/// entries' encoding), each without its test modules
+/// ([`without_test_modules`]) and normalized ([`hash_source_normalized`]).
+fn sources_digest() -> &'static [u8; 32] {
+    static DIGEST: OnceLock<[u8; 32]> = OnceLock::new();
+    DIGEST.get_or_init(|| {
         let mut hash = blake3::Hasher::new();
         for source in wool_shader::sources().iter().copied().chain([include_str!("shader_cache.rs")]) {
-            hash.update(&(source.len() as u64).to_le_bytes());
-            hash.update(source.as_bytes());
+            hash_source_normalized(&mut hash, &without_test_modules(source));
         }
-        hash.update(&limit.to_le_bytes());
-        // So are the view heap's null slot (it differs by host GPU) and the
-        // null slot that ends the title's slots there (it follows from the
-        // host's own regions, `descriptor/host.rs`): a translation cached
-        // with another clamp must not be served.
-        crate::descriptor::host::probe_view_limit();
-        hash.update(&wool_shader::emit::view_heap_limit().to_le_bytes());
-        hash.update(&wool_shader::emit::view_title_limit().to_le_bytes());
-        // And whether the host runs waves of 32 (wave64 programs are made
-        // for them then): known once the host is made, as it is now.
-        hash.update(&[u8::from(wool_shader::emit::host_uses_wave32())]);
-        // So are the switches a translation reads: without them here a
-        // run with a translator switch set is served the translations an
-        // earlier run of the same executable cached with the switch unset.
-        hash_switches(&mut hash, |name| std::env::var_os(name));
-        // And which clean-up passes ran over the translated code.
-        hash.update(&wool_shader::emit::shader_opt().to_le_bytes());
         *hash.finalize().as_bytes()
     })
 }
 
-/// Each of `wool_shader::SWITCHES` into `hash`, as `wool_shader::switch_key` keys it from
-/// its value (`value_of`): `WOOL_MESH_FOLD` by the mode it resolves to, so unset and `1`
-/// share their entries.
-fn hash_switches(hash: &mut blake3::Hasher, value_of: impl Fn(&str) -> Option<std::ffi::OsString>) {
-    for name in wool_shader::SWITCHES {
-        hash.update(name.as_bytes());
-        hash.update(b"=");
-        if let Some(key) = wool_shader::switch_key(name, value_of(name).as_deref()) {
-            hash.update(&key);
-        }
-        hash.update(&[0]);
+/// What identifies the translator a key is for, as snapshotted by [`build`].
+struct BuildState {
+    warp: bool,
+    settings: EffectiveSettings,
+    /// [`source_stamp`]: the `build` part of every [`cache_key`].
+    source: [u8; 32],
+}
+
+impl BuildState {
+    /// Whether the host facts and the WARP choice are still those it was taken with.
+    fn current(&self) -> bool {
+        self.matches(wool_shader::emit::translator_facts(), offline_warp())
     }
+
+    fn matches(&self, facts: wool_shader::emit::TranslatorFacts, warp: bool) -> bool {
+        self.settings.facts == facts && self.warp == warp
+    }
+}
+
+/// The full source-bound identity: sources, settings and the WARP choice.
+fn source_stamp(sources: &[u8; 32], settings: &EffectiveSettings, warp: bool) -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"VSH5 source\0");
+    hash.update(sources);
+    hash.update(&wool_shader::emit::settings_hash(settings));
+    hash.update(&[u8::from(warp)]);
+    *hash.finalize().as_bytes()
+}
+
+/// The current translator identity. Resolves the view heap's limits first
+/// (they differ by host GPU), then reuses the last snapshot while the host
+/// facts and the WARP choice are unchanged; any setter that moved them makes
+/// a new one, so no key outlives the settings it was made with.
+fn build() -> Arc<BuildState> {
+    static STATE: RwLock<Option<Arc<BuildState>>> = RwLock::new(None);
+    crate::descriptor::host::probe_view_limit();
+    let warp = offline_warp();
+    let facts = wool_shader::emit::translator_facts();
+    if let Some(state) = STATE
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+        .filter(|s| s.matches(facts, warp))
+    {
+        return state.clone();
+    }
+    let settings = wool_shader::emit::effective_settings();
+    let state = Arc::new(BuildState {
+        warp,
+        source: source_stamp(sources_digest(), &settings, warp),
+        settings,
+    });
+    let mut slot = STATE.write().unwrap_or_else(PoisonError::into_inner);
+    if let Some(current) = slot.as_ref().filter(|s| s.matches(state.settings.facts, warp)) {
+        return current.clone();
+    }
+    let s = &state.settings;
+    if s.loop_limit != wool_shader::emit::DEFAULT_LOOP_LIMIT {
+        tracing::info!(limit = s.loop_limit, "WOOL_SHADER_LOOP_LIMIT: translated loops stop sooner");
+    }
+    let hex = |b: &[u8; 32]| blake3::Hash::from_bytes(*b).to_hex()[..16].to_owned();
+    tracing::info!(
+        sources = %hex(sources_digest()),
+        settings = %hex(&wool_shader::emit::settings_hash(s)),
+        custom = s.custom(),
+        warp,
+        max_wave = s.facts.max_wave,
+        "shader cache: translation identity"
+    );
+    *slot = Some(state.clone());
+    state
 }
 
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| wool_shader::emit::translate(c).map_err(|e| e.to_string());
-    translation(container, "shader.dxil", translate)
+    translation(container, Variant::Base, translate)
+}
+
+/// Stock-interface translation (`WOOL_PROMOTE_CBVS`, `WOOL_PROMOTE_SRVS`, and
+/// `WOOL_PACKED_SHIFTS` disabled) cached separately for hand-written HLSL
+/// replacements and 64-DWORD root-signature fallback pipelines.
+pub(crate) fn host_shader_unpromoted(container: &[u8]) -> Result<HostShader, String> {
+    let translate = |c: &[u8]| {
+        wool_shader::emit::with_promote_cbvs_disabled(|| wool_shader::emit::translate(c))
+            .map_err(|e| e.to_string())
+    };
+    translation(container, Variant::BaseUnpromoted, translate)
 }
 
 /// The quad mask variant of a pixel program's translation
@@ -110,78 +494,260 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
 /// is one: an entry of its own, beside the program's translation.
 pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| wool_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
-    translation(container, "shader-quad-mask.dxil", translate)
+    translation(container, Variant::Quad, translate)
 }
 
-/// [`build`] with the NVIDIA float forms in use (`WOOL_HOST_FLOAT`,
-/// `wool_shader::emit::host_float_bits`) in, none being [`build`] itself. Taken at each
-/// translation, not once with [`build`], so an entry is keyed by the forms its translation
-/// was made with even were [`build`] first asked before the host said it is NVIDIA's: runs
-/// with different forms never share an entry. (Unset is none, as `0`.)
-fn build_with_float(bits: u32) -> &'static [u8; 32] {
-    static KEYS: [OnceLock<[u8; 32]>; 8] = [const { OnceLock::new() }; 8];
-    let bits = bits & 0b111;
-    if bits == 0 {
-        return build();
+/// Retain the per-pixel coverage test even when promotions were the
+/// reason the masked graphics pipeline exceeded the device root limit.
+/// Never share cache entries with the normal or promoted mask variants.
+pub(crate) fn host_shader_quad_unpromoted(container: &[u8]) -> Result<HostShader, String> {
+    let translate = |c: &[u8]| {
+        wool_shader::emit::with_promote_cbvs_disabled(|| wool_shader::emit::translate_quad_masked(c))
+            .map_err(|e| e.to_string())
+    };
+    translation(container, Variant::QuadUnpromoted, translate)
+}
+
+/// The raw reflection sibling of one of the Beer RR programs
+/// (`wool_shader::emit::translate_rr_raw`), from the cache when there is one:
+/// an entry of its own under `shader-rr-raw.dxil`, and for the cull program one
+/// per keep mask. Made only while `WOOL_RR_RAW_TITLE=beer` is armed.
+/// Adapted from LMB v0.8.1 (Beer, GPL-3.0-or-later).
+pub(crate) fn host_shader_rr_raw(container: &[u8], raw: wool_shader::emit::RrRaw) -> Result<HostShader, String> {
+    let translate = move |c: &[u8]| wool_shader::emit::translate_rr_raw(c, raw).map_err(|e| e.to_string());
+    translation(container, Variant::RrRaw(raw), translate)
+}
+
+#[derive(Clone, Copy)]
+enum Variant {
+    Base,
+    Quad,
+    BaseUnpromoted,
+    QuadUnpromoted,
+    RrRaw(wool_shader::emit::RrRaw),
+}
+
+fn variant_id(variant: Variant) -> &'static str {
+    match variant {
+        Variant::Base => "shader.dxil",
+        Variant::Quad => "shader-quad-mask.dxil",
+        Variant::BaseUnpromoted => "shader-replace-base.dxil",
+        Variant::QuadUnpromoted => "shader-quad-mask-lean.dxil",
+        Variant::RrRaw(_) => "shader-rr-raw.dxil",
     }
-    KEYS[bits as usize].get_or_init(|| {
-        let mut hash = blake3::Hasher::new();
-        hash.update(build());
-        hash.update(b"WOOL_HOST_FLOAT=");
-        hash.update(&bits.to_le_bytes());
-        *hash.finalize().as_bytes()
-    })
+}
+
+/// Per program: the variant, the container, its rules by hash and the screen
+/// effects left out of it; per process: the identity `state` (sources and
+/// settings) and the host's wave width as `state` saw it.
+fn translation_key(state: &BuildState, container: &[u8], variant: Variant, strips: Strips) -> CacheKey {
+    cache_key(
+        variant_id(variant),
+        &state.source,
+        state.settings.facts.wave32(),
+        wool_shader::emit::differs_by_diagnostics(container),
+        &postfx_key(variant_rules(container, variant), strips),
+        container,
+    )
+}
+
+/// The rules by hash a variant's key takes: a raw sibling's carry its tag and keep mask.
+fn variant_rules(container: &[u8], variant: Variant) -> [u8; 32] {
+    match variant {
+        Variant::RrRaw(raw) => wool_shader::emit::rules_for_rr_raw(container, raw),
+        _ => wool_shader::emit::rules_for(container),
+    }
+}
+
+/// Probe persistence before shedding DXIL. A miss must never translate,
+/// repair an entry or contribute to gameplay hit/miss counts.
+pub(crate) fn cached_dxil(container: &[u8], quad: bool) -> Option<Vec<u8>> {
+    cached_dxil_variant(container, quad, false)
+}
+
+/// Variant-aware persistence probe (promoted vs unpromoted fallback).
+pub(crate) fn cached_dxil_variant(container: &[u8], quad: bool, unpromoted: bool) -> Option<Vec<u8>> {
+    let variant = match (quad, unpromoted) {
+        (false, false) => Variant::Base,
+        (true, false) => Variant::Quad,
+        (false, true) => Variant::BaseUnpromoted,
+        (true, true) => Variant::QuadUnpromoted,
+    };
+    // The identity is taken only once a cache is open, and an entry read
+    // under facts that moved meanwhile is not given out.
+    let state = std::cell::OnceCell::new();
+    let dxil =
+        CACHE.cached_dxil(|| translation_key(state.get_or_init(build), container, variant, postfx_strips(container)))?;
+    state.get().is_none_or(|s| s.current()).then_some(dxil)
 }
 
 fn translation(
     container: &[u8],
-    id: &'static str,
+    variant: Variant,
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
-    match CACHE.get() {
-        Some(cache) => cached(
-            cache,
-            id,
-            build_with_float(wool_shader::emit::host_float_bits()),
-            wool_shader::emit::host_uses_wave32(),
-            wool_shader::emit::differs_by_diagnostics(container),
-            &wool_shader::emit::rules_for(container),
+    // Use the same strips for the key and for translation on a miss,
+    // including an unreadable entry, or when no cache is available.
+    let strips = postfx_strips(container);
+    let translate = |c: &[u8]| wool_shader::emit::with_postfx_strips(strips, || translate(c));
+    // A setter that moves the host facts during the lookup or translation
+    // makes the result unkeyed: it is neither stored nor given out, and the
+    // program is looked up again under the new identity.
+    let out = loop {
+        let state = std::cell::OnceCell::new();
+        let current = || state.get().is_none_or(|s: &Arc<BuildState>| s.current());
+        let result = CACHE.cached(
             container,
-            translate,
+            || translation_key(state.get_or_init(build), container, variant, strips),
+            &translate,
+            current,
+        );
+        if current() {
+            break result;
+        }
+    };
+    if strips.any() {
+        stripped(container, variant_id(variant), strips, &out);
+    }
+    out
+}
+
+/// Whether each screen effect is kept, as the settings asked ([`ask_depth_of_field`],
+/// [`ask_vignette`], [`ask_dark_edges`], [`ask_heat_haze`]); kept unless asked otherwise.
+static KEEP_DEPTH_OF_FIELD: AtomicBool = AtomicBool::new(true);
+static KEEP_VIGNETTE: AtomicBool = AtomicBool::new(true);
+static KEEP_DARK_EDGES: AtomicBool = AtomicBool::new(true);
+static KEEP_HEAT_HAZE: AtomicBool = AtomicBool::new(true);
+
+/// The screen effects left out, as they were asked at the first translation ([`postfx_asked`]).
+static ASKED: OnceLock<Strips> = OnceLock::new();
+
+/// Keeps the title's depth of field (`kept`) or leaves it out of the programs that work out a
+/// circle of confusion (the `F10` `depth_of_field` row, `WOOL_DEPTH_OF_FIELD`). Given by
+/// `wool_hle::settings` when it loads, before the title runs: read once, at the first
+/// translation, so a later ask changes nothing until the next start.
+pub fn ask_depth_of_field(kept: bool) {
+    ask(&KEEP_DEPTH_OF_FIELD, kept, "depth_of_field", |s| s.dof);
+}
+
+/// Keeps the vignette of the title's final composite (`kept`) or leaves it out (the `F10`
+/// `vignette` row, `WOOL_VIGNETTE`); as [`ask_depth_of_field`].
+pub fn ask_vignette(kept: bool) {
+    ask(&KEEP_VIGNETTE, kept, "vignette", |s| s.vignette);
+}
+
+/// Keeps the screen gradient behind the dark screen edges (`kept`) or leaves it out of the
+/// composite and of the local-exposure grid together (the `F10` `dark_edges` row,
+/// `WOOL_DARK_EDGES`); as [`ask_depth_of_field`].
+pub fn ask_dark_edges(kept: bool) {
+    ask(&KEEP_DARK_EDGES, kept, "dark_edges", |s| s.gradient);
+}
+
+/// Keeps the heat-haze shimmer distortion (`kept`) or takes the built-in zero-heat-haze skip
+/// path in `PS_EarlyComposite_HeatHaze_*` and `CS_*ApplyDiffusionInScattering_HeatHaze` (the
+/// `F10` `heat_haze` row, `WOOL_HEAT_HAZE`); as [`ask_depth_of_field`].
+pub fn ask_heat_haze(kept: bool) {
+    ask(&KEEP_HEAT_HAZE, kept, "heat_haze", |s| s.heat_haze);
+}
+
+fn ask(keep: &AtomicBool, kept: bool, row: &str, left_out: fn(Strips) -> bool) {
+    keep.store(kept, Ordering::Relaxed);
+    if let Some(&asked) = ASKED.get()
+        && left_out(asked) == kept
+    {
+        tracing::warn!(
+            row,
+            kept,
+            "screen effects: asked after the first translation, it takes effect at the next start"
+        );
+    }
+}
+
+/// The strips for the screen effects kept or not.
+fn strips_of(depth_of_field: bool, vignette: bool, dark_edges: bool, heat_haze: bool) -> Strips {
+    Strips {
+        vignette: !vignette,
+        gradient: !dark_edges,
+        dof: !depth_of_field,
+        heat_haze: !heat_haze,
+    }
+}
+
+/// The screen effects left out, read once at the first translation (the settings ask before
+/// the title runs, [`ask_depth_of_field`]) and said then when any is. Ported from Darner's
+/// `darner-gpu` `shader_cache` (GPL-3.0-or-later, release v2026.12.04.01). The translator reads
+/// none of them, so they are not in `wool_shader::SWITCHES`: only the programs they change get
+/// keys of their own ([`postfx_key`]).
+pub(crate) fn postfx_asked() -> Strips {
+    *ASKED.get_or_init(|| {
+        let asked = strips_of(
+            KEEP_DEPTH_OF_FIELD.load(Ordering::Relaxed),
+            KEEP_VIGNETTE.load(Ordering::Relaxed),
+            KEEP_DARK_EDGES.load(Ordering::Relaxed),
+            KEEP_HEAT_HAZE.load(Ordering::Relaxed),
+        );
+        if asked.any() {
+            tracing::info!(
+                depth_of_field = !asked.dof,
+                vignette = !asked.vignette,
+                dark_edges = !asked.gradient,
+                heat_haze = !asked.heat_haze,
+                "screen effects left out (F10 depth_of_field / vignette / dark_edges / heat_haze, \
+                 WOOL_DEPTH_OF_FIELD / WOOL_VIGNETTE / WOOL_DARK_EDGES / WOOL_HEAT_HAZE = 0): \
+                 the programs they change are translated without them"
+            );
+        }
+        asked
+    })
+}
+
+/// Which of the screen effects asked to be left out ([`postfx_asked`]) change the program of
+/// `container` (`wool_shader::emit::postfx_strips_for`: only a program of exactly the shape
+/// looked for); none when none is asked, without a look at the container.
+pub(crate) fn postfx_strips(container: &[u8]) -> Strips {
+    let asked = postfx_asked();
+    if !asked.any() {
+        return Strips::default();
+    }
+    wool_shader::emit::postfx_strips_for(container, asked)
+}
+
+/// The key part of a program's rules by hash (`wool_shader::emit::rules_for`), with the screen
+/// effects left out of it: `rules` unchanged when none is, so every other program keeps its
+/// entry, whatever the options; else a digest of its own for each set of them, so a
+/// translation is never served to a run that leaves out other effects.
+fn postfx_key(rules: [u8; 32], strips: Strips) -> [u8; 32] {
+    if !strips.any() {
+        return rules;
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&rules);
+    hasher.update(b"postfx strips");
+    hasher.update(&[
+        u8::from(strips.vignette),
+        u8::from(strips.gradient),
+        u8::from(strips.dof),
+        u8::from(strips.heat_haze),
+    ]);
+    *hasher.finalize().as_bytes()
+}
+
+/// Says that a program was given out with screen effects left out: a warning when it does not
+/// translate without them.
+fn stripped(container: &[u8], id: &'static str, strips: Strips, out: &Result<HostShader, String>) {
+    let hash = blake3::hash(container).to_hex();
+    let hash = &hash[..16];
+    match out {
+        Err(e) => tracing::warn!(
+            hash,
+            entry = id,
+            ?strips,
+            error = %e,
+            "screen effects left out: the program does not translate without them"
         ),
-        None => translate(container),
+        Ok(_) => tracing::debug!(hash, entry = id, ?strips, "screen effects left out of this program"),
     }
 }
-
-/// The cache entry's converter: the build, host wave mode, diagnostics mark,
-/// rules and container in ([`KEYED`] bytes before the container), the encoded
-/// translation out. `ran` tells a miss from a hit.
-struct Translate<F> {
-    /// The converter's name: the translation or its quad mask variant.
-    id: &'static str,
-    translate: F,
-    ran: AtomicBool,
-}
-
-impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Translate<F> {
-    fn id(&self) -> &'static str {
-        self.id
-    }
-    fn version(&self) -> u32 {
-        // Version 1 did not distinguish translations made for 32-lane hosts.
-        2
-    }
-    fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
-        self.ran.store(true, Ordering::Relaxed);
-        let shader = (self.translate)(&input[KEYED..]).map_err(anyhow::Error::msg)?;
-        let _zone = wool_tracy::zone!("shader cache: encode");
-        Ok(encode(&shader))
-    }
-}
-
-/// The key's bytes before the container: the build, the host wave mode, the
-/// diagnostics mark and the rules.
-const KEYED: usize = 32 + 1 + 1 + 32;
 
 /// `diagnostics`: whether this build's translation of the container is one a
 /// build without the diagnostics feature does not make
@@ -189,49 +755,91 @@ const KEYED: usize = 32 + 1 + 1 + 32;
 /// kept apart: every other translation is the same in both builds, which
 /// share them. `rules`: the digest of the rules by hash that apply to the
 /// container's program (`wool_shader::emit::rules_for`).
-fn cached(
-    cache: &Cache,
+fn cache_key(
     id: &'static str,
     build: &[u8; 32],
     wave32: bool,
     diagnostics: bool,
     rules: &[u8; 32],
     container: &[u8],
-    translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
-) -> Result<HostShader, String> {
-    let input = [&build[..], &[u8::from(wave32)], &[u8::from(diagnostics)], &rules[..], container].concat();
-    debug_assert_eq!(input.len(), KEYED + container.len());
-    let converter = Translate {
-        id,
-        translate,
-        ran: AtomicBool::new(false),
-    };
-    for _ in 0..2 {
-        let path = cache
-            .get_or_convert(&converter, &input)
-            .map_err(|e| format!("{e:#}"))?;
-        let read = {
-            let _zone = wool_tracy::zone!("shader cache: read");
-            std::fs::read(&path).ok().and_then(|b| decode(&b))
-        };
-        if let Some(shader) = read {
-            let (counter, what) = if converter.ran.load(Ordering::Relaxed) {
-                (&MISSES, "translated and cached")
-            } else {
-                (&HITS, "from the cache")
-            };
-            counter.fetch_add(1, Ordering::Relaxed);
-            tracing::trace!(path = %path.display(), "shader cache: {what}");
-            return Ok(shader);
-        }
-        tracing::debug!(path = %path.display(), "shader cache: entry unreadable, translated again");
-        let _ = std::fs::remove_file(&path);
-    }
-    MISSES.fetch_add(1, Ordering::Relaxed);
-    (converter.translate)(container)
+) -> CacheKey {
+    let _zone = wool_tracy::zone!("cache: look up");
+    // Streamed into the hash, never copied together: the key is that of the
+    // concatenation (`CacheKey::for_version(id, 2, &input)`), without a heap
+    // copy of the whole container per lookup.
+    let parts: [&[u8]; 5] = [&build[..], &[u8::from(wave32)], &[u8::from(diagnostics)], &rules[..], container];
+    // Version 2 distinguishes translations made for 32-lane hosts.
+    CacheKey::for_version_parts(id, 2, &parts)
 }
 
-const MAGIC: &[u8; 4] = b"VSH1";
+fn read_shader(path: &Path, key: &CacheKey) -> Option<HostShader> {
+    let _zone = wool_tracy::zone!("shader cache: read");
+    let bytes = std::fs::read(path).ok()?;
+    let shader = decode(key, &bytes);
+    if shader.is_none() {
+        // Never unlink by name. A concurrent writer may already have
+        // replaced the corrupt entry with a complete one.
+        tracing::debug!(path = %path.display(), "shader cache: invalid entry");
+    }
+    shader
+}
+
+impl ShaderCache {
+    fn cached_dxil(&self, key: impl FnOnce() -> CacheKey) -> Option<Vec<u8>> {
+        let cache = self.disk.get()?;
+        let key = key();
+        read_shader(&cache.path_for(&key), &key).map(|shader| shader.dxil)
+    }
+
+    fn cached(
+        &self,
+        container: &[u8],
+        key: impl FnOnce() -> CacheKey,
+        translate: impl FnOnce(&[u8]) -> Result<HostShader, String>,
+        current: impl FnOnce() -> bool,
+    ) -> Result<HostShader, String> {
+        let Some(cache) = self.disk.get() else {
+            return translate(container);
+        };
+        let key = key();
+        let path = cache.path_for(&key);
+        if let Some(shader) = read_shader(&path, &key) {
+            self.hits.fetch_add(1, Ordering::Relaxed);
+            tracing::trace!(path = %path.display(), "shader cache: from the cache");
+            return Ok(shader);
+        }
+        // Adapted from Whiskey v0.1.1 by @frizzynero (nerofrizzy), GPL-3.0-or-later.
+        // A write error must never make the runtime's OnceLock retain a failed
+        // translation, or keep offline preparation from checking the pipeline.
+        let shader = translate(container)?;
+        self.misses.fetch_add(1, Ordering::Relaxed);
+        if !current() {
+            return Ok(shader);
+        }
+        let bytes = {
+            let _zone = wool_tracy::zone!("shader cache: encode");
+            encode(&key, &shader)
+        };
+        if let Err(error) = cache.store(&key, &bytes) {
+            self.store_failures.fetch_add(1, Ordering::Relaxed);
+            self.warn_write.call_once(|| {
+                tracing::warn!(
+                    path = %path.display(),
+                    %error,
+                    "shader cache: write failed, using the translation in memory"
+                );
+            });
+        } else {
+            tracing::trace!(path = %path.display(), "shader cache: translated and cached");
+        }
+        Ok(shader)
+    }
+}
+
+/// The cache file format's name. `VSH5`: adds promoted root/table bindings,
+/// `raw_uav_shift_base`, and `packed_shifts` (with the base project's BLAKE3 entry digest);
+/// older formats are ignored and translated again.
+const MAGIC: &[u8; 4] = b"VSH5";
 const STAGES: [HwStage; 8] = [
     HwStage::Ls,
     HwStage::Hs,
@@ -267,8 +875,17 @@ fn root_type(code: u32) -> RootType {
     }
 }
 
-/// Little-endian words and length-prefixed lists.
-fn encode(s: &HostShader) -> Vec<u8> {
+/// Bind the complete entry, including its magic, to the requested conversion.
+/// A valid shader copied from another variant must also fail verification.
+fn entry_digest(key: &CacheKey, body: &[u8]) -> blake3::Hash {
+    let mut hash = blake3::Hasher::new();
+    hash.update(key.as_bytes());
+    hash.update(body);
+    hash.finalize()
+}
+
+/// Little-endian words and length-prefixed lists followed by the digest.
+fn encode(key: &CacheKey, s: &HostShader) -> Vec<u8> {
     let mut out = MAGIC.to_vec();
     let word = |out: &mut Vec<u8>, v: u32| out.extend(v.to_le_bytes());
     let stage = STAGES.iter().position(|&x| x == s.stage).unwrap_or(0) as u32;
@@ -342,25 +959,49 @@ fn encode(s: &HostShader) -> Vec<u8> {
         word(&mut out, u32::from(slot));
         word(&mut out, entry);
     }
-    word(&mut out, s.uniform_block.len() as u32);
-    for &(slot, entry, kind) in &s.uniform_block {
-        word(&mut out, u32::from(slot));
-        word(&mut out, entry);
-        word(&mut out, u32::from(kind.code()));
-    }
-    word(&mut out, s.uniform_views.len() as u32);
-    for &(slot, entry) in &s.uniform_views {
+    word(&mut out, s.promoted_cbvs.len() as u32);
+    for &(b_reg, slot, entry) in &s.promoted_cbvs {
+        word(&mut out, u32::from(b_reg));
         word(&mut out, u32::from(slot));
         word(&mut out, entry);
     }
-    word(&mut out, s.uniform_view_ends.len() as u32);
-    for &end in &s.uniform_view_ends {
-        word(&mut out, end);
+    word(&mut out, s.promoted_srvs.len() as u32);
+    for &(t_reg, slot, entry, max_bytes) in &s.promoted_srvs {
+        word(&mut out, u32::from(t_reg));
+        word(&mut out, u32::from(slot));
+        word(&mut out, entry);
+        word(&mut out, max_bytes);
     }
+    word(&mut out, s.promoted_table_srvs.len() as u32);
+    for &(t_reg, slot, entry, shape) in &s.promoted_table_srvs {
+        word(&mut out, u32::from(t_reg));
+        word(&mut out, u32::from(slot));
+        word(&mut out, entry);
+        word(&mut out, u32::from(shape));
+    }
+    word(&mut out, u32::from(s.promoted_bundle));
+    word(&mut out, s.promoted_samplers.len() as u32);
+    for &(s_reg, slot, first, count) in &s.promoted_samplers {
+        word(&mut out, u32::from(s_reg));
+        word(&mut out, u32::from(slot));
+        word(&mut out, first);
+        word(&mut out, u32::from(count));
+    }
+    word(&mut out, s.promoted_table_uavs.len() as u32);
+    for &(u_reg, slot, entry, shape) in &s.promoted_table_uavs {
+        word(&mut out, u32::from(u_reg));
+        word(&mut out, u32::from(slot));
+        word(&mut out, entry);
+        word(&mut out, u32::from(shape));
+    }
+    word(&mut out, u32::from(s.packed_shifts));
+    word(&mut out, u32::from(s.raw_uav_shift_base));
+    let digest = entry_digest(key, &out);
+    out.extend_from_slice(digest.as_bytes());
     out
 }
 
-fn decode(bytes: &[u8]) -> Option<HostShader> {
+fn decode(key: &CacheKey, bytes: &[u8]) -> Option<HostShader> {
     struct Reader<'a>(&'a [u8]);
     impl<'a> Reader<'a> {
         fn take(&mut self, n: usize) -> Option<&'a [u8]> {
@@ -376,10 +1017,12 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
             Some(self.take(n)?.to_vec())
         }
     }
-    let mut r = Reader(bytes);
-    if r.take(4)? != MAGIC {
+    let (body, digest) = bytes.split_last_chunk::<{ blake3::OUT_LEN }>()?;
+    let payload = body.strip_prefix(MAGIC)?;
+    if entry_digest(key, body).as_bytes() != digest {
         return None;
     }
+    let mut r = Reader(payload);
     let stage = *STAGES.get(r.word()? as usize)?;
     let dxil = r.list()?;
     let n = r.word()? as usize;
@@ -443,21 +1086,57 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         slot_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
     }
     let n = r.word()? as usize;
-    let mut uniform_block = Vec::with_capacity(n.min(256));
+    let mut promoted_cbvs = Vec::with_capacity(n.min(64));
     for _ in 0..n {
-        let (slot, entry) = (u8::try_from(r.word()?).ok()?, r.word()?);
-        uniform_block.push((slot, entry, wool_shader::emit::BlockWord::from_code(u8::try_from(r.word()?).ok()?)?));
+        promoted_cbvs.push((
+            u8::try_from(r.word()?).ok()?,
+            u8::try_from(r.word()?).ok()?,
+            r.word()?,
+        ));
     }
     let n = r.word()? as usize;
-    let mut uniform_views = Vec::with_capacity(n.min(256));
+    let mut promoted_srvs = Vec::with_capacity(n.min(64));
     for _ in 0..n {
-        uniform_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
+        promoted_srvs.push((
+            u8::try_from(r.word()?).ok()?,
+            u8::try_from(r.word()?).ok()?,
+            r.word()?,
+            r.word()?,
+        ));
     }
     let n = r.word()? as usize;
-    let mut uniform_view_ends = Vec::with_capacity(n.min(256));
+    let mut promoted_table_srvs = Vec::with_capacity(n.min(64));
     for _ in 0..n {
-        uniform_view_ends.push(r.word()?);
+        promoted_table_srvs.push((
+            u8::try_from(r.word()?).ok()?,
+            u8::try_from(r.word()?).ok()?,
+            r.word()?,
+            u8::try_from(r.word()?).ok()?,
+        ));
     }
+    let promoted_bundle = u8::try_from(r.word()?).ok()?;
+    let n = r.word()? as usize;
+    let mut promoted_samplers = Vec::with_capacity(n.min(64));
+    for _ in 0..n {
+        promoted_samplers.push((
+            u8::try_from(r.word()?).ok()?,
+            u8::try_from(r.word()?).ok()?,
+            r.word()?,
+            u8::try_from(r.word()?).ok()?,
+        ));
+    }
+    let n = r.word()? as usize;
+    let mut promoted_table_uavs = Vec::with_capacity(n.min(64));
+    for _ in 0..n {
+        promoted_table_uavs.push((
+            u8::try_from(r.word()?).ok()?,
+            u8::try_from(r.word()?).ok()?,
+            r.word()?,
+            u8::try_from(r.word()?).ok()?,
+        ));
+    }
+    let packed_shifts = r.word()? != 0;
+    let raw_uav_shift_base = u8::try_from(r.word()?).ok()?;
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -473,205 +1152,588 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         lds_meetings,
         constant_reads,
         slot_views,
-        uniform_block,
-        uniform_views,
-        uniform_view_ends,
+        promoted_cbvs,
+        promoted_srvs,
+        promoted_table_srvs,
+        promoted_bundle,
+        promoted_samplers,
+        promoted_table_uavs,
+        raw_uav_shift_base,
+        packed_shifts,
     })
 }
 
-/// A kept translation with a uniform block reads back as it was written.
 #[cfg(test)]
-#[test]
-fn uniform_block_reads_back() {
-    use wool_shader::emit::BlockWord;
-    let shader = HostShader {
-        stage: HwStage::Ps,
-        dxil: vec![1, 2, 3],
-        user_data: Vec::new(),
-        samplers: Vec::new(),
-        static_samplers: Vec::new(),
-        root_cbvs: vec![224, 251],
-        root_srvs: Vec::new(),
-        root_uavs: Vec::new(),
-        root_indexed_views: Vec::new(),
-        half_views: Vec::new(),
-        half_accesses: 0,
-        lds_meetings: [0; 2],
-        constant_reads: Vec::new(),
-        slot_views: vec![(1, 4)],
-        uniform_block: vec![(1, 4, BlockWord::View), (0, 6, BlockWord::Raw), (0, 6, BlockWord::Base)],
-        uniform_views: vec![(1, 42)],
-        uniform_view_ends: vec![1352],
-    };
-    assert_eq!(decode(&encode(&shader)), Some(shader));
-}
+mod tests {
+    use super::*;
 
-/// Each `WOOL_HOST_FLOAT` mask keys entries of its own (an entry's key hashes its
-/// [`build_with_float`] first); off is [`build`], as entries were keyed before the switch.
-#[cfg(test)]
-#[test]
-fn each_host_float_mode_keys_entries_of_its_own() {
-    let keys: Vec<[u8; 32]> = (0..8).map(|bits| *build_with_float(bits)).collect();
-    assert_eq!(keys[0], *build(), "off: keyed as without the switch");
-    for (i, a) in keys.iter().enumerate() {
-        for (j, b) in keys.iter().enumerate().skip(i + 1) {
-            assert_ne!(a, b, "masks {i} and {j} share their entries");
+    #[test]
+    fn preparation_and_live_translation_choose_the_same_binding_abi() {
+        for actual in ["vertex", "pixel", "compute", "mesh"] {
+            for replacement in [None, Some(actual), Some("compute")] {
+                for stripped in [false, true] {
+                    let has = |stage: &str| replacement == Some(stage);
+                    let live = use_replacement_abi(Some(actual), has, || unreachable!(), || stripped);
+                    let offline = use_replacement_abi(None, has, || Some(actual), || stripped);
+                    assert_eq!(live, replacement == Some(actual) && !stripped);
+                    assert_eq!(offline, live);
+                }
+            }
+        }
+        assert!(!use_replacement_abi(None, |_| false, || unreachable!(), || unreachable!()));
+    }
+
+    fn normalized(source: &str) -> blake3::Hash {
+        let mut hash = blake3::Hasher::new();
+        hash_source_normalized(&mut hash, source);
+        hash.finalize()
+    }
+
+    #[test]
+    fn comments_and_spacing_do_not_change_the_normalized_source() {
+        assert_eq!(normalized("let a = 1; // one\nlet b = \"x\";"), normalized("let a = 1;   // two\n\nlet b = \"x\";"));
+        assert_eq!(normalized("f(/* a /* nested */ b */ 1)"), normalized("f( 1)"));
+        assert_ne!(normalized("let b = \"x\";"), normalized("let b = \"y\";"));
+        // Comment markers inside strings are kept.
+        assert_ne!(normalized("let b = \"// x\";"), normalized("let b = \"// y\";"));
+    }
+
+    #[test]
+    fn raw_strings_never_desync_the_normalizer() {
+        // A backslash before the closing quote ends a raw string: the
+        // comment after it is a comment, not the string's text.
+        assert_eq!(
+            normalized("let a = r\"\\\"; // one\nlet b = 1;"),
+            normalized("let a = r\"\\\"; // two\nlet b = 1;"),
+        );
+        // A quote inside `r#"..."#` does not end it; the comment marker in it
+        // is the string's text.
+        assert_ne!(normalized("let a = r#\"a\"// x\"#;"), normalized("let a = r#\"a\"// y\"#;"));
+        assert_eq!(
+            normalized("let a = r#\"a\"b\"#; /* one */ let c = 2;"),
+            normalized("let a = r#\"a\"b\"#; /* two */ let c = 2;"),
+        );
+        // More hashes, byte and C prefixes, and `"#` short of the hashes.
+        assert_eq!(
+            normalized("let a = br##\"x\"#\\\"##; // one\n"),
+            normalized("let a = br##\"x\"#\\\"##; // two\n"),
+        );
+        assert_eq!(normalized("let a = cr\"\\\"; // one\n"), normalized("let a = cr\"\\\"; // two\n"));
+        // Whitespace inside a raw string is its own.
+        assert_ne!(normalized("r\"a  b\""), normalized("r\"a b\""));
+        // Not raw strings: a raw identifier, an identifier ending in r.
+        assert_eq!(raw_string_end(b"r#type", 0), None);
+        assert_eq!(raw_string_end(b"ar\"x\"", 1), None);
+        assert_eq!(raw_string_end(b"br\"x\" y", 1), Some(5));
+        assert_eq!(raw_string_end(b"r##\"a\"#b\"##z", 0), Some(11));
+        assert_eq!(raw_string_end(b"r\"open", 0), Some(6));
+    }
+
+    /// The v0.7.2 entry key: version 2 of the concatenated input, which
+    /// [`cache_key`] streams (`tests/v072_cache_compat.rs` guards this line).
+    fn v072_key(id: &str, input: Vec<u8>) -> CacheKey {
+        CacheKey::for_version(id, 2, &input)
+    }
+
+    #[test]
+    fn a_streamed_key_is_the_key_of_the_concatenated_input() {
+        let (build, rules) = ([3; 32], [7; 32]);
+        for (wave32, diagnostics) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut input = build.to_vec();
+            input.extend([u8::from(wave32), u8::from(diagnostics)]);
+            input.extend(rules);
+            input.extend(b"container");
+            assert_eq!(
+                cache_key("shader.dxil", &build, wave32, diagnostics, &rules, b"container"),
+                v072_key("shader.dxil", input)
+            );
         }
     }
-    assert_eq!(*build_with_float(0b1101), keys[0b101], "only the three bits count");
 
-    // As the switch's values give them on NVIDIA: unset, `0`, `off` and a value not read are
-    // the default, no forms, and are [`build`]; `1` and `on` are all three.
-    let key_of = |value: Option<&str>| *build_with_float(wool_shader::emit::host_float_from(value));
-    let default = key_of(None);
-    assert_eq!(default, *build(), "unset: no forms");
-    for value in ["0", "off", "OFF", "", "8", "yes"] {
-        assert_eq!(key_of(Some(value)), default, "WOOL_HOST_FLOAT={value:?} keys as unset");
+    struct Fixture {
+        root: PathBuf,
+        cache: ShaderCache,
+        path: PathBuf,
     }
-    for value in ["1", "on", " 1 "] {
-        assert_eq!(key_of(Some(value)), keys[0b111], "WOOL_HOST_FLOAT={value:?} keys as all three forms");
+
+    impl Fixture {
+        fn new(name: &str) -> Self {
+            let root = std::env::temp_dir()
+                .join(format!("wool-shader-cache-{name}-{}", std::process::id()));
+            std::fs::create_dir(&root).unwrap();
+            let cache = ShaderCache::new();
+            cache.open(root.clone());
+            // Compute the original converter's key independently of cache_key().
+            let mut input = vec![3; 32];
+            input.extend([1, 0]);
+            input.extend([7; 32]);
+            input.extend(b"container");
+            let key = CacheKey::for_version("shader.dxil", 2, &input);
+            let path = cache.disk.get().unwrap().path_for(&key);
+            Self { root, cache, path }
+        }
+
+        fn key() -> CacheKey {
+            cache_key(variant_id(Variant::Base), &[3; 32], true, false, &[7; 32], b"container")
+        }
+
+        fn failures(&self) -> u64 {
+            self.cache.store_failures.load(Ordering::Relaxed)
+        }
+
+        fn load(
+            &self,
+            translate: impl FnOnce() -> Result<HostShader, String>,
+        ) -> Result<HostShader, String> {
+            self.cache.cached(
+                b"container",
+                Self::key,
+                |bytes| {
+                    assert_eq!(bytes, b"container");
+                    translate()
+                },
+                || true,
+            )
+        }
     }
-    assert_eq!(key_of(Some("5")), keys[0b101]);
-}
 
-/// The switches' part of the key: `WOOL_MESH_FOLD` unset and `=1` give the same key (both
-/// on), `=0` another; another switch's value still keys entries of its own.
-#[cfg(test)]
-#[test]
-fn mesh_fold_unset_and_one_key_the_same() {
-    let key = |pairs: &[(&str, &str)]| {
-        let mut hash = blake3::Hasher::new();
-        hash_switches(&mut hash, |name| {
-            pairs.iter().find(|(n, _)| *n == name).map(|(_, v)| std::ffi::OsString::from(v))
-        });
-        *hash.finalize().as_bytes()
-    };
-    let unset = key(&[]);
-    assert_eq!(unset, key(&[("WOOL_MESH_FOLD", "1")]), "WOOL_MESH_FOLD unset and =1");
-    assert_eq!(unset, key(&[("WOOL_MESH_FOLD", " on ")]));
-    assert_ne!(unset, key(&[("WOOL_MESH_FOLD", "0")]), "WOOL_MESH_FOLD=0 keys its own");
-    assert_eq!(key(&[("WOOL_MESH_FOLD", "0")]), key(&[("WOOL_MESH_FOLD", "off")]));
-    assert_ne!(unset, key(&[("WOOL_JOINED_LOADS", "1")]), "another switch still keys its own");
-}
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
 
-#[cfg(test)]
-#[path = "../../wool-shader/tests/page_boundaries/dispatch.rs"]
-mod page_boundary;
-
-#[cfg(test)]
-#[test]
-#[ignore = "requires D3D12 with shader model 6.6"]
-fn page_boundary_shader_cache_replays_dispatch() {
-    use wool_shader::emit::{self, host::Host};
-
-    let host = Host::new().expect("D3D12 host");
-    let unique = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!("wool-shader-boundary-{}-{unique}", std::process::id()));
-    let cache = Cache::open(&dir).expect("create empty shader cache");
-    let lookup = |cache: &Cache, container: &[u8], translate: fn(&[u8]) -> Result<HostShader, String>| {
-        let build = build();
-        cached(
-            cache,
-            "shader.dxil",
-            build,
-            emit::host_uses_wave32(),
-            emit::differs_by_diagnostics(container),
-            &emit::rules_for(container),
-            container,
-            translate,
-        )
-        .expect("load shader translation")
-    };
-
-    let before = counts();
-    page_boundary::resident_boundary_load(&host, |container| {
-        lookup(&cache, container, |bytes| emit::translate(bytes).map_err(|e| e.to_string()))
-    });
-    assert_eq!(counts(), (before.0, before.1 + 1), "cold dispatch must translate");
-
-    let cache = Cache::open(&dir).expect("reopen populated shader cache");
-    page_boundary::resident_boundary_load(&host, |container| {
-        lookup(&cache, container, |_| panic!("disk cache did not serve the translation"))
-    });
-    assert_eq!(counts(), (before.0 + 1, before.1 + 1), "warm dispatch must load from disk");
-    std::fs::remove_dir_all(dir).expect("remove test shader cache");
-}
-
-#[cfg(test)]
-#[test]
-fn scoped_rules_invalidation_preserves_unaffected_cache_entries() {
-    use std::sync::atomic::AtomicUsize;
-
-    let unique = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!("wool-shader-scoped-{}-{unique}", std::process::id()));
-    let cache = Cache::open(&dir).expect("open scoped cache");
-
-    let stub = |tag: u8| -> HostShader {
+    fn shader() -> HostShader {
         HostShader {
             stage: HwStage::Cs,
-            dxil: vec![0x44, 0x58, 0x42, 0x43, tag],
+            dxil: vec![1, 2, 3, 4],
             user_data: Vec::new(),
             samplers: Vec::new(),
             static_samplers: Vec::new(),
-            root_cbvs: Vec::new(),
-            root_srvs: Vec::new(),
-            root_uavs: Vec::new(),
+            root_cbvs: vec![2],
+            root_srvs: vec![3],
+            root_uavs: vec![4],
             root_indexed_views: Vec::new(),
-            half_views: Vec::new(),
-            half_accesses: 0,
-            lds_meetings: [0, 0],
-            constant_reads: Vec::new(),
-            slot_views: Vec::new(),
-            uniform_block: Vec::new(),
-            uniform_views: Vec::new(),
-            uniform_view_ends: Vec::new(),
+            half_views: vec![(1, 2)],
+            half_accesses: 1,
+            lds_meetings: [3, 1],
+            constant_reads: vec![(1, 2, 3, 4)],
+            slot_views: vec![(2, 1)],
+            promoted_cbvs: Vec::new(),
+            promoted_srvs: Vec::new(),
+            promoted_table_srvs: Vec::new(),
+            promoted_bundle: 0,
+            promoted_samplers: Vec::new(),
+            promoted_table_uavs: Vec::new(),
+            raw_uav_shift_base: 0,
+            packed_shifts: false,
         }
-    };
-
-    let build_digest = [0xAAu8; 32];
-    let containers: [&[u8]; 4] = [
-        b"bucket-rayquery",
-        b"bucket-alike",
-        b"bucket-own-bits",
-        b"bucket-plain",
-    ];
-    let base_rules: [[u8; 32]; 4] = [[1u8; 32], [2u8; 32], [3u8; 32], [0u8; 32]];
-
-    let run_pass = |rules: &[[u8; 32]; 4]| -> usize {
-        let misses = AtomicUsize::new(0);
-        for (i, &c) in containers.iter().enumerate() {
-            let tag = i as u8;
-            let got = cached(&cache, "shader.dxil", &build_digest, true, false, &rules[i], c, |_| {
-                misses.fetch_add(1, Ordering::Relaxed);
-                Ok(stub(tag))
-            })
-            .expect("cached lookup");
-            assert_eq!(got.dxil, vec![0x44, 0x58, 0x42, 0x43, tag]);
-        }
-        misses.load(Ordering::Relaxed)
-    };
-
-    // Cold pass: all 4 entries miss.
-    assert_eq!(run_pass(&base_rules), 4);
-    // Warm pass: all 4 hit on disk.
-    assert_eq!(run_pass(&base_rules), 0);
-
-    // Independent change in each scoped bucket invalidates only that 1 entry; 3 remain warm.
-    for bucket in 0..3 {
-        let mut mutated = base_rules;
-        mutated[bucket][0] ^= 0xFF;
-        assert_eq!(run_pass(&mutated), 1, "bucket {bucket} flip must miss exactly 1 entry");
-        // Immediate replay with the mutated rules is 100% warm again.
-        assert_eq!(run_pass(&mutated), 0);
     }
 
-    // Aux-only edit leaves both `build_digest` and `rules` unchanged: 0 misses.
-    assert_eq!(run_pass(&base_rules), 0);
-    std::fs::remove_dir_all(dir).expect("remove test scoped cache");
+    #[test]
+    fn unopened_cache_skips_probes_and_counts_only_requested_open_failure_once() {
+        let fixture = Fixture::new("unavailable");
+        let blocked = fixture.root.join("blocked");
+        std::fs::write(&blocked, b"file").unwrap();
+        let cache = ShaderCache::new();
+        let no_key = || -> CacheKey { panic!("unexpected cache key computation") };
+        assert_eq!(cache.cached_dxil(no_key), None);
+        assert_eq!(cache.store_failures.load(Ordering::Relaxed), 0);
+        cache.open(blocked.clone());
+        cache.open(blocked);
+        let result = cache.cached(b"container", no_key, |_| Ok(shader()), || true);
+        assert_eq!(result.unwrap(), shader());
+        assert_eq!(cache.cached_dxil(no_key), None);
+        assert_eq!(cache.store_failures.load(Ordering::Relaxed), 1);
+    }
+
+    /// A raw reflection sibling (Beer RR) has an entry of its own: never the
+    /// stock program's, and one per keep mask through its rules.
+    #[test]
+    fn rr_raw_siblings_keep_entries_apart_from_stock_and_each_keep_mask() {
+        use wool_shader::emit::RrRaw;
+        let raw = |keep| Variant::RrRaw(RrRaw { keep });
+        assert_eq!(variant_id(raw(0x444)), "shader-rr-raw.dxil");
+        for other in [Variant::Base, Variant::Quad, Variant::BaseUnpromoted, Variant::QuadUnpromoted] {
+            assert_ne!(variant_id(other), variant_id(raw(0x444)));
+        }
+        let key = |variant, rules: [u8; 32]| cache_key(variant_id(variant), &[3; 32], true, false, &rules, b"container");
+        assert_ne!(key(Variant::Base, [7; 32]), key(raw(0x444), [7; 32]));
+        assert_ne!(key(raw(0x444), [7; 32]), key(raw(0x244), [8; 32]));
+    }
+
+    #[test]
+    fn disk_probe_reads_only_the_persisted_variant_without_changing_stats() {
+        let fixture = Fixture::new("probe");
+        let cache = &fixture.cache;
+        assert_eq!(cache.cached_dxil(Fixture::key), None);
+        assert!(!fixture.path.exists());
+        assert_eq!(fixture.load(|| Ok(shader())).unwrap(), shader());
+        assert_eq!(cache.cached_dxil(Fixture::key), Some(shader().dxil));
+        let normal = variant_id(Variant::Base);
+        let quad = variant_id(Variant::Quad);
+        let stripped = postfx_key([7; 32], Strips { dof: true, ..Strips::default() });
+        for (id, wave, diagnostics, rules) in [
+            (quad, true, false, [7; 32]),
+            (normal, false, false, [7; 32]),
+            (normal, true, true, [7; 32]),
+            (normal, true, false, [8; 32]),
+            (normal, true, false, stripped),
+        ] {
+            let key = || cache_key(id, &[3; 32], wave, diagnostics, &rules, b"container");
+            assert_eq!(cache.cached_dxil(key), None);
+        }
+        let quad_key = || cache_key(quad, &[3; 32], true, false, &[7; 32], b"container");
+        let mut masked = shader();
+        masked.dxil = vec![8, 9];
+        let disk = cache.disk.get().unwrap();
+        let key = quad_key();
+        disk.store(&key, &encode(&key, &masked)).unwrap();
+        assert_eq!(cache.cached_dxil(quad_key), Some(masked.dxil));
+        assert_eq!(cache.cached_dxil(Fixture::key), Some(shader().dxil));
+        // A valid DXIL prefix with truncated metadata is not a usable entry.
+        let mut corrupt = encode(&Fixture::key(), &shader());
+        corrupt.truncate(corrupt.len() - blake3::OUT_LEN - 1);
+        let digest = entry_digest(&Fixture::key(), &corrupt);
+        corrupt.extend_from_slice(digest.as_bytes());
+        std::fs::write(&fixture.path, &corrupt).unwrap();
+        assert_eq!(cache.cached_dxil(Fixture::key), None);
+        assert_eq!(std::fs::read(&fixture.path).unwrap(), corrupt);
+        assert_eq!(cache.hits.load(Ordering::Relaxed), 0);
+        assert_eq!(cache.misses.load(Ordering::Relaxed), 1);
+        assert_eq!(fixture.failures(), 0);
+        // The gameplay path can still translate again and repair the entry.
+        assert_eq!(fixture.load(|| Ok(shader())).unwrap(), shader());
+        assert_eq!(cache.cached_dxil(Fixture::key), Some(shader().dxil));
+        assert_eq!(cache.misses.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn refused_lane_pairs_cannot_reuse_an_older_or_wave64_translation() {
+        let fixture = Fixture::new("lane-pairs");
+        let cache = &fixture.cache;
+        // A loop barrier can require pairing even when no rule by hash applies.
+        let key = |build, wave32| {
+            cache_key(variant_id(Variant::Base), &[build; 32], wave32, false, &[0; 32], b"container")
+        };
+        let previous = || key(1, true);
+        let wave64 = || key(2, false);
+        let wave32 = || key(2, true);
+        for existing in [previous(), wave64()] {
+            cache.cached(b"container", || existing, |_| Ok(shader()), || true).unwrap();
+        }
+        assert_eq!(cache.cached_dxil(wave32), None);
+        let refused = cache.cached(b"container", wave32, |_| Err("lane pairs refused".into()), || true);
+        assert_eq!(refused.unwrap_err(), "lane pairs refused");
+        assert_eq!(cache.cached_dxil(wave32), None);
+        assert_eq!(cache.cached_dxil(wave64), Some(shader().dxil));
+        assert_eq!(cache.cached_dxil(previous), Some(shader().dxil));
+    }
+
+    #[test]
+    fn damaged_entries_miss_both_reads_and_rebuild_once() {
+        let fixture = Fixture::new("integrity");
+        let cache = &fixture.cache;
+        let key = Fixture::key();
+        assert_eq!(fixture.load(|| Ok(shader())).unwrap(), shader());
+        let clean = std::fs::read(&fixture.path).unwrap();
+        let (body, digest) = clean.split_last_chunk::<{ blake3::OUT_LEN }>().unwrap();
+        assert!(body.starts_with(b"VSH5"));
+        let expected = blake3::hash(&[&key.as_bytes()[..], body].concat());
+        assert_eq!(digest, expected.as_bytes());
+
+        // All three changes preserve the stage, lengths and list structure.
+        let dxil_start = MAGIC.len() + 8; // stage and DXIL length
+        assert_eq!(&body[dxil_start..dxil_start + 4], &shader().dxil[..]);
+        let last_slot_entry = body.len() - 4;
+        for offset in [dxil_start, last_slot_entry, body.len()] {
+            let mut damaged = clean.clone();
+            damaged[offset] ^= 1;
+            std::fs::write(&fixture.path, &damaged).unwrap();
+            assert_eq!(cache.cached_dxil(Fixture::key), None);
+            assert_eq!(std::fs::read(&fixture.path).unwrap(), damaged);
+            assert_eq!(fixture.load(|| Ok(shader())).unwrap(), shader());
+            assert_eq!(std::fs::read(&fixture.path).unwrap(), clean);
+            assert_eq!(cache.cached_dxil(Fixture::key), Some(shader().dxil));
+            assert_eq!(fixture.load(|| panic!("expected warm hit")).unwrap(), shader());
+        }
+        assert_eq!(cache.misses.load(Ordering::Relaxed), 4);
+        assert_eq!(cache.hits.load(Ordering::Relaxed), 3);
+        assert_eq!(fixture.failures(), 0);
+    }
+
+    #[test]
+    fn valid_base_and_quad_entries_cannot_be_swapped() {
+        let fixture = Fixture::new("swapped");
+        let cache = &fixture.cache;
+        let disk = cache.disk.get().unwrap();
+        let quad = || cache_key(variant_id(Variant::Quad), &[3; 32], true, false, &[7; 32], b"container");
+        let mut masked = shader();
+        masked.dxil[0] ^= 1;
+        let base_bytes = encode(&Fixture::key(), &shader());
+        let quad_bytes = encode(&quad(), &masked);
+        assert_eq!(decode(&Fixture::key(), &base_bytes), Some(shader()));
+        assert_eq!(decode(&quad(), &quad_bytes), Some(masked.clone()));
+        disk.store(&Fixture::key(), &quad_bytes).unwrap();
+        disk.store(&quad(), &base_bytes).unwrap();
+        assert_eq!(cache.cached_dxil(Fixture::key), None);
+        assert_eq!(cache.cached_dxil(quad), None);
+        assert_eq!(fixture.load(|| Ok(shader())).unwrap(), shader());
+        let rebuilt = cache.cached(b"container", quad, |_| Ok(masked.clone()), || true).unwrap();
+        assert_eq!(rebuilt, masked);
+        assert_eq!(cache.cached_dxil(Fixture::key), Some(shader().dxil));
+        assert_eq!(cache.cached_dxil(quad), Some(masked.dxil));
+        assert_eq!(cache.misses.load(Ordering::Relaxed), 2);
+        assert_eq!(cache.hits.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn truncated_and_legacy_entries_are_rejected() {
+        let key = Fixture::key();
+        let mut bytes = encode(&key, &shader());
+        for end in 0..bytes.len() {
+            assert!(decode(&key, &bytes[..end]).is_none(), "length {end}");
+        }
+        bytes.truncate(bytes.len() - blake3::OUT_LEN);
+        // Entries of older formats (VSH4 of v0.4.2 and before, VSH1) are
+        // misses, translated again and replaced; they never fail a lookup.
+        for legacy in [b"VSH1", b"VSH4"] {
+            let mut bytes = bytes.clone();
+            bytes[..4].copy_from_slice(legacy);
+            assert!(decode(&key, &bytes).is_none());
+            // Even a matching digest cannot make an unsupported format valid.
+            let digest = entry_digest(&key, &bytes);
+            bytes.extend_from_slice(digest.as_bytes());
+            assert!(decode(&key, &bytes).is_none());
+        }
+    }
+
+    #[test]
+    fn test_modules_never_change_the_translator_stamp() {
+        let stamp = |s: &str| normalized(&without_test_modules(s));
+        let code = "fn a() -> u32 {\n    1\n}\n";
+        let with = |body: &str| format!("{code}\n#[cfg(test)]\nmod tests {{\n    {body}\n}}\nfn b() {{}}\n");
+        let bare = format!("{code}\nfn b() {{}}\n");
+        assert_eq!(stamp(&with("fn t() {}")), stamp(&with("fn u() { assert!(true) }")));
+        assert_eq!(without_test_modules(&with("fn t() {}")), bare);
+        // Checked-out sources may end their lines with CR LF.
+        let crlf = with("fn t() {}").replace('\n', "\r\n");
+        assert_eq!(without_test_modules(&crlf), bare.replace('\n', "\r\n"));
+        // Visibility and other names are the same module.
+        assert_eq!(without_test_modules("#[cfg(test)]\npub(super) mod testkit {\n    fn k() {}\n}\n"), "");
+        // Code after the module is still hashed.
+        assert_ne!(stamp(&with("fn t() {}")), stamp(&with("fn t() {}").replace("fn b", "fn c")));
+        // Anything but the rustfmt form is kept whole: a column-0 line that
+        // is not the closing brace (a line of a multi-line string too), a
+        // closing brace with more on its line, another attribute, a module in
+        // another file, a nested module, another item, an unclosed module.
+        for kept in [
+            "#[cfg(test)]\nmod tests {\nfn t() {}\n}\n",
+            "#[cfg(test)]\nmod tests {\n    fn t() {}\n} // end\n",
+            "#[cfg(test)]\n#[allow(unused)]\nmod tests {\n    fn t() {}\n}\n",
+            "#[cfg(test)]\nmod tests;\n",
+            "mod a {\n    #[cfg(test)]\n    mod tests {\n    }\n}\n",
+            "#[cfg(test)]\nfn helper() {\n}\n",
+            "#[cfg(test)]\nmod tests {\n    fn t() {}\n",
+        ] {
+            assert_eq!(without_test_modules(kept), kept);
+        }
+        // This file's own tests are left out, its entry encoding is not.
+        let own = without_test_modules(include_str!("shader_cache.rs"));
+        assert!(!own.contains("fn test_modules_never_change_the_translator_stamp"));
+        assert!(own.contains("const MAGIC: &[u8; 4] = b\"VSH5\";"));
+        assert!(own.contains("fn decode(key: &CacheKey"));
+        // Every translator source keeps its code: only `#[cfg(test)]` text goes.
+        for source in wool_shader::sources() {
+            let kept = without_test_modules(source);
+            assert!(kept.len() <= source.len());
+            for line in source.lines().filter(|l| l.starts_with("pub fn ")) {
+                assert!(kept.contains(line), "{line}");
+            }
+        }
+    }
+
+    #[test]
+    fn failed_publication_keeps_the_shader_and_retries_after_recovery() {
+        let fixture = Fixture::new("blocked");
+        // A regular file blocks creation of the shard even as administrator.
+        let shard = fixture.path.parent().unwrap();
+        std::fs::write(shard, b"blocked").unwrap();
+        assert_eq!(fixture.load(|| Ok(shader())).unwrap(), shader());
+        assert_eq!(fixture.failures(), 1);
+        assert_eq!(fixture.cache.cached_dxil(Fixture::key), None);
+        assert_eq!(
+            fixture.load(|| Err("validation failed".into())).unwrap_err(),
+            "validation failed"
+        );
+        assert_eq!(std::fs::read(shard).unwrap(), b"blocked");
+        assert_eq!(fixture.failures(), 1);
+        std::fs::remove_file(shard).unwrap();
+        // The temporary file can now be written, but rename cannot replace a directory.
+        std::fs::create_dir_all(&fixture.path).unwrap();
+        assert_eq!(fixture.load(|| Ok(shader())).unwrap(), shader());
+        assert_eq!(fixture.failures(), 2);
+        assert_eq!(fixture.cache.cached_dxil(Fixture::key), None);
+        std::fs::remove_dir(&fixture.path).unwrap();
+        assert_eq!(std::fs::read_dir(shard).unwrap().count(), 0);
+        assert_eq!(fixture.load(|| Ok(shader())).unwrap(), shader());
+        assert_eq!(
+            std::fs::read(&fixture.path).unwrap(),
+            encode(&Fixture::key(), &shader())
+        );
+        assert_eq!(fixture.load(|| panic!("expected a hit")).unwrap(), shader());
+        assert_eq!(fixture.cache.cached_dxil(Fixture::key), Some(shader().dxil));
+        assert_eq!(fixture.failures(), 2);
+    }
+
+    #[test]
+    fn invalid_entries_are_replaced_only_after_translation_succeeds() {
+        let fixture = Fixture::new("corrupt");
+        let mut corrupt = encode(&Fixture::key(), &shader());
+        corrupt.pop();
+        std::fs::create_dir_all(fixture.path.parent().unwrap()).unwrap();
+        std::fs::write(&fixture.path, &corrupt).unwrap();
+        assert_eq!(
+            fixture.load(|| Err("bad shader".into())).unwrap_err(),
+            "bad shader"
+        );
+        assert_eq!(std::fs::read(&fixture.path).unwrap(), corrupt);
+        assert_eq!(fixture.load(|| Ok(shader())).unwrap(), shader());
+        assert_eq!(fixture.load(|| panic!("expected repair")).unwrap(), shader());
+    }
+
+    #[test]
+    fn concurrent_misses_return_whole_shaders_and_leave_one_readable_entry() {
+        let fixture = Fixture::new("writers");
+        // Both callers must have missed before either can publish.
+        let translated = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    let result = fixture.load(|| {
+                        translated.wait();
+                        Ok(shader())
+                    });
+                    assert_eq!(result.unwrap(), shader());
+                });
+            }
+        });
+        assert_eq!(fixture.load(|| panic!("expected a hit")).unwrap(), shader());
+        let shard = fixture.path.parent().unwrap();
+        assert_eq!(std::fs::read_dir(shard).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn only_a_stripped_program_gets_a_key_of_its_own() {
+        let none = Strips::default();
+        // Nothing left out: the key part is the rules' own, as before the strips existed.
+        assert_eq!(postfx_key([7; 32], none), [7; 32]);
+        assert_eq!(postfx_key([0; 32], none), [0; 32]);
+        let keys = [
+            postfx_key([7; 32], Strips { vignette: true, ..none }),
+            postfx_key([7; 32], Strips { gradient: true, ..none }),
+            postfx_key([7; 32], Strips { dof: true, ..none }),
+            postfx_key([7; 32], Strips { heat_haze: true, ..none }),
+            postfx_key([7; 32], Strips { vignette: true, gradient: true, ..none }),
+            postfx_key([7; 32], Strips { vignette: true, gradient: true, dof: true, heat_haze: true }),
+        ];
+        for (n, key) in keys.iter().enumerate() {
+            assert_ne!(*key, [7; 32]);
+            assert!(keys[n + 1..].iter().all(|other| other != key));
+        }
+        // And of the rules too.
+        assert_ne!(postfx_key([8; 32], Strips { vignette: true, ..none }), keys[0]);
+    }
+
+    #[test]
+    fn each_effect_left_out_is_its_own_strip() {
+        let none = Strips::default();
+        // Every effect kept, as by default: nothing is left out.
+        assert_eq!(strips_of(true, true, true, true), none);
+        assert!(!strips_of(true, true, true, true).any());
+        assert_eq!(strips_of(false, true, true, true), Strips { dof: true, ..none });
+        assert_eq!(strips_of(true, false, true, true), Strips { vignette: true, ..none });
+        assert_eq!(strips_of(true, true, false, true), Strips { gradient: true, ..none });
+        assert_eq!(strips_of(true, true, true, false), Strips { heat_haze: true, ..none });
+        assert_eq!(
+            strips_of(false, false, false, false),
+            Strips { vignette: true, gradient: true, dof: true, heat_haze: true }
+        );
+    }
+
+    #[test]
+    fn a_translation_made_while_the_host_facts_moved_is_never_stored() {
+        let fixture = Fixture::new("moved");
+        let cache = &fixture.cache;
+        let moved = cache.cached(b"container", Fixture::key, |_| Ok(shader()), || false);
+        assert_eq!(moved.unwrap(), shader());
+        assert!(!fixture.path.exists());
+        assert_eq!(cache.cached_dxil(Fixture::key), None);
+        assert_eq!(fixture.load(|| Ok(shader())).unwrap(), shader());
+        assert_eq!(cache.cached_dxil(Fixture::key), Some(shader().dxil));
+    }
+
+    #[test]
+    fn the_identity_moves_with_sources_settings_and_warp() {
+        let settings = wool_shader::emit::effective_settings();
+        let base = source_stamp(&[1; 32], &settings, false);
+        assert_eq!(base, source_stamp(&[1; 32], &settings.clone(), false));
+        assert_ne!(base, source_stamp(&[2; 32], &settings, false));
+        assert_ne!(base, source_stamp(&[1; 32], &settings, true));
+        let mut opt = settings.clone();
+        opt.shader_opt ^= 1;
+        assert_ne!(base, source_stamp(&[1; 32], &opt, false));
+        let mut facts = settings.clone();
+        facts.facts.view_heap += 1;
+        assert_ne!(base, source_stamp(&[1; 32], &facts, false));
+        let mut switched = settings.clone();
+        switched.switches[0].1 = Some(match &settings.switches[0].1 {
+            Some(v) if v == "1" => "0".into(),
+            _ => "1".into(),
+        });
+        assert_ne!(base, source_stamp(&[1; 32], &switched, false));
+        // A snapshot is current only for the facts and the WARP choice it was taken with.
+        let state = BuildState { warp: false, source: base, settings: settings.clone() };
+        assert!(state.matches(settings.facts, false));
+        assert!(!state.matches(settings.facts, true));
+        assert!(!state.matches(facts.facts, false));
+        // The sources digest is this build's, taken once.
+        assert_eq!(sources_digest(), sources_digest());
+        assert_ne!(sources_digest(), &[0; 32]);
+    }
+
+    #[test]
+    fn a_shader_with_promoted_bindings_round_trips() {
+        let mut s = shader();
+        s.promoted_cbvs = vec![(128, 0, 2), (129, 1, 5)];
+        s.promoted_srvs = vec![(160, 0, 3, 256)];
+        s.promoted_table_srvs = vec![(0, 0, 1, 2), (1, 0, 2, 11), (2, 1, 0, 2), (3, 1, 1, 7), (5, 1, 4, 2)];
+        s.promoted_bundle = 3;
+        s.promoted_samplers = vec![(0, 2, 1, 4), (4, 2, 8, 2)];
+        s.promoted_table_uavs = vec![(0, 1, 10, 11), (1, 1, 11, 2)];
+        s.raw_uav_shift_base = 1;
+        s.packed_shifts = true;
+
+        let key = Fixture::key();
+        let bytes = encode(&key, &s);
+        assert_eq!(&bytes[..4], b"VSH5");
+        assert_eq!(decode(&key, &bytes).as_ref(), Some(&s));
+        assert_eq!(s.table_srv_split().0.len(), 2);
+        assert_eq!(s.bundle_range(), Some((2, 4)));
+        assert_eq!(wool_shader::emit::promoted_tables_of(5, 3, 2, 2), 6);
+
+        let plain = HostShader {
+            promoted_cbvs: Vec::new(),
+            promoted_srvs: Vec::new(),
+            promoted_table_srvs: Vec::new(),
+            promoted_bundle: 0,
+            promoted_samplers: Vec::new(),
+            promoted_table_uavs: Vec::new(),
+            raw_uav_shift_base: 0,
+            packed_shifts: false,
+            ..s
+        };
+        assert_eq!(decode(&key, &encode(&key, &plain)).as_ref(), Some(&plain));
+        assert!(!plain.has_promotions());
+    }
 }

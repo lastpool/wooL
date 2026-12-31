@@ -55,7 +55,7 @@ pub(crate) enum Call {
 }
 
 const CALLS: usize = 6;
-pub(crate) const NAMES: [&str; CALLS] = [
+const NAMES: [&str; CALLS] = [
     "ExecuteCommandLists",
     "a queue's Signal",
     "a queue's Wait",
@@ -94,7 +94,6 @@ fn now() -> u64 {
 
 /// `what` happens now.
 pub(crate) fn happened(what: Then) {
-    crate::hitch::touch();
     if !crate::cardzones::times() {
         return;
     }
@@ -117,30 +116,25 @@ thread_local! {
     static INSIDE: Cell<bool> = const { Cell::new(false) };
 }
 
-/// A call being timed ([`call`]), here and for the long frames' lines
-/// (`crate::hitch`).
-pub(crate) struct Timed(Option<(Call, Instant)>, Option<crate::hitch::Inside>);
+/// A call being timed ([`call`]).
+pub(crate) struct Timed(Option<(Call, Instant)>);
 
 /// The title made the call `what` on this thread: timed until what this
 /// returns is dropped.
 pub(crate) fn call(what: Call) -> Timed {
-    let hitch = crate::hitch::enter(what as usize, matches!(what, Call::Present));
     if !crate::cardzones::times() || INSIDE.replace(true) {
-        return Timed(None, hitch);
+        return Timed(None);
     }
     match what {
         Call::Present => PRESENT_AT.store(now(), Relaxed),
         Call::Execute => happened(Then::Execute),
         _ => {}
     }
-    Timed(Some((what, Instant::now())), hitch)
+    Timed(Some((what, Instant::now())))
 }
 
 impl Drop for Timed {
     fn drop(&mut self) {
-        if let Some(inside) = self.1.take() {
-            crate::hitch::leave(inside);
-        }
         let Some((what, since)) = self.0 else { return };
         INSIDE.set(false);
         let us = since.elapsed().as_micros() as u64;
@@ -175,8 +169,11 @@ static FENCES: Mutex<Fences> = Mutex::new(Fences { pending: Vec::new(), sums: Ve
 /// from the pending ones here.
 const PENDING_MOST: usize = 4096;
 
-/// The title called a queue's `Signal` of `fence` to `value`.
+/// The title called a queue's `Signal` of `fence` to `value`. Always told
+/// to the fence ([`crate::fence::asked`]): a CPU wait for a value the
+/// signal covers then waits for that signal alone, not every flight.
 pub(crate) fn signalled(fence: usize, value: u64) {
+    crate::fence::asked(fence as crate::object::This, value);
     if !crate::cardzones::times() {
         return;
     }
@@ -249,12 +246,6 @@ const LOOP_GAP: Duration = Duration::from_micros(100);
 thread_local! {
     /// This thread's last `Sleep` counted: the place, and when it returned.
     static LAST_SLEEP: Cell<Option<(usize, Instant)>> = const { Cell::new(None) };
-}
-
-/// What walks a thread's stack (`wool_loader::stack_of`) and names a code
-/// address, for the samples of long frames (`WOOL_HITCH_MS`, `crate::hitch`).
-pub fn hitch_stacks_with(walk: fn(u32) -> Vec<u64>, name: fn(usize) -> String) {
-    crate::hitch::stacks_with(walk, name);
 }
 
 /// The title called `Sleep(ms)` from `at` (the return address's offset in
@@ -376,4 +367,23 @@ pub(crate) fn report(frames: f64) {
         slept_us as f64 / 1e3 / frames,
         if fences.is_empty() { "none signalled".to_owned() } else { fences.join("; ") },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::object::{S_OK, This};
+
+    #[test]
+    fn a_queue_signal_tells_the_fence_what_value_is_coming() {
+        let mut fence: This = std::ptr::null();
+        let made = crate::fence::create(std::ptr::null(), 0, 0, &crate::fence::FENCE_IIDS[0], &mut fence);
+        assert_eq!(made, S_OK);
+        // Recorded with the card's times off too: the wait depends on it.
+        signalled(fence as usize, 7);
+        signalled(fence as usize, 3);
+        assert!(crate::fence::covers(fence, 7));
+        assert!(!crate::fence::covers(fence, 8));
+        crate::object::release(fence);
+    }
 }

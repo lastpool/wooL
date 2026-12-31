@@ -4,12 +4,7 @@
 //! size. The target dumps, the operations, cells and bytes are in builds
 //! with diagnostics only: for the frames `WOOL_CAPTURE_FRAMES` lists with
 //! `WOOL_DUMP_TARGETS` set, and for a frame asked for on demand
-//! ([`key`], F7; or a file named `now` in the folder).
-//!
-//! With the tracer (`blackbox`), the report key (F9, `report_key`) saves one frame,
-//! full size, with `frame.txt` (what the layer holds of that frame) into a
-//! report folder (`crate::blackbox`, kind `key`). Until it is pressed it
-//! costs a load of one value at each present.
+//! ([`key`], F6; or a file named `now` in the folder).
 
 use std::path::PathBuf;
 
@@ -22,6 +17,26 @@ pub(crate) fn folder() -> Option<&'static PathBuf> {
     FOLDER
         .get_or_init(|| std::env::var_os("WOOL_CAPTURE").map(PathBuf::from))
         .as_ref()
+}
+
+/// With `WOOL_CAPTURE_SCENE=1`, read back the rendered scene plane directly
+/// instead of the swap-chain back buffer (avoids occluded swap-chain reads).
+pub(crate) fn scene_only() -> bool {
+    static SCENE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SCENE.get_or_init(|| std::env::var_os("WOOL_CAPTURE_SCENE").is_some_and(|v| v != "0" && !v.is_empty()))
+}
+
+/// Whether a saved picture is read from the swap chain's buffer and not from the title's own
+/// texture: where the two differ. `drawn`: the interface's planes were laid over it; `exposed`:
+/// the player's exposure was; `warped`: Frame Warp moved it. A title that has its interface in
+/// the picture itself lays no plane, and is changed by the other two all the same.
+pub(crate) fn from_the_screen(drawn: bool, exposed: bool, warped: bool, scene_only: bool) -> bool {
+    (drawn || exposed || warped) && !scene_only
+}
+
+fn full_res() -> bool {
+    static FULL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FULL.get_or_init(|| std::env::var_os("WOOL_CAPTURE_FULLRES").is_some_and(|v| v != "0" && !v.is_empty()))
 }
 
 /// The frame asked for on demand ([`listed`]), `u64::MAX` for none.
@@ -41,7 +56,7 @@ fn on_demand(frame: u64) -> bool {
     now != u64::MAX && frame >= now && frame - now < frames
 }
 
-/// The capture key was pressed (`wool_hle`'s input: F7, in builds with
+/// The capture key was pressed (`wool_hle`'s input: F6, in builds with
 /// diagnostics): a frame is captured whole: its picture, its operations
 /// and every target it writes ([`dump_targets`]; some thousand files,
 /// during which the title stands).
@@ -222,16 +237,14 @@ fn world_on() -> bool {
 /// The first frame that ran 500 draws or more (`WOOL_CAPTURE_WORLD`).
 static WORLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
 
-/// At the present of `frame`: the draws run on the host so far.
-pub(crate) fn frame_drew(frame: u64, drawn: u64) {
+/// Share the present thread's world-frame classification with HDR startup.
+pub(crate) fn frame_drew(frame: u64, world: bool) {
     use std::sync::atomic::Ordering::Relaxed;
-    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let before = LAST.swap(drawn, Relaxed);
     if world_on()
-        && drawn.saturating_sub(before) >= 500
+        && world
         && WORLD.compare_exchange(u64::MAX, frame, Relaxed, Relaxed).is_ok()
     {
-        tracing::debug!(frame, "capture: the first frame of 500 draws or more; frames {} and {} are captured", frame + 2, frame + 6);
+        tracing::info!(frame, "capture: the first frame of 500 draws or more; frames {} and {} are captured", frame + 2, frame + 6);
         #[cfg(feature = "diagnostics")]
         if let Some(folder) = folder() {
             let lines: Vec<String> = std::mem::take(&mut *RING.lock().unwrap_or_else(|e| e.into_inner())).into();
@@ -241,17 +254,8 @@ pub(crate) fn frame_drew(frame: u64, drawn: u64) {
     }
 }
 
-/// Whether frame `n` is saved: by the report key, or by the capture folder's rules.
+/// Whether frame `n` is saved.
 pub(crate) fn wanted(n: u64) -> bool {
-    #[cfg(feature = "blackbox")]
-    if key_frame(n) {
-        return true;
-    }
-    folder_wanted(n)
-}
-
-/// Whether frame `n` is saved into the capture folder (`WOOL_CAPTURE`).
-fn folder_wanted(n: u64) -> bool {
     // Before the world, with `WOOL_CAPTURE_WORLD`: every 16th frame too
     // (small pictures of menus, loading screens and title cards).
     let before_world = world_on() && n.is_multiple_of(16) && WORLD.load(std::sync::atomic::Ordering::Relaxed) == u64::MAX;
@@ -270,65 +274,193 @@ fn folder_wanted(n: u64) -> bool {
     folder().is_some() && (n.is_power_of_two() || listed(n) || before_world || in_world)
 }
 
-/// Saves 8-bit RGBA or BGRA rows (`pitch` bytes apart) as frame `n`.
-pub(crate) fn save(n: u64, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
-    #[cfg(feature = "blackbox")]
-    if !folder_wanted(n) {
-        // The report key's frame alone: its picture goes to the report.
-        return;
-    }
-    save_as(&format!("frame-{n}"), width, height, pitch, bgra, rows);
+/// A picture asked for: where it goes, and whether the player is told of it.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Shot {
+    path: PathBuf,
+    told: bool,
 }
 
-/// Saves 8-bit RGBA or BGRA rows as `<name>.png`, at half size. The rows
-/// are taken here; the picture is compressed and written by a thread of
-/// its own (on the submitting thread that was 18% of its time with every
-/// 8th frame saved: a run's profile).
-fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
-    let Some(folder) = folder() else { return };
-    let (w, h) = ((width / 2).max(1), (height / 2).max(1));
-    // Filter byte 0 per row, then RGB of every other pixel of every other row.
-    let mut raw = Vec::with_capacity((w as usize * 3 + 1) * h as usize);
-    for y in 0..h as usize {
-        raw.push(0);
-        let row = &rows[(2 * y).min(height as usize - 1) * pitch..];
-        for x in 0..w as usize {
-            let p = &row[(2 * x).min(width as usize - 1) * 4..][..3];
-            if bgra {
-                raw.extend([p[2], p[1], p[0]]);
-            } else {
-                raw.extend_from_slice(p);
-            }
+/// A single screenshot requested by Photo Mode (`XAppCaptureTakeScreenshot`)
+/// or by a report.
+static SHOT: std::sync::Mutex<Option<Shot>> = std::sync::Mutex::new(None);
+
+/// Held by each test that asks for one.
+#[cfg(test)]
+pub(crate) static SHOT_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Requests that the next presented frame be saved at full resolution to `path`.
+pub fn shoot(path: PathBuf) {
+    *SHOT.lock().unwrap_or_else(|e| e.into_inner()) = Some(Shot { path, told: true });
+}
+
+/// [`shoot`] for a report, which says itself what it saved. A photo asked
+/// for in the same moment goes first.
+pub(crate) fn shoot_for_report(path: PathBuf) {
+    SHOT.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(Shot { path, told: false });
+}
+
+/// Takes back a report's request that no picture has answered, so that a
+/// later one does not go into its folder; false if it was taken up.
+pub(crate) fn unshoot(path: &std::path::Path) -> bool {
+    SHOT.lock().unwrap_or_else(|e| e.into_inner()).take_if(|shot| shot.path == path).is_some()
+}
+
+/// Consumes a pending screenshot request, if any.
+pub(crate) fn take_shot() -> Option<Shot> {
+    SHOT.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PixelFormat {
+    Rgba8,
+    Bgra8,
+    Rgb10A2Sdr,
+    Rgb10A2Hdr10 { paper_white: f32 },
+}
+
+fn pq_to_nits(v: f32) -> f32 {
+    const M1: f32 = 2610.0 / 16384.0;
+    const M2: f32 = 2523.0 / 4096.0 * 128.0;
+    const C1: f32 = 3424.0 / 4096.0;
+    const C2: f32 = 2413.0 / 4096.0 * 32.0;
+    const C3: f32 = 2392.0 / 4096.0 * 32.0;
+    let vp = v.clamp(0.0, 1.0).powf(1.0 / M2);
+    let num = (vp - C1).max(0.0);
+    let den = (C2 - C3 * vp).max(1e-6);
+    10_000.0 * (num / den).powf(1.0 / M1)
+}
+
+/// [`pq_to_nits`] of each 10-bit code: a frame has millions of them.
+static PQ_NITS: std::sync::LazyLock<Vec<f32>> =
+    std::sync::LazyLock::new(|| (0..1024).map(|code| pq_to_nits(code as f32 / 1023.0)).collect());
+
+/// Light on an HDR10 picture, 1 being its paper white, for a picture that has no more than that: as it is up to half
+/// of it, then bent so that what is brighter still differs. The whole range bent the same way (`v / (1 + v)`) would
+/// leave paper white at half its light and the whole picture dull.
+fn roll_off(v: f32) -> f32 {
+    const KNEE: f32 = 0.5;
+    if v <= KNEE { v } else { KNEE + (1.0 - KNEE) * (v - KNEE) / (1.0 - 2.0 * KNEE + v) }
+}
+
+fn linear_to_srgb_u8(v: f32) -> u8 {
+    let c = v.clamp(0.0, 1.0);
+    let s = if c <= 0.003_130_8 {
+        12.92 * c
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    };
+    (s * 255.0).round().clamp(0.0, 255.0) as u8
+}
+
+fn decode_rgb(pixel: &[u8], fmt: PixelFormat) -> [u8; 3] {
+    match fmt {
+        PixelFormat::Rgba8 => [pixel[0], pixel[1], pixel[2]],
+        PixelFormat::Bgra8 => [pixel[2], pixel[1], pixel[0]],
+        PixelFormat::Rgb10A2Sdr => {
+            let w = u32::from_le_bytes([pixel[0], pixel[1], pixel[2], pixel[3]]);
+            let conv = |c: u32| ((c * 255 + 511) / 1023) as u8;
+            [conv(w & 0x3FF), conv((w >> 10) & 0x3FF), conv((w >> 20) & 0x3FF)]
+        }
+        PixelFormat::Rgb10A2Hdr10 { paper_white } => {
+            let w = u32::from_le_bytes([pixel[0], pixel[1], pixel[2], pixel[3]]);
+            let norm = 1.0 / paper_white.max(80.0);
+            let [r, g, b] = [w, w >> 10, w >> 20].map(|code| PQ_NITS[(code & 0x3FF) as usize] * norm);
+            // ITU-R BT.2020 linear -> BT.709 linear, then the roll-off and the sRGB OETF.
+            let r709 = (1.660_491 * r - 0.587_641 * g - 0.072_850 * b).max(0.0);
+            let g709 = (-0.124_550 * r + 1.132_900 * g - 0.008_349 * b).max(0.0);
+            let b709 = (-0.018_151 * r - 0.100_579 * g + 1.118_730 * b).max(0.0);
+            [r709, g709, b709].map(|light| linear_to_srgb_u8(roll_off(light)))
         }
     }
-    let path = folder.join(format!("{name}.png"));
+}
+
+/// Formats a screenshot path for the brief on-screen save toast, stripping
+/// `USERPROFILE` when present so `Pictures\wooL\...png` fits cleanly.
+fn format_toast_path(path: &std::path::Path) -> String {
+    if let Some(profile) = std::env::var_os("USERPROFILE")
+        && let Ok(rel) = path.strip_prefix(profile)
+        && !rel.as_os_str().is_empty()
+    {
+        return rel.display().to_string();
+    }
+    path.display().to_string()
+}
+
+/// Saves pixel rows as `<name>.png` in the capture folder (at half size unless
+/// `WOOL_CAPTURE_FULLRES` is set).
+fn save_as_fmt(name: &str, width: u32, height: u32, pitch: usize, fmt: PixelFormat, rows: &[u8]) {
+    let Some(folder) = folder() else { return };
+    let step = if full_res() { 1usize } else { 2usize };
+    save_png(folder.join(format!("{name}.png")), width, height, pitch, fmt, rows, step, false);
+}
+
+/// Encodes rows to an 8-bit RGB PNG at `path`. Only the rows are taken here;
+/// a thread of its own reads their colours, compresses and writes: on the
+/// presenting thread that held the game up, most of a second for the light
+/// of a large HDR picture.
+fn save_png(
+    path: PathBuf,
+    width: u32,
+    height: u32,
+    pitch: usize,
+    fmt: PixelFormat,
+    rows: &[u8],
+    step: usize,
+    notify: bool,
+) {
+    let (w, h) = ((width / step as u32).max(1), (height / step as u32).max(1));
+    // Every `step`-th row, without the padding between them.
+    let mut kept = Vec::with_capacity(width as usize * 4 * h as usize);
+    for y in 0..h as usize {
+        let row = &rows[(step * y).min(height as usize - 1) * pitch..];
+        kept.extend_from_slice(&row[..width as usize * 4]);
+    }
     let write = move || {
-        let png = png_of(w, h, &raw);
+        // Filter byte 0 per row, then RGB of every `step`-th pixel.
+        let mut raw = Vec::with_capacity((w as usize * 3 + 1) * h as usize);
+        for row in kept.chunks_exact(width as usize * 4) {
+            raw.push(0);
+            for x in 0..w as usize {
+                let p = &row[(step * x).min(width as usize - 1) * 4..][..4];
+                raw.extend_from_slice(&decode_rgb(p, fmt));
+            }
+        }
+        drop(kept);
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut header = Vec::new();
+        header.extend(w.to_be_bytes());
+        header.extend(h.to_be_bytes());
+        header.extend([8, 2, 0, 0, 0]); // 8-bit RGB
+        chunk(&mut png, b"IHDR", &header);
+        let mut compressed = vec![0u8; zlib_rs::compress_bound(raw.len())];
+        let (idat, rc) = zlib_rs::compress_slice(&mut compressed, &raw, zlib_rs::DeflateConfig::new(3));
+        debug_assert_eq!(rc, zlib_rs::ReturnCode::Ok);
+        chunk(&mut png, b"IDAT", idat);
+        chunk(&mut png, b"IEND", &[]);
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let _ = std::fs::create_dir_all(parent);
+        }
         match std::fs::write(&path, png) {
-            Ok(()) => tracing::trace!(path = %path.display(), "capture: picture saved"),
+            Ok(()) => {
+                if notify {
+                    tracing::info!(path = %path.display(), "capture: picture saved");
+                    let label = format_toast_path(&path);
+                    if let Some(_card) = crate::overlay::try_show_news(wool_core::i18n::text("overlay.photo_saved"), &label) {
+                        std::thread::sleep(std::time::Duration::from_secs(4));
+                    }
+                } else {
+                    tracing::trace!(path = %path.display(), "capture: picture saved");
+                }
+            }
             Err(e) => tracing::warn!(error = %e, path = %path.display(), "capture: picture not saved"),
         }
     };
     if let Err(e) = std::thread::Builder::new().name("capture".into()).spawn(write) {
         tracing::warn!(error = %e, "capture: picture not saved; no thread for it");
     }
-}
-
-/// A PNG of `w` x `h` 8-bit RGB pixels, `raw` being its rows each led by
-/// filter byte 0.
-fn png_of(w: u32, h: u32, raw: &[u8]) -> Vec<u8> {
-    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
-    let mut header = Vec::new();
-    header.extend(w.to_be_bytes());
-    header.extend(h.to_be_bytes());
-    header.extend([8, 2, 0, 0, 0]); // 8-bit RGB
-    chunk(&mut png, b"IHDR", &header);
-    let mut compressed = vec![0u8; zlib_rs::compress_bound(raw.len())];
-    let (idat, rc) = zlib_rs::compress_slice(&mut compressed, raw, zlib_rs::DeflateConfig::new(3));
-    debug_assert_eq!(rc, zlib_rs::ReturnCode::Ok);
-    chunk(&mut png, b"IDAT", idat);
-    chunk(&mut png, b"IEND", &[]);
-    png
 }
 
 fn chunk(png: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
@@ -349,276 +481,6 @@ fn crc32(bytes: &[u8]) -> u32 {
         }
     }
     !crc
-}
-
-// The report key (F9): one frame and what the layer holds of it, into a
-// report folder.
-
-/// The frame the report key asked for, `u64::MAX` for none.
-#[cfg(feature = "blackbox")]
-static KEY_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
-/// From a press until its report is written: another press is ignored.
-#[cfg(feature = "blackbox")]
-static KEY_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// Draws and dispatches so far at the present before the key's frame.
-#[cfg(feature = "blackbox")]
-static KEY_COUNTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
-
-/// The report key was pressed (`wool_hle`'s input, F9): the frame two
-/// presents on is read back at its present (the waited path a saved frame
-/// takes) and written with `frame.txt` into a report folder. A press while
-/// one is being taken is said and ignored.
-#[cfg(feature = "blackbox")]
-pub fn report_key() {
-    use std::sync::atomic::Ordering::Relaxed;
-    if KEY_BUSY.swap(true, Relaxed) {
-        tracing::warn!("capture key: pressed while the last press is still being written; this press is ignored");
-        return;
-    }
-    let frame = crate::queue::presented() + 2;
-    KEY_FRAME.store(frame, Relaxed);
-    tracing::warn!(frame, "capture key: pressed here (F9); frame {frame} is captured into a report");
-}
-
-/// Whether frame `n` is the report key's.
-#[cfg(feature = "blackbox")]
-pub(crate) fn key_frame(n: u64) -> bool {
-    KEY_FRAME.load(std::sync::atomic::Ordering::Relaxed) == n
-}
-
-/// At the start of the present of `frame`: one load while no key is
-/// pressed. The present before the key's frame notes the draw counts and,
-/// with `WOOL_CAPTURE_PROGRAMS=1`, arms the program list; a key frame that
-/// went by unread (a present that ended early) frees the key.
-#[cfg(feature = "blackbox")]
-pub(crate) fn at_present(frame: u64) {
-    use std::sync::atomic::Ordering::Relaxed;
-    let key = KEY_FRAME.load(Relaxed);
-    if key == u64::MAX {
-        return;
-    }
-    if frame + 1 == key {
-        KEY_COUNTS[0].store(crate::draw::drawn(), Relaxed);
-        KEY_COUNTS[1].store(crate::draw::dispatched(), Relaxed);
-        if programs_on() {
-            PROGRAMS.lock().unwrap_or_else(|e| e.into_inner()).clear();
-            crate::draw::arm_programs(true);
-        }
-    } else if frame > key {
-        crate::draw::arm_programs(false);
-        KEY_FRAME.store(u64::MAX, Relaxed);
-        KEY_BUSY.store(false, Relaxed);
-        tracing::warn!(frame = key, "capture key: the frame went by without being read back; press again");
-    }
-}
-
-/// `WOOL_CAPTURE_PROGRAMS=1`: the report key's `frame.txt` lists the
-/// programs drawn with between the two presents before its picture. Off,
-/// nothing is armed, and a draw reads nothing for it (`crate::draw`'s
-/// armed bit rides on its own count).
-#[cfg(feature = "blackbox")]
-fn programs_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("WOOL_CAPTURE_PROGRAMS").is_ok_and(|v| v.trim() == "1"))
-}
-
-/// The armed frame's programs: the host pipeline's shaders (its name), in
-/// first-use order, with draws and dispatches of each.
-#[cfg(feature = "blackbox")]
-static PROGRAMS: std::sync::Mutex<Vec<(usize, String, u32)>> = std::sync::Mutex::new(Vec::new());
-
-/// A draw or dispatch with the title's pipeline `pipeline` while the
-/// program list is armed (`crate::draw`).
-#[cfg(feature = "blackbox")]
-pub(crate) fn note_program(pipeline: usize) {
-    let mut programs = PROGRAMS.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(p) = programs.iter_mut().find(|p| p.0 == pipeline) {
-        p.2 += 1;
-        return;
-    }
-    let name = crate::pipeline::host_pipeline(pipeline as crate::object::This)
-        .map_or_else(|| "(no host pipeline)".to_owned(), |p| p.name.clone());
-    programs.push((pipeline, name, 1));
-}
-
-/// What the present holds of the key's frame, for `frame.txt`.
-#[cfg(feature = "blackbox")]
-pub(crate) struct KeyFacts {
-    pub frame: u64,
-    /// The shown texture: width, height, format.
-    pub shown: (u32, u32, u32),
-    /// The planes over it: width, height, format read in.
-    pub planes: Vec<(u32, u32, u32)>,
-    /// The picture: width, height, the swap chain's format, and whether it
-    /// was read from the back buffer (planes drawn) or the shown texture.
-    pub picture: (u32, u32, u32, bool),
-    /// Times between presents since the frame line, in microseconds.
-    pub gaps: Vec<u32>,
-}
-
-/// The times between presents `gaps` (microseconds) in short.
-#[cfg(feature = "blackbox")]
-pub(crate) fn gaps_summary(gaps: &[u32]) -> String {
-    if gaps.is_empty() {
-        return "none yet".into();
-    }
-    let mut sorted = gaps.to_vec();
-    sorted.sort_unstable();
-    let at = |share: f64| f64::from(sorted[((sorted.len() - 1) as f64 * share).round() as usize]) / 1e3;
-    format!(
-        "{} frames: shortest {:.1} ms, median {:.1}, 95th percentile {:.1}, 99th {:.1}, longest {:.1}",
-        sorted.len(),
-        at(0.0),
-        at(0.5),
-        at(0.95),
-        at(0.99),
-        at(1.0)
-    )
-}
-
-/// At the key frame's present, after its read-back was waited for: the
-/// picture's rows taken, the rest written by a thread of its own (the
-/// report folder, the picture full size, `frame.txt`).
-#[cfg(feature = "blackbox")]
-pub(crate) fn key_report(read: Option<(&ID3D12Resource, &D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>, facts: KeyFacts) {
-    use std::sync::atomic::Ordering::Relaxed;
-    KEY_FRAME.store(u64::MAX, Relaxed);
-    crate::draw::arm_programs(false);
-    let drew = [
-        crate::draw::drawn().saturating_sub(KEY_COUNTS[0].load(Relaxed)),
-        crate::draw::dispatched().saturating_sub(KEY_COUNTS[1].load(Relaxed)),
-    ];
-    let programs = programs_on().then(|| std::mem::take(&mut *PROGRAMS.lock().unwrap_or_else(|e| e.into_inner())));
-    // The rows, copied as they are: the conversion is the thread's.
-    let picture = read.and_then(|(buffer, footprint)| {
-        let f = footprint.Footprint;
-        let mut data = std::ptr::null_mut();
-        // SAFETY: the copy finished (the key's frame is waited for); the
-        // mapping spans the footprint's rows.
-        unsafe {
-            buffer.Map(0, None, Some(&mut data)).ok()?;
-            let len = f.RowPitch as usize * f.Height as usize;
-            let rows = std::slice::from_raw_parts(data.cast::<u8>(), len).to_vec();
-            buffer.Unmap(0, None);
-            Some((f.Width, f.Height, f.RowPitch as usize, f.Format.0 as u32, rows))
-        }
-    });
-    let write = move || {
-        let text = frame_text(&facts, drew, programs.as_deref());
-        let Some(folder) = crate::blackbox::pack(crate::blackbox::Kind::Key, &format!("capture key (F9) pressed; frame {}", facts.frame)) else {
-            tracing::warn!(frame = facts.frame, "capture key: no report folder could be written");
-            KEY_BUSY.store(false, Relaxed);
-            return;
-        };
-        let picture_note = match picture {
-            None => "not read back".to_owned(),
-            Some((w, h, pitch, format, rows)) => match rgb_rows(format, w, h, pitch, &rows) {
-                None => format!("not saved: format {format} is not 8-bit colour or 10-bit RGB"),
-                Some(raw) => match std::fs::write(folder.join("frame.png"), png_of(w, h, &raw)) {
-                    Ok(()) => format!("frame.png, {w}x{h}"),
-                    Err(e) => format!("not saved: {e}"),
-                },
-            },
-        };
-        let text = format!("{text}picture file: {picture_note}\n");
-        let _ = std::fs::write(folder.join("frame.txt"), crate::blackbox::mask_profile(&text));
-        tracing::warn!(
-            frame = facts.frame,
-            "capture key: the frame is saved in {} ({picture_note})",
-            crate::blackbox::mask_profile(&folder.display().to_string())
-        );
-        KEY_BUSY.store(false, Relaxed);
-    };
-    if let Err(e) = std::thread::Builder::new().name("wool-capture-key".into()).spawn(write) {
-        tracing::warn!(error = %e, "capture key: no thread to write the report");
-        KEY_BUSY.store(false, Relaxed);
-    }
-}
-
-/// Rows of format `format` (`pitch` bytes apart) as PNG rows of 8-bit RGB,
-/// each led by filter byte 0, full size: 8-bit RGBA or BGRA, or 10-bit RGB
-/// (its top 8 bits; an HDR10 picture so shows its encoded values).
-#[cfg(feature = "blackbox")]
-fn rgb_rows(format: u32, width: u32, height: u32, pitch: usize, rows: &[u8]) -> Option<Vec<u8>> {
-    let (w, h) = (width as usize, height as usize);
-    let kind = match DXGI_FORMAT(format as i32) {
-        DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => 0,
-        DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => 1,
-        DXGI_FORMAT_R10G10B10A2_UNORM => 2,
-        _ => return None,
-    };
-    if rows.len() < pitch * h.saturating_sub(1) + w * 4 {
-        return None;
-    }
-    let mut raw = Vec::with_capacity((w * 3 + 1) * h);
-    for y in 0..h {
-        raw.push(0);
-        let row = &rows[y * pitch..][..w * 4];
-        for p in row.chunks_exact(4) {
-            match kind {
-                0 => raw.extend_from_slice(&p[..3]),
-                1 => raw.extend([p[2], p[1], p[0]]),
-                _ => {
-                    let v = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
-                    raw.extend([(v >> 2) as u8, (v >> 12) as u8, (v >> 22) as u8]);
-                }
-            }
-        }
-    }
-    Some(raw)
-}
-
-/// `frame.txt`: what the layer holds of the key's frame.
-#[cfg(feature = "blackbox")]
-fn frame_text(facts: &KeyFacts, drew: [u64; 2], programs: Option<&[(usize, String, u32)]>) -> String {
-    use std::fmt::Write;
-    let mut t = String::new();
-    let _ = writeln!(t, "wooL capture key report");
-    let _ = writeln!(t, "frame: {} (the presents' count)", facts.frame);
-    let _ = writeln!(t, "exe sha256: {}", crate::blackbox::exe_sha256().unwrap_or("not known yet"));
-    let _ = writeln!(t, "build: {}", crate::blackbox::build().unwrap_or("not known"));
-    let (pw, ph, pf, back) = facts.picture;
-    let _ = writeln!(
-        t,
-        "picture: {pw}x{ph}, format {pf} (the swap chain's), read from {}",
-        if back { "the back buffer, the planes drawn" } else { "the shown texture" }
-    );
-    let (sw, sh, sf) = facts.shown;
-    let _ = writeln!(t, "shown texture: {sw}x{sh}, format {sf}");
-    if facts.planes.is_empty() {
-        let _ = writeln!(t, "planes over it: none");
-    }
-    for (i, (w, h, f)) in facts.planes.iter().enumerate() {
-        let _ = writeln!(t, "plane {}: {w}x{h}, format {f}", i + 1);
-    }
-    let _ = writeln!(t, "draws {} and dispatches {} recorded since the present before", drew[0], drew[1]);
-    let _ = writeln!(t, "times between presents since the last frame line: {}", gaps_summary(&facts.gaps));
-    let _ = writeln!(t, "hitch lines so far: {}", crate::hitch::said());
-    let _ = writeln!(
-        t,
-        "settings: {}",
-        crate::blackbox::settings_file().map_or("not known".into(), |p| format!("{} (copied as settings.ini)", p.display()))
-    );
-    match programs {
-        None => {
-            let _ = writeln!(t, "programs: not listed (WOOL_CAPTURE_PROGRAMS=1 lists them)");
-        }
-        Some(list) => {
-            let _ = writeln!(
-                t,
-                "programs: {} recorded between the two presents before the picture (the title records up to a present ahead, so some are the next frame's); first use first, with the draws and dispatches of each. Programs only: the draw path does not hold the bound targets at hand, so passes are not listed.",
-                list.len()
-            );
-            for (_, name, n) in list {
-                let _ = writeln!(t, "  {n:>6}  {name}");
-            }
-        }
-    }
-    let _ = writeln!(t, "environment:");
-    for (k, v) in crate::blackbox::wool_env() {
-        let _ = writeln!(t, "  {k}={v}");
-    }
-    t
 }
 
 /// Records a copy of `texture` (in the copy-source state) into a
@@ -706,18 +568,28 @@ fn read_back_of(
     }
 }
 
-/// Saves a frame read back by [`read_back`] (8-bit color only).
+/// Saves a frame read back by [`read_back`] (8-bit RGBA/BGRA and 10-bit R10G10B10A2 SDR/HDR10).
 pub(crate) fn save_read_back(
     frame: u64,
+    shot: Option<Shot>,
     buffer: &ID3D12Resource,
     footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
 ) {
     let f = footprint.Footprint;
-    let bgra = match f.Format {
-        DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => false,
-        DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => true,
+    let fmt = match f.Format {
+        DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => PixelFormat::Rgba8,
+        DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => PixelFormat::Bgra8,
+        DXGI_FORMAT_R10G10B10A2_UNORM => {
+            if crate::hdr::hdr_active() {
+                PixelFormat::Rgb10A2Hdr10 {
+                    paper_white: crate::hdr::paper_white(),
+                }
+            } else {
+                PixelFormat::Rgb10A2Sdr
+            }
+        }
         other => {
-            tracing::warn!(format = other.0, "capture: picture not saved; not 8-bit colour");
+            tracing::warn!(format = other.0, "capture: picture not saved; unsupported format");
             return;
         }
     };
@@ -730,7 +602,12 @@ pub(crate) fn save_read_back(
         }
         let len = f.RowPitch as usize * f.Height as usize;
         let rows = std::slice::from_raw_parts(data.cast::<u8>(), len);
-        save(frame, f.Width, f.Height, f.RowPitch as usize, bgra, rows);
+        if let Some(Shot { path, told }) = shot {
+            save_png(path, f.Width, f.Height, f.RowPitch as usize, fmt, rows, 1, told);
+        }
+        if wanted(frame) {
+            save_as_fmt(&format!("frame-{frame}"), f.Width, f.Height, f.RowPitch as usize, fmt, rows);
+        }
         buffer.Unmap(0, None);
     }
 }
@@ -1458,6 +1335,7 @@ fn dump_one(
         (read, stencil)
     };
     let (read, stencil) = read;
+    list.note_gpu_work();
     list.close();
     host.execute(&[&list]);
     if let Some((buffer, footprint)) = stencil {
@@ -1498,7 +1376,7 @@ fn dump_one(
                 "frame-{frame}-{i:02}-{resource:?}-{}x{}-f{}",
                 d.Width, d.Height, d.Format.0
             );
-            save_as(&name, f.Width, f.Height, f.Width as usize * 4, false, &rgba);
+            save_as_fmt(&name, f.Width, f.Height, f.Width as usize * 4, PixelFormat::Rgba8, &rgba);
         } else {
             tracing::debug!(format = f.Format.0, ?resource, "capture: a target not dumped, for its format");
         }
@@ -1568,7 +1446,7 @@ fn stencil_values(
     }
 }
 
-#[cfg(feature = "diagnostics")]
+#[cfg(any(test, feature = "diagnostics"))]
 fn half(h: u16) -> f32 {
     let (sign, exp, man) = ((h >> 15) as u32, ((h >> 10) & 0x1f) as i32, (h & 0x3ff) as f32);
     let v = match exp {
@@ -1580,7 +1458,7 @@ fn half(h: u16) -> f32 {
     if sign == 1 { -v } else { v }
 }
 
-#[cfg(feature = "diagnostics")]
+#[cfg(any(test, feature = "diagnostics"))]
 /// A float packed in `bits` with a 5-bit exponent and `man` mantissa bits
 /// (the 11- and 10-bit floats of R11G11B10).
 fn small_float(bits: u32, man: u32) -> f32 {
@@ -1593,9 +1471,9 @@ fn small_float(bits: u32, man: u32) -> f32 {
     }
 }
 
-#[cfg(feature = "diagnostics")]
-/// Rows of a host format as 8-bit RGBA: 8-bit color as is, everything else
-/// as channel values scaled so the largest finite one is white (single
+#[cfg(any(test, feature = "diagnostics"))]
+/// Rows of a host format as 8-bit RGBA: 8-bit and packed BGR colors at full UNORM scale,
+/// other channels scaled so the largest finite one is white (single
 /// channels: lowest black, highest white, as grey). `None` for formats not
 /// handled.
 fn to_rgba(format: u32, w: usize, h: usize, pitch: usize, rows: &[u8]) -> Option<Vec<u8>> {
@@ -1621,6 +1499,30 @@ fn to_rgba(format: u32, w: usize, h: usize, pitch: usize, rows: &[u8]) -> Option
                 for x in 0..w {
                     let p = px(x, y, 4);
                     out.extend([p[2], p[1], p[0], 255]);
+                }
+            }
+            return Some(out);
+        }
+        // B5G6R5, B5G5R5A1 and B4G4R4A4 store blue in the low bits.
+        85 | 86 | 115 => {
+            let (rb_bits, green_bits) = match format {
+                85 => (5, 6),
+                86 => (5, 5),
+                _ => (4, 4),
+            };
+            let unorm8 = |value: u16, bits: u32| {
+                let max = (1u16 << bits) - 1;
+                (((value & max) * 255 + max / 2) / max) as u8
+            };
+            for y in 0..h {
+                for x in 0..w {
+                    let word = u16_at(px(x, y, 2), 0);
+                    out.extend([
+                        unorm8(word >> (rb_bits + green_bits), rb_bits),
+                        unorm8(word >> rb_bits, green_bits),
+                        unorm8(word, rb_bits),
+                        255,
+                    ]);
                 }
             }
             return Some(out);
@@ -1903,51 +1805,107 @@ pub(crate) fn recent_levels() -> Vec<u8> {
     levels.iter().copied().collect()
 }
 
-#[cfg(all(test, feature = "blackbox"))]
-mod key_tests {
-    use super::*;
-    use std::sync::atomic::Ordering::Relaxed;
-
+#[cfg(test)]
+mod packed_bgr_tests {
     #[test]
-    fn the_key_s_frame_is_wanted_once_and_then_let_go() {
-        // No capture folder in tests: only the key makes a frame wanted.
-        assert!(!wanted(1000));
-        KEY_FRAME.store(1000, Relaxed);
-        KEY_BUSY.store(true, Relaxed);
-        assert!(wanted(1000));
-        assert!(!wanted(999) && !wanted(1001));
-        // A key frame that went by unread frees the key.
-        at_present(1001);
-        assert!(!wanted(1000));
-        assert_eq!(KEY_FRAME.load(Relaxed), u64::MAX);
-        assert!(!KEY_BUSY.load(Relaxed));
+    fn packed_bgr_targets_preserve_color_and_skip_row_padding() {
+        // Each 2x2 target has red, green, blue and a mixed color. The first
+        // row has a padding word, and alpha bits do not affect the RGB dump.
+        for (format, words, mixed) in [
+            (85, [0xf800u16, 0x07e0, 0x001f, 0x8408], [132, 130, 66, 255]),
+            (86, [0x7c00, 0x03e0, 0x801f, 0xc208], [132, 132, 66, 255]),
+            (115, [0x0f00, 0x00f0, 0xf00f, 0xf841], [136, 68, 17, 255]),
+        ] {
+            let [red, green, blue, blend] = words;
+            let rows = [red, green, 0xcafe, blue, blend]
+                .map(u16::to_le_bytes)
+                .concat();
+            let expected = [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], mixed].concat();
+            assert_eq!(
+                super::to_rgba(format, 2, 2, 6, &rows),
+                Some(expected),
+                "format {format}"
+            );
+        }
     }
 
     #[test]
-    fn the_gaps_are_summed_as_the_frame_line_does() {
-        assert_eq!(gaps_summary(&[]), "none yet");
-        assert_eq!(
-            gaps_summary(&[16_000, 17_000, 15_000, 120_000]),
-            "4 frames: shortest 15.0 ms, median 17.0, 95th percentile 120.0, 99th 120.0, longest 120.0"
-        );
+    fn a_saved_picture_has_what_was_laid_over_it_with_and_without_an_interface_plane() {
+        assert!(!super::from_the_screen(false, false, false, false), "the same picture: the title's texture");
+        for (drawn, exposed, warped) in [(true, false, false), (false, true, false), (false, false, true), (true, true, true)] {
+            assert!(super::from_the_screen(drawn, exposed, warped, false), "{drawn} {exposed} {warped}");
+            assert!(!super::from_the_screen(drawn, exposed, warped, true), "WOOL_CAPTURE_SCENE asks for the scene alone");
+        }
     }
 
     #[test]
-    fn rows_become_rgb_full_size_from_8_and_10_bit_pictures() {
-        // Two pixels a row, a pitch of 12 bytes, two rows.
-        let mut rows = vec![0u8; 24];
-        rows[..8].copy_from_slice(&[1, 2, 3, 255, 4, 5, 6, 255]);
-        rows[12..20].copy_from_slice(&[7, 8, 9, 255, 10, 11, 12, 255]);
-        let rgba = rgb_rows(DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32, 2, 2, 12, &rows).unwrap();
-        assert_eq!(rgba, [0, 1, 2, 3, 4, 5, 6, 0, 7, 8, 9, 10, 11, 12]);
-        let bgra = rgb_rows(DXGI_FORMAT_B8G8R8A8_UNORM.0 as u32, 2, 2, 12, &rows).unwrap();
-        assert_eq!(&bgra[..7], &[0, 3, 2, 1, 6, 5, 4]);
-        // 10-bit: red 1023, green 512, blue 4 -> 255, 128, 1.
-        let v: u32 = 1023 | (512 << 10) | (4 << 20);
-        let ten = rgb_rows(DXGI_FORMAT_R10G10B10A2_UNORM.0 as u32, 1, 1, 4, &v.to_le_bytes()).unwrap();
-        assert_eq!(ten, [0, 255, 128, 1]);
-        // Half floats are not taken; short rows are refused.
-        assert!(rgb_rows(DXGI_FORMAT_R16G16B16A16_FLOAT.0 as u32, 1, 1, 8, &[0; 8]).is_none());
-        assert!(rgb_rows(DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32, 2, 2, 12, &rows[..16]).is_none());
+    fn shoot_roundtrips_single_request() {
+        let _one = super::SHOT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let p = std::path::PathBuf::from("shots/photo.png");
+        super::shoot(p.clone());
+        assert_eq!(super::take_shot(), Some(super::Shot { path: p.clone(), told: true }));
+        assert_eq!(super::take_shot(), None);
+        // A report's, that no picture answered: only its own is taken back.
+        let report = std::path::PathBuf::from("reports/picture.png");
+        super::shoot_for_report(report.clone());
+        assert!(!super::unshoot(&p) && super::unshoot(&report) && !super::unshoot(&report));
+        assert_eq!(super::take_shot(), None);
+    }
+
+    #[test]
+    fn rgb10a2_sdr_unpacks_full_range() {
+        let red = 1023u32.to_le_bytes();
+        let green = (1023u32 << 10).to_le_bytes();
+        let blue = (1023u32 << 20).to_le_bytes();
+        let mid = (512u32 | (512u32 << 10) | (512u32 << 20)).to_le_bytes();
+        assert_eq!(super::decode_rgb(&red, super::PixelFormat::Rgb10A2Sdr), [255, 0, 0]);
+        assert_eq!(super::decode_rgb(&green, super::PixelFormat::Rgb10A2Sdr), [0, 255, 0]);
+        assert_eq!(super::decode_rgb(&blue, super::PixelFormat::Rgb10A2Sdr), [0, 0, 255]);
+        assert_eq!(super::decode_rgb(&mid, super::PixelFormat::Rgb10A2Sdr), [128, 128, 128]);
+    }
+
+    #[test]
+    fn rgb10a2_hdr10_tonemaps_paper_white_and_black() {
+        let fmt = super::PixelFormat::Rgb10A2Hdr10 { paper_white: 150.0 };
+        // The 10-bit code nearest to a brightness, on all three channels.
+        let grey = |nits: f32| {
+            let near = |code: &usize| (super::PQ_NITS[*code] - nits).abs();
+            let code = (0..1024usize).min_by(|a, b| near(a).total_cmp(&near(b))).unwrap() as u32;
+            super::decode_rgb(&(code | code << 10 | code << 20).to_le_bytes(), fmt)
+        };
+        assert_eq!(grey(0.0), [0, 0, 0]);
+        // Up to half of paper white the light is kept: an 18 % grey is that of an SDR picture (sRGB 118).
+        for (nits, want) in [(27.0, 118), (75.0, 188), (150.0, 225), (450.0, 245), (1000.0, 251)] {
+            for c in grey(nits) {
+                assert!(c.abs_diff(want) <= 2, "{nits} nits: {c}, not {want}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_roll_off_rises_all_the_way_and_has_no_step() {
+        let at: Vec<f32> = (0..=20_000).map(|i| super::roll_off(i as f32 / 200.0)).collect();
+        assert!(at.windows(2).all(|w| w[1] > w[0] && w[1] - w[0] <= 0.0051), "a step or a fall");
+        assert!(at.iter().all(|v| (0.0..1.0).contains(v)));
+        assert_eq!(super::roll_off(0.5), 0.5);
+    }
+
+    #[test]
+    fn format_toast_path_strips_userprofile_when_present() {
+        let fallback = std::path::Path::new(r"D:\Captures\shot.png");
+        assert_eq!(super::format_toast_path(fallback), r"D:\Captures\shot.png");
+        if let Some(profile) = std::env::var_os("USERPROFILE") {
+            let full = std::path::PathBuf::from(profile)
+                .join("Pictures")
+                .join("wooL")
+                .join("2026-12-22_08-48-50-011.png");
+            let formatted = super::format_toast_path(&full);
+            assert!(
+                formatted.ends_with("2026-12-22_08-48-50-011.png")
+                    && formatted.contains("Pictures")
+                    && !formatted.contains("Users"),
+                "unexpected toast path: {formatted}"
+            );
+        }
     }
 }

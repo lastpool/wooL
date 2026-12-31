@@ -12,57 +12,112 @@ const NO_WINDOW: u32 = 0x0800_0000;
 /// `BELOW_NORMAL_PRIORITY_CLASS`: the PC stays usable while shaders are made.
 const BELOW_NORMAL: u32 = 0x0000_4000;
 
-/// `wool.exe` with the folders and switches every start script set.
+/// `wool.exe` with the folders and switches of every start. The shaders are
+/// made ahead with the very same ones: a pipeline made ahead is known again by
+/// them (`wool-gpu` `pipeline/manifest.rs`), so what only the game gets
+/// ([`start`]) has to be a switch that changes no pipeline.
 fn wool(paths: &Paths, game_dir: &Path) -> Command {
     let root = &paths.root;
     let mut cmd = Command::new(paths.wool_exe());
     cmd.current_dir(root)
         .env("WOOL_ROOT", root)
         .env("WOOL_GAME_DIR", game_dir)
-        .env("WOOL_GAME_EXE", game_dir.join(GAME_EXE))
         .env("WOOL_CACHE_DIR", root.join("cache"))
         .env("WOOL_DATA_DIR", root.join("data"))
         .env("WOOL_DLSS_PATH", paths.bin.join("dlss"))
         .env("WOOL_FSR_PATH", paths.bin.join("fsr"))
         .env("WOOL_SHADER_REPLACE", paths.bin.join("shader-replace"))
         .env("WOOL_PRELOAD_THREADS", "high")
+        .env("NO_COLOR", "1")
         .stdin(Stdio::null());
     cmd
 }
 
-/// Starts the title: `console` is `series-x` or `series-s`, `input` (for
+/// Starts the title: `console` is `series-x`, `series-s` or
+/// `ps5-pro`, `input` (for
 /// the log's name; the controls are in the F1 menu's file) is
-/// `kbm`, `xbox` or `ps`. Returns the child and its log's path.
-pub fn start(paths: &Paths, game_dir: &Path, console: &str, input: &str) -> std::io::Result<(Child, PathBuf)> {
+/// `kbm`, `xbox` or `ps`, `owned` the store ids of the paid add-ons the user
+/// owns, `restart` the name of the event it asks to be started again with.
+/// What the Game Settings page keeps is read by the engine itself.
+/// Returns the child and its log's path.
+pub fn start(
+    paths: &Paths,
+    game_dir: &Path,
+    console: &str,
+    input: &str,
+    owned: Option<&str>,
+    restart: Option<&str>,
+) -> std::io::Result<(Child, PathBuf)> {
     let logs = paths.logs();
     std::fs::create_dir_all(&logs)?;
-    let series = if console == "series-s" { "seriess" } else { "seriesx" };
-    let log = logs.join(format!("wool-{series}-{input}-{}.log", crate::win::stamp()));
+    let log = logs.join(format!("{}-{input}-{}.log", log_name(console), crate::win::stamp()));
     let out = std::fs::File::create(&log)?;
     let err = out.try_clone()?;
     let mut cmd = wool(paths, game_dir);
     cmd.arg("run").arg(game_dir.join(GAME_EXE)).args(["--console", console, "--execute"]);
-    // The controls are in the F1 menu's file (`files::set_input_choice`):
-    // no switch here, or the menu could not change them.
-    cmd.env("WOOL_CONTROLS_INI", paths.controls());
+    if let Some(ids) = owned {
+        cmd.env("WOOL_OWNED", ids);
+    }
+    match restart {
+        Some(name) => cmd.env(crate::restart::EVENT, name),
+        None => cmd.env_remove(crate::restart::EVENT),
+    };
     let child = cmd.stdout(out).stderr(err).creation_flags(NO_WINDOW).spawn()?;
     Ok((child, log))
+}
+
+/// How a console's logs begin: `wool-series` in each, which the report
+/// folder and the last run's figures find them by, then the console's own
+/// word, which the pages' lists read.
+fn log_name(console: &str) -> &'static str {
+    match console {
+        "series-s" => "wool-seriess",
+        "ps5-pro" => "wool-seriespro",
+        _ => "wool-seriesx",
+    }
 }
 
 /// Starts making the shaders' pipelines ahead of the title (`wool prepare`),
 /// below normal priority, its own log in `logs\wool-prepare-<stamp>.log`;
 /// its progress lines come on the child's stdout ([`Progress::read`]).
-pub fn prepare(paths: &Paths, game_dir: &Path) -> std::io::Result<Child> {
+pub fn prepare(paths: &Paths, game_dir: &Path, console: &str) -> std::io::Result<Child> {
     let logs = paths.logs();
     std::fs::create_dir_all(&logs)?;
     let err = std::fs::File::create(logs.join(format!("wool-prepare-{}.log", crate::win::stamp())))?;
     wool(paths, game_dir)
         .arg("prepare")
         .arg(game_dir.join(GAME_EXE))
+        .args(["--console", console])
         .stdout(Stdio::piped())
         .stderr(err)
         .creation_flags(NO_WINDOW | BELOW_NORMAL)
         .spawn()
+}
+
+/// The logs, settings and newest reports in one zip (`wool zip-logs`); where it is.
+pub fn zip_logs(paths: &Paths) -> Option<PathBuf> {
+    let out = Command::new(paths.wool_exe())
+        .arg("zip-logs")
+        .current_dir(&paths.root)
+        .env("WOOL_ROOT", &paths.root)
+        .env("WOOL_DATA_DIR", paths.root.join("data"))
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(NO_WINDOW | BELOW_NORMAL)
+        .output()
+        .ok()
+        .filter(|out| out.status.success())?;
+    let name = zip_name(&String::from_utf8_lossy(&out.stdout))?;
+    [paths.logs(), paths.root.clone()].into_iter().map(|dir| dir.join(&name)).find(|zip| zip.is_file())
+}
+
+/// The zip's name in what the command says, by its last line that has one.
+fn zip_name(said: &str) -> Option<String> {
+    let line = said.lines().rev().find(|l| l.contains("wool-logs-"))?;
+    let name = &line[line.rfind("wool-logs-")?..];
+    let name = &name[..name.find(".zip")? + 4];
+    name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.')).then(|| name.to_owned())
 }
 
 /// A line of `wool prepare`'s.
@@ -160,6 +215,13 @@ mod tests {
         // No wool.exe beside the launcher: not read, not "no NVIDIA card".
         let paths = crate::files::Paths { root: std::env::temp_dir(), bin: std::env::temp_dir().join("no-such-wool-bin") };
         assert_eq!(heap(&paths), Heap::Unread);
+    }
+
+    #[test]
+    fn the_zip_is_found_in_what_the_command_says() {
+        let said = "in the zip: logs/a.log\r\nLogs zipped (12 KB, Windows username stripped): D:\\wool-logs-x\\logs\\wool-logs-1766750000-2.zip\r\n\r\n";
+        assert_eq!(zip_name(said).as_deref(), Some("wool-logs-1766750000-2.zip"));
+        assert_eq!((zip_name("nothing"), zip_name("wool-logs-1"), zip_name("wool-logs-..\\x.zip")), (None, None, None));
     }
 
     #[test]
